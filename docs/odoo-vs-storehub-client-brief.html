@@ -167,18 +167,15 @@
   ol.steps { margin: 0; padding-left: 1.15rem; display: grid; gap: .5rem; font-size: .95rem; }
   ol.steps li { padding-left: .25rem; max-width: 60ch; }
   ol.steps li::marker { font-family: var(--mono); color: var(--muted); font-size: .85rem; }
-  ul.struck { list-style: none; padding: 0; margin: 0; display: grid; gap: .55rem; font-size: .94rem; }
-  ul.struck li { display: grid; grid-template-columns: 1.4rem minmax(0,1fr); gap: .5rem; color: var(--muted); max-width: 62ch; }
-  ul.struck .x { font-family: var(--mono); color: var(--muted); }
   footer.colophon { border-top: 1px solid var(--rule); margin-top: 1rem; padding-top: 1.5rem; }
 </style>
 
 <div class="page">
 
   <header class="masthead">
-    <p class="eyebrow">Point of sale evaluation &middot; Malaysia &middot; Revised August 2026</p>
+    <p class="eyebrow">Point of sale evaluation &middot; Malaysia &middot; August 2026</p>
     <h1>StoreHub or Odoo POS for a booking&#8209;led business</h1>
-    <p class="standfirst">Rescored against how this business actually runs. The counter is no longer the centre of gravity, and that changes the answer.</p>
+    <p class="standfirst">Your revenue is originated in a diary, not at a counter. That single fact decides most of what follows.</p>
 
     <div class="verdict">
       <div>
@@ -199,24 +196,20 @@
   </header>
 
   <section class="band">
-    <div class="label">What changed</div>
+    <div class="label">The question</div>
     <div class="body">
-      <h2>Half the earlier argument no longer applies</h2>
-      <p>The first evaluation weighed capabilities this business does not need, on both sides. Struck from the analysis:</p>
-      <ul class="struck" style="margin:1.25rem 0 1.4rem;">
-        <li><span class="x">&times;</span><span><strong>Multiple entities and consolidation</strong> &mdash; was a point for Odoo. Not needed, so it earns nothing.</span></li>
-        <li><span class="x">&times;</span><span><strong>B2B and purchase&#8209;side e&#8209;Invoicing</strong> &mdash; was Odoo&rsquo;s strongest compliance argument. Gone entirely; both systems now only have to handle consumer sales.</span></li>
-        <li><span class="x">&times;</span><span><strong>Delivery aggregator integration</strong> &mdash; was one of StoreHub&rsquo;s three biggest advantages. No delivery, so it counts for nothing.</span></li>
-      </ul>
-      <p>Removing those cuts hardest against StoreHub, because delivery integration was doing real work in its favour while the two Odoo strengths were speculative. What remains is a narrow, honest question: <strong>does the booking engine belong inside the till, or beside it?</strong></p>
+      <h2>Does the booking engine belong inside the till, or beside it?</h2>
+      <p>That is the whole decision. Everything else &mdash; multi&#8209;entity accounting, B2B invoicing, delivery&#8209;app integration &mdash; is capability this business does not buy, so none of it earns either product a point here.</p>
+      <p>What matters is that <strong>StoreHub has no booking engine.</strong> It gives you service menus, staff clock&#8209;ins, customer history and loyalty. It does not give customers a way to book: no online booking page, no deposits, no automated reminders, no scheduling of staff, rooms or chairs. Odoo does, and settles the resulting appointment on the same customer record as the sale.</p>
+      <p>So the counter is not where this is won or lost. The diary is.</p>
     </div>
   </section>
 
   <section class="band">
     <div class="label">The three options</div>
     <div class="body">
-      <h2>Including the one you may already be living</h2>
-      <p class="note" style="margin-bottom:1.6rem;">The real comparison is not StoreHub against Odoo. A booking&#8209;led business on StoreHub is necessarily running a booking tool alongside it, so that split arrangement is the true baseline and is scored here as its own option.</p>
+      <h2>Three ways to run this business</h2>
+      <p class="note" style="margin-bottom:1.6rem;">The comparison is not simply StoreHub against Odoo. Because StoreHub cannot take bookings, a booking&#8209;led business on StoreHub is necessarily running a second product alongside it &mdash; so that split arrangement is a real option in its own right, and is scored as one.</p>
 
       <div class="options">
         <div class="option">
@@ -244,10 +237,10 @@
   <section class="band">
     <div class="label">Scorecard</div>
     <div class="body">
-      <h2>Six criteria, reweighted</h2>
+      <h2>Six criteria, scored</h2>
       <div class="scroller">
         <table>
-          <caption>Use&#8209;case coverage now carries 35% because the booking engine is where the revenue is originated. Reliability and ease of use drop to 10% each &mdash; a booked customer is a known customer, so an outage delays a settlement rather than losing a sale, and a small tenured team absorbs a deeper interface more easily than a high&#8209;turnover counter would.</caption>
+          <caption>Use&#8209;case coverage carries 35%, because the booking engine is where the revenue is originated. Reliability and ease of use carry 10% each &mdash; a booked customer is a known customer, so an outage delays a settlement rather than losing a sale, and a small tenured team absorbs a deeper interface more easily than a high&#8209;turnover counter would. The weights are shown so you can argue with them.</caption>
           <thead>
             <tr>
               <th scope="col">Criterion</th>
