@@ -6,8 +6,6 @@
     --ink:      #16201C;
     --muted:    #5A645E;
     --rule:     #D3D9D1;
-    --sh:       #1F5D4C;
-    --sh-ink:   #1A5343;
     --odoo:     #B57E1C;
     --odoo-ink: #8A5F12;
 
@@ -20,16 +18,16 @@
   @media (prefers-color-scheme: dark) {
     :root {
       --paper:#121614; --surface:#1A201D; --ink:#E8EDE8; --muted:#98A39C;
-      --rule:#2C3531; --sh:#4FB093; --sh-ink:#6CC6AB; --odoo:#D9A03C; --odoo-ink:#E7B65A;
+      --rule:#2C3531; --odoo:#D9A03C; --odoo-ink:#E7B65A;
     }
   }
   :root[data-theme="dark"] {
     --paper:#121614; --surface:#1A201D; --ink:#E8EDE8; --muted:#98A39C;
-    --rule:#2C3531; --sh:#4FB093; --sh-ink:#6CC6AB; --odoo:#D9A03C; --odoo-ink:#E7B65A;
+    --rule:#2C3531; --odoo:#D9A03C; --odoo-ink:#E7B65A;
   }
   :root[data-theme="light"] {
     --paper:#F1F3EF; --surface:#FBFCFA; --ink:#16201C; --muted:#5A645E;
-    --rule:#D3D9D1; --sh:#1F5D4C; --sh-ink:#1A5343; --odoo:#B57E1C; --odoo-ink:#8A5F12;
+    --rule:#D3D9D1; --odoo:#B57E1C; --odoo-ink:#8A5F12;
   }
 
   body {
@@ -58,10 +56,10 @@
 
   h1, h2, h3 { font-family: var(--serif); font-weight: 600; text-wrap: balance; }
   h1 { font-size: clamp(2.2rem, 5.4vw, 3.2rem); line-height: 1.06; letter-spacing: -.015em; margin: 0 0 1rem; }
-  h2 { font-size: clamp(1.32rem, 2.9vw, 1.62rem); line-height: 1.2; margin: 0 0 1rem; }
+  h2 { font-size: clamp(1.32rem, 2.9vw, 1.62rem); line-height: 1.2; margin: 0 0 1.2rem; }
   h3 { font-size: 1.04rem; line-height: 1.35; margin: 0 0 .2rem; font-weight: 600; }
   p { margin: 0 0 1rem; max-width: 62ch; }
-  p:last-child, ul:last-child, ol:last-child { margin-bottom: 0; }
+  p:last-child, ul:last-child { margin-bottom: 0; }
   strong { font-weight: 650; }
 
   .eyebrow {
@@ -88,34 +86,24 @@
   }
   .verdict .v small { font-size: .9rem; letter-spacing: 0; }
   .verdict div.pick { background: var(--surface); }
-  .verdict .pick .v { color: var(--odoo-ink); }
-  .verdict .pick .k { color: var(--odoo-ink); }
+  .verdict .pick .v, .verdict .pick .k { color: var(--odoo-ink); }
   .call {
     font-family: var(--serif); font-size: clamp(1.18rem, 2.5vw, 1.46rem); line-height: 1.34;
     margin: 1.6rem 0 0; max-width: 48ch;
   }
   .call b { color: var(--odoo-ink); font-weight: 600; }
 
-  ul.facts { list-style: none; padding: 0; margin: 0; display: grid; gap: .8rem; }
-  ul.facts li {
-    display: grid; grid-template-columns: 1.5rem minmax(0,1fr); gap: .6rem;
-    max-width: 62ch; font-size: 1rem;
-  }
-  ul.facts .b { font-family: var(--mono); color: var(--odoo-ink); font-size: .8rem; padding-top: .2rem; }
-
-  ul.reasons { list-style: none; padding: 0; margin: 0; display: grid; gap: 1.05rem; }
-  ul.reasons > li { display: grid; grid-template-columns: 1.8rem minmax(0,1fr); gap: .7rem; }
-  ul.reasons .tick { font-family: var(--mono); font-size: .8rem; color: var(--odoo-ink); padding-top: .26rem; }
-  ul.reasons p { font-size: .95rem; color: var(--muted); margin: 0; max-width: 58ch; }
+  ul.points { list-style: none; padding: 0; margin: 0; display: grid; gap: 1.05rem; }
+  ul.points > li { display: grid; grid-template-columns: 1.8rem minmax(0,1fr); gap: .7rem; }
+  ul.points .tick { font-family: var(--mono); font-size: .8rem; padding-top: .26rem; }
+  ul.points p { font-size: .95rem; color: var(--muted); margin: 0; max-width: 58ch; }
+  .strong-list .tick { color: var(--odoo-ink); }
+  .weak-list .tick { color: var(--muted); }
 
   .pull {
     border-left: 3px solid var(--odoo); padding: .15rem 0 .15rem 1.15rem;
     font-family: var(--serif); font-size: 1.14rem; line-height: 1.45; margin: 1.9rem 0 0; max-width: 52ch;
   }
-  .box { background: var(--surface); border: 1px solid var(--rule); padding: 1.3rem 1.4rem; }
-  ol.steps { margin: 0; padding-left: 1.15rem; display: grid; gap: .6rem; font-size: .96rem; }
-  ol.steps li { padding-left: .25rem; max-width: 58ch; }
-  ol.steps li::marker { font-family: var(--mono); color: var(--muted); font-size: .85rem; }
   footer.colophon { border-top: 1px solid var(--rule); margin-top: 1rem; padding-top: 1.5rem; }
 </style>
 
@@ -145,29 +133,17 @@
   </header>
 
   <section class="band">
-    <div class="label">The facts</div>
+    <div class="label">Strengths</div>
     <div class="body">
-      <h2>Four things that decide this</h2>
-      <ul class="facts">
-        <li><span class="b">01</span><span><strong>StoreHub has no booking engine.</strong> Not a gap in its plan &mdash; the capability does not exist in the product.</span></li>
-        <li><span class="b">02</span><span><strong>So your diary and your till are two systems,</strong> with two customer lists and two sets of takings to match by hand.</span></li>
-        <li><span class="b">03</span><span><strong>Odoo puts booking, deposit, appointment and payment on one record.</strong> Nothing to reconcile, because nothing was ever split.</span></li>
-        <li><span class="b">04</span><span><strong>Odoo&rsquo;s one real weakness is offline trading,</strong> and it is solved with hardware rather than software &mdash; that spend is what takes it from 7.2 to 7.4.</span></li>
-      </ul>
-    </div>
-  </section>
-
-  <section class="band">
-    <div class="label">Why move</div>
-    <div class="body">
-      <h2>Six reasons</h2>
-      <ul class="reasons">
-        <li><span class="tick">&rarr;</span><div><h3>You finally see a client&rsquo;s whole value</h3><p>Visits, spend, products and no&#8209;shows on one record &mdash; the thing that makes packages, memberships and rebooking possible.</p></div></li>
-        <li><span class="tick">&rarr;</span><div><h3>The diary and the till stop being two systems</h3><p>Book online, take the deposit, settle the balance at the counter. One flow, one customer.</p></div></li>
-        <li><span class="tick">&rarr;</span><div><h3>Deposits stop sitting outside your invoicing</h3><p>Money taken online is in the same ledger that files your e&#8209;Invoices, so there is no seam to explain later.</p></div></li>
-        <li><span class="tick">&rarr;</span><div><h3>Staff, rooms and equipment schedule themselves</h3><p>Resource capacity is built in, so double&#8209;booking stops being something a person has to prevent.</p></div></li>
-        <li><span class="tick">&rarr;</span><div><h3>Adding staff costs nothing in licences</h3><p>Your team log in by badge or PIN. Only back&#8209;office people take up a paid seat.</p></div></li>
-        <li><span class="tick">&rarr;</span><div><h3>Stock and accounts come under the same roof</h3><p>Retail stock, purchasing and the ledger stop being exports and become the records the till already writes.</p></div></li>
+      <h2>Where Odoo is strong</h2>
+      <ul class="points strong-list">
+        <li><span class="tick">&rarr;</span><div><h3>Bookings</h3><p>A real booking engine &mdash; online booking pages, deposits, automated reminders. This is the capability StoreHub does not have at all, and it is where your revenue starts.</p></div></li>
+        <li><span class="tick">&rarr;</span><div><h3>One customer record</h3><p>Visits, spend, products and no&#8209;shows on a single record, which is what makes packages, memberships and rebooking prompts possible.</p></div></li>
+        <li><span class="tick">&rarr;</span><div><h3>Resource scheduling</h3><p>Staff, rooms, chairs and equipment have capacity built in, so double&#8209;booking stops being something a person has to prevent.</p></div></li>
+        <li><span class="tick">&rarr;</span><div><h3>Online prepayment</h3><p>Deposits collected at booking sit in the same ledger that files your e&#8209;Invoices &mdash; no money taken outside the system of record.</p></div></li>
+        <li><span class="tick">&rarr;</span><div><h3>Stock and accounts</h3><p>Retail stock, purchasing and the general ledger stop being exports and become the records the till already writes to.</p></div></li>
+        <li><span class="tick">&rarr;</span><div><h3>Cost of adding staff</h3><p>Your team log in by badge or PIN as employees, not licensed users. Only back&#8209;office people take up a paid seat.</p></div></li>
+        <li><span class="tick">&rarr;</span><div><h3>Room to grow</h3><p>Custom fields, workflows and reports are yours to build, rather than waiting on a vendor&rsquo;s roadmap.</p></div></li>
       </ul>
 
       <p class="pull">Migration is a cost you pay once. Running two systems is a cost you pay every day, and it rises with the business.</p>
@@ -175,17 +151,23 @@
   </section>
 
   <section class="band">
-    <div class="label">Conditions</div>
+    <div class="label">Weaknesses</div>
     <div class="body">
-      <h2>Move against these four &mdash; if any fails, stay as you are</h2>
-      <div class="box">
-        <ol class="steps">
-          <li><strong>See the booking&#8209;to&#8209;till flow demonstrated on your own data before signing,</strong> and get in writing whether that link is core product or an add&#8209;on.</li>
-          <li><strong>Budget the offline hardware into the project</strong> &mdash; UPS, 4G failover, local hosting. This is the only risk here that can close your doors for an afternoon.</li>
-          <li><strong>Settle both payment rails up front:</strong> an online gateway for deposits, and a decision on what the counter uses for walk&#8209;ins.</li>
-          <li><strong>Run both systems through one month&#8209;end close</strong> before switching StoreHub off.</li>
-        </ol>
-      </div>
+      <h2>Where Odoo is weak</h2>
+      <ul class="points weak-list">
+        <li><span class="tick">&times;</span><div><h3>Offline trading</h3><p>A till cannot be opened while the connection is down &mdash; an open session keeps running, but a closed one cannot be started. Offline orders are held in the browser and can be lost. Bookings soften this, since you know who is coming and can settle late, but it is fixed with hardware &mdash; UPS, 4G failover, local hosting &mdash; not with configuration.</p></div></li>
+        <li><span class="tick">&times;</span><div><h3>Local payment methods at the counter</h3><p>DuitNow QR, MyDebit and the local e&#8209;wallets are not covered by Odoo&rsquo;s built&#8209;in terminals. Expect a second device beside the till for walk&#8209;ins who pay that way.</p></div></li>
+        <li><span class="tick">&times;</span><div><h3>Card rates in Malaysia</h3><p>Cards can be integrated in ringgit through Stripe, but at a published rate of 3% + RM1.00 &mdash; above local acquiring. Worth pricing against a local provider before you commit.</p></div></li>
+        <li><span class="tick">&times;</span><div><h3>Setup effort</h3><p>Weeks rather than days, through an implementation partner, with version upgrades every two to three years as projects of their own. StoreHub asks none of this of you.</p></div></li>
+        <li><span class="tick">&times;</span><div><h3>Learning curve</h3><p>Behind the till sits a full business system. Your team will take longer to get comfortable than they did on StoreHub.</p></div></li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="band">
+    <div class="label">In short</div>
+    <div class="body">
+      <p>Odoo is strong exactly where this business makes its money &mdash; the diary, the customer record, the deposit &mdash; and weak in the places a booking&#8209;led operation feels least: offline trading and walk&#8209;in payment methods. Both weaknesses are real, and both are bought off with hardware and a second card device rather than left unsolved.</p>
 
       <footer class="colophon">
         <p class="note">Independent evaluation prepared for internal decision&#8209;making. Not affiliated with, endorsed by, or authored on behalf of StoreHub or Odoo. Scores are analytical judgements weighted for this business, not vendor benchmarks. Confirm pricing in a written quote. Regulatory positions reflect LHDN guidance as at August 2026 and are not tax advice.</p>
