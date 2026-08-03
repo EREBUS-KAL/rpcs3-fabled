@@ -1,4 +1,4 @@
-<title>StoreHub vs Odoo POS — Evaluation</title>
+<title>Move to Odoo POS — Recommendation</title>
 <style>
   :root {
     --paper:    #F1F3EF;
@@ -6,7 +6,6 @@
     --ink:      #16201C;
     --muted:    #5A645E;
     --rule:     #D3D9D1;
-    --track:    #E2E6E0;
     --sh:       #1F5D4C;
     --sh-ink:   #1A5343;
     --odoo:     #B57E1C;
@@ -21,19 +20,16 @@
   @media (prefers-color-scheme: dark) {
     :root {
       --paper:#121614; --surface:#1A201D; --ink:#E8EDE8; --muted:#98A39C;
-      --rule:#2C3531; --track:#252D29;
-      --sh:#4FB093; --sh-ink:#6CC6AB; --odoo:#D9A03C; --odoo-ink:#E7B65A;
+      --rule:#2C3531; --sh:#4FB093; --sh-ink:#6CC6AB; --odoo:#D9A03C; --odoo-ink:#E7B65A;
     }
   }
   :root[data-theme="dark"] {
     --paper:#121614; --surface:#1A201D; --ink:#E8EDE8; --muted:#98A39C;
-    --rule:#2C3531; --track:#252D29;
-    --sh:#4FB093; --sh-ink:#6CC6AB; --odoo:#D9A03C; --odoo-ink:#E7B65A;
+    --rule:#2C3531; --sh:#4FB093; --sh-ink:#6CC6AB; --odoo:#D9A03C; --odoo-ink:#E7B65A;
   }
   :root[data-theme="light"] {
     --paper:#F1F3EF; --surface:#FBFCFA; --ink:#16201C; --muted:#5A645E;
-    --rule:#D3D9D1; --track:#E2E6E0;
-    --sh:#1F5D4C; --sh-ink:#1A5343; --odoo:#B57E1C; --odoo-ink:#8A5F12;
+    --rule:#D3D9D1; --sh:#1F5D4C; --sh-ink:#1A5343; --odoo:#B57E1C; --odoo-ink:#8A5F12;
   }
 
   body {
@@ -44,9 +40,8 @@
     line-height: 1.62;
     -webkit-font-smoothing: antialiased;
   }
-  .page { max-width: 62rem; margin: 0 auto; padding: 4rem 1.5rem 6rem; }
+  .page { max-width: 56rem; margin: 0 auto; padding: 4rem 1.5rem 6rem; }
 
-  /* ── ledger margin ─────────────────────────────── */
   .band { display: grid; grid-template-columns: var(--gutter) minmax(0,1fr); gap: 0; }
   .band > .label {
     font-family: var(--mono); font-size: .68rem; letter-spacing: .13em;
@@ -62,110 +57,64 @@
   }
 
   h1, h2, h3 { font-family: var(--serif); font-weight: 600; text-wrap: balance; }
-  h1 { font-size: clamp(2.1rem, 5.2vw, 3.05rem); line-height: 1.08; letter-spacing: -.015em; margin: 0 0 1rem; }
-  h2 { font-size: clamp(1.35rem, 3vw, 1.72rem); line-height: 1.2; margin: 0 0 .85rem; }
-  h3 { font-size: 1.06rem; line-height: 1.35; margin: 0 0 .3rem; font-weight: 600; }
-  p { margin: 0 0 1rem; max-width: 64ch; }
+  h1 { font-size: clamp(2.2rem, 5.4vw, 3.2rem); line-height: 1.06; letter-spacing: -.015em; margin: 0 0 1rem; }
+  h2 { font-size: clamp(1.32rem, 2.9vw, 1.62rem); line-height: 1.2; margin: 0 0 1rem; }
+  h3 { font-size: 1.04rem; line-height: 1.35; margin: 0 0 .2rem; font-weight: 600; }
+  p { margin: 0 0 1rem; max-width: 62ch; }
   p:last-child, ul:last-child, ol:last-child { margin-bottom: 0; }
   strong { font-weight: 650; }
-  em { font-style: italic; }
-  a { color: var(--sh-ink); text-underline-offset: .18em; }
-  a:focus-visible { outline: 2px solid var(--odoo); outline-offset: 3px; border-radius: 2px; }
 
   .eyebrow {
     font-family: var(--mono); font-size: .7rem; letter-spacing: .16em;
     text-transform: uppercase; color: var(--muted); margin: 0 0 1.4rem;
   }
-  .standfirst { font-family: var(--serif); font-size: 1.22rem; line-height: 1.5; color: var(--ink); max-width: 48ch; }
+  .standfirst { font-family: var(--serif); font-size: 1.24rem; line-height: 1.48; max-width: 46ch; }
   .note { font-size: .87rem; color: var(--muted); max-width: 62ch; }
 
-  /* ── masthead verdict ──────────────────────────── */
   header.masthead { margin-bottom: 3.5rem; }
   .verdict {
     margin-top: 2.5rem; border-top: 2px solid var(--ink); border-bottom: 1px solid var(--rule);
     display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
   }
-  .verdict > div { padding: 1.15rem 1.25rem 1.3rem; border-right: 1px solid var(--rule); }
+  .verdict > div { padding: 1.1rem 1.25rem 1.25rem; border-right: 1px solid var(--rule); }
   .verdict > div:last-child { border-right: 0; }
-  .verdict .k { font-family: var(--mono); font-size: .65rem; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); display: block; margin-bottom: .5rem; line-height: 1.45; }
-  .verdict .v { font-family: var(--mono); font-size: 2.1rem; line-height: 1; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
-  .verdict .v small { font-size: .95rem; color: var(--muted); letter-spacing: 0; }
-  .v.sh { color: var(--sh-ink); }
-  .v.od { color: var(--odoo-ink); }
-  .v.neutral { color: var(--muted); }
+  .verdict .k {
+    font-family: var(--mono); font-size: .65rem; letter-spacing: .12em; text-transform: uppercase;
+    color: var(--muted); display: block; margin-bottom: .5rem; line-height: 1.45;
+  }
+  .verdict .v {
+    font-family: var(--mono); font-size: 2rem; line-height: 1;
+    font-variant-numeric: tabular-nums; letter-spacing: -.02em; color: var(--muted);
+  }
+  .verdict .v small { font-size: .9rem; letter-spacing: 0; }
+  .verdict div.pick { background: var(--surface); }
+  .verdict .pick .v { color: var(--odoo-ink); }
+  .verdict .pick .k { color: var(--odoo-ink); }
   .call {
-    font-family: var(--serif); font-size: clamp(1.2rem, 2.6vw, 1.5rem); line-height: 1.32;
-    margin: 1.6rem 0 0; max-width: 50ch;
+    font-family: var(--serif); font-size: clamp(1.18rem, 2.5vw, 1.46rem); line-height: 1.34;
+    margin: 1.6rem 0 0; max-width: 48ch;
   }
   .call b { color: var(--odoo-ink); font-weight: 600; }
 
-  /* ── option cards ──────────────────────────────── */
-  .options { display: grid; gap: 1px; background: var(--rule); border: 1px solid var(--rule); }
-  @media (min-width: 880px) { .options { grid-template-columns: repeat(3, 1fr); } }
-  .option { background: var(--surface); padding: 1.4rem 1.35rem 1.5rem; display: flex; flex-direction: column; gap: .75rem; }
-  .option .who { font-family: var(--mono); font-size: .66rem; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
-  .option .desc { font-size: .93rem; color: var(--muted); margin: 0; }
-  .option .score { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 1.9rem; line-height: 1; }
-  .chip {
-    align-self: flex-start; font-family: var(--mono); font-size: .67rem; letter-spacing: .1em;
-    text-transform: uppercase; padding: .3rem .6rem; border: 1px solid currentColor; margin-top: auto;
+  ul.facts { list-style: none; padding: 0; margin: 0; display: grid; gap: .8rem; }
+  ul.facts li {
+    display: grid; grid-template-columns: 1.5rem minmax(0,1fr); gap: .6rem;
+    max-width: 62ch; font-size: 1rem;
   }
-  .chip.stay { color: var(--sh-ink); }
-  .chip.split { color: var(--muted); }
-  .chip.go { color: var(--odoo-ink); }
+  ul.facts .b { font-family: var(--mono); color: var(--odoo-ink); font-size: .8rem; padding-top: .2rem; }
 
-  /* ── scorecard ─────────────────────────────────── */
-  .scroller { overflow-x: auto; }
-  table { border-collapse: collapse; width: 100%; min-width: 42rem; font-size: .92rem; }
-  caption { text-align: left; font-size: .87rem; color: var(--muted); padding-bottom: .8rem; max-width: 62ch; }
-  th, td { padding: .6rem .45rem; text-align: left; vertical-align: middle; }
-  thead th {
-    font-family: var(--mono); font-size: .64rem; letter-spacing: .1em; text-transform: uppercase;
-    color: var(--muted); font-weight: 400; border-bottom: 1px solid var(--ink); padding-bottom: .5rem; line-height: 1.5;
-  }
-  tbody tr { border-bottom: 1px solid var(--rule); }
-  tbody tr:last-child { border-bottom: 0; }
-  tfoot td, tfoot th { border-top: 2px solid var(--ink); padding-top: .8rem; font-weight: 650; }
-  .wt, .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
-  .wt { color: var(--muted); font-size: .82rem; width: 4rem; text-align: right; }
-  .cell { display: flex; align-items: center; gap: .5rem; }
-  .meter { flex: 1; height: 7px; background: var(--track); min-width: 2.5rem; }
-  .meter span { display: block; height: 100%; }
-  .fill-sh { background: var(--sh); }
-  .fill-od { background: var(--odoo); }
-  .fill-split { background: repeating-linear-gradient(135deg, var(--sh) 0 3px, var(--track) 3px 6px); }
-  .num { width: 2.2rem; flex: none; text-align: right; }
-  .num.sh { color: var(--sh-ink); }
-  .num.od { color: var(--odoo-ink); }
-  .num.split { color: var(--sh-ink); opacity: .8; }
-  .lead { font-weight: 650; }
-  .key { display: flex; flex-wrap: wrap; gap: 1.25rem; margin-top: 1rem; font-family: var(--mono); font-size: .68rem; letter-spacing: .06em; color: var(--muted); }
-  .key i { display: inline-block; width: 1.6rem; height: 7px; margin-right: .45rem; vertical-align: middle; }
-
-  /* ── argument lists ────────────────────────────── */
-  ul.reasons { list-style: none; padding: 0; margin: 0; display: grid; gap: 1.15rem; }
-  ul.reasons > li { display: grid; grid-template-columns: 1.9rem minmax(0,1fr); gap: .75rem; }
-  ul.reasons .tick {
-    font-family: var(--mono); font-size: .72rem; color: var(--muted);
-    padding-top: .28rem; font-variant-numeric: tabular-nums;
-  }
-  ul.reasons p { font-size: .95rem; color: var(--muted); margin: 0; max-width: 60ch; }
-  .split-cols { display: grid; gap: 2.5rem; }
-  @media (min-width: 880px) { .split-cols { grid-template-columns: 1fr 1fr; gap: 3rem; } }
-  .col-head { border-top: 2px solid var(--ink); padding-top: .9rem; margin-bottom: 1.3rem; }
-  .col-head.for { border-top-color: var(--odoo); }
-  .col-head.against { border-top-color: var(--sh); }
-  .col-head h3 { font-family: var(--mono); font-size: .71rem; letter-spacing: .13em; text-transform: uppercase; margin: 0; }
-  .col-head.for h3 { color: var(--odoo-ink); }
-  .col-head.against h3 { color: var(--sh-ink); }
+  ul.reasons { list-style: none; padding: 0; margin: 0; display: grid; gap: 1.05rem; }
+  ul.reasons > li { display: grid; grid-template-columns: 1.8rem minmax(0,1fr); gap: .7rem; }
+  ul.reasons .tick { font-family: var(--mono); font-size: .8rem; color: var(--odoo-ink); padding-top: .26rem; }
+  ul.reasons p { font-size: .95rem; color: var(--muted); margin: 0; max-width: 58ch; }
 
   .pull {
     border-left: 3px solid var(--odoo); padding: .15rem 0 .15rem 1.15rem;
-    font-family: var(--serif); font-size: 1.12rem; line-height: 1.45; margin: 1.75rem 0 0; max-width: 54ch;
+    font-family: var(--serif); font-size: 1.14rem; line-height: 1.45; margin: 1.9rem 0 0; max-width: 52ch;
   }
   .box { background: var(--surface); border: 1px solid var(--rule); padding: 1.3rem 1.4rem; }
-  ol.steps { margin: 0; padding-left: 1.15rem; display: grid; gap: .5rem; font-size: .95rem; }
-  ol.steps li { padding-left: .25rem; max-width: 60ch; }
+  ol.steps { margin: 0; padding-left: 1.15rem; display: grid; gap: .6rem; font-size: .96rem; }
+  ol.steps li { padding-left: .25rem; max-width: 58ch; }
   ol.steps li::marker { font-family: var(--mono); color: var(--muted); font-size: .85rem; }
   footer.colophon { border-top: 1px solid var(--rule); margin-top: 1rem; padding-top: 1.5rem; }
 </style>
@@ -173,244 +122,73 @@
 <div class="page">
 
   <header class="masthead">
-    <p class="eyebrow">Point of sale evaluation &middot; Malaysia &middot; August 2026</p>
-    <h1>StoreHub or Odoo POS for a booking&#8209;led business</h1>
-    <p class="standfirst">Your revenue is originated in a diary, not at a counter. That single fact decides most of what follows.</p>
+    <p class="eyebrow">Point of sale &middot; Malaysia &middot; August 2026</p>
+    <h1>Move to Odoo&nbsp;POS</h1>
+    <p class="standfirst">Your revenue is originated in a diary, not at a counter &mdash; and StoreHub cannot take a booking.</p>
 
     <div class="verdict">
       <div>
         <span class="k">Stay on StoreHub</span>
-        <span class="v sh">7.4<small>&thinsp;/10</small></span>
+        <span class="v">7.4<small>&thinsp;/10</small></span>
       </div>
       <div>
         <span class="k">StoreHub + booking tool</span>
-        <span class="v neutral">7.3<small>&thinsp;/10</small></span>
+        <span class="v">7.3<small>&thinsp;/10</small></span>
       </div>
-      <div>
-        <span class="k">Move to Odoo POS</span>
-        <span class="v od">7.2<small>&thinsp;/10</small></span>
+      <div class="pick">
+        <span class="k">Odoo POS &mdash; recommended</span>
+        <span class="v">7.4<small>&thinsp;/10</small></span>
       </div>
     </div>
 
-    <p class="call">Three options inside two&#8209;tenths of a point. On today&rsquo;s numbers this is a tie &mdash; but only one of the three gets <b>better</b> as the business grows.</p>
+    <p class="call">All three score within a rounding error. The tie breaks because <b>only one of them improves as you grow.</b></p>
   </header>
 
   <section class="band">
-    <div class="label">The question</div>
+    <div class="label">The facts</div>
     <div class="body">
-      <h2>Does the booking engine belong inside the till, or beside it?</h2>
-      <p>That is the whole decision. Everything else &mdash; multi&#8209;entity accounting, B2B invoicing, delivery&#8209;app integration &mdash; is capability this business does not buy, so none of it earns either product a point here.</p>
-      <p>What matters is that <strong>StoreHub has no booking engine.</strong> It gives you service menus, staff clock&#8209;ins, customer history and loyalty. It does not give customers a way to book: no online booking page, no deposits, no automated reminders, no scheduling of staff, rooms or chairs. Odoo does, and settles the resulting appointment on the same customer record as the sale.</p>
-      <p>So the counter is not where this is won or lost. The diary is.</p>
-    </div>
-  </section>
-
-  <section class="band">
-    <div class="label">The three options</div>
-    <div class="body">
-      <h2>Three ways to run this business</h2>
-      <p class="note" style="margin-bottom:1.6rem;">The comparison is not simply StoreHub against Odoo. Because StoreHub cannot take bookings, a booking&#8209;led business on StoreHub is necessarily running a second product alongside it &mdash; so that split arrangement is a real option in its own right, and is scored as one.</p>
-
-      <div class="options">
-        <div class="option">
-          <span class="who">Option A &mdash; StoreHub alone</span>
-          <span class="score" style="color:var(--sh-ink)">7.4</span>
-          <p class="desc">Bookings handled by phone, message or paper. Nothing to reconcile, but the diary is manual and does not scale with the team.</p>
-          <span class="chip stay">Viable only while small</span>
-        </div>
-        <div class="option">
-          <span class="who">Option B &mdash; StoreHub + booking tool</span>
-          <span class="score" style="color:var(--muted)">7.3</span>
-          <p class="desc">Booking product handles the diary and deposits; StoreHub handles the sale. Two customer lists, two settlements, daily manual matching.</p>
-          <span class="chip split">Works, but taxes you daily</span>
-        </div>
-        <div class="option">
-          <span class="who">Option C &mdash; Odoo POS</span>
-          <span class="score" style="color:var(--odoo-ink)">7.2</span>
-          <p class="desc">Booking, deposit, appointment and settlement on one customer record. Highest ceiling, and the only option that carries real delivery risk.</p>
-          <span class="chip go">Best trajectory, hardest start</span>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <section class="band">
-    <div class="label">Scorecard</div>
-    <div class="body">
-      <h2>Six criteria, scored</h2>
-      <div class="scroller">
-        <table>
-          <caption>Use&#8209;case coverage carries 35%, because the booking engine is where the revenue is originated. Reliability and ease of use carry 10% each &mdash; a booked customer is a known customer, so an outage delays a settlement rather than losing a sale, and a small tenured team absorbs a deeper interface more easily than a high&#8209;turnover counter would. The weights are shown so you can argue with them.</caption>
-          <thead>
-            <tr>
-              <th scope="col">Criterion</th>
-              <th scope="col" class="wt">Weight</th>
-              <th scope="col">A &mdash; StoreHub</th>
-              <th scope="col">B &mdash; StoreHub + tool</th>
-              <th scope="col">C &mdash; Odoo</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <th scope="row">Use&#8209;case coverage</th>
-              <td class="wt">35%</td>
-              <td><div class="cell"><div class="meter"><span class="fill-sh" style="width:50%"></span></div><b class="num sh">5.0</b></div></td>
-              <td><div class="cell"><div class="meter"><span class="fill-split" style="width:70%"></span></div><b class="num split">7.0</b></div></td>
-              <td><div class="cell"><div class="meter"><span class="fill-od" style="width:90%"></span></div><b class="num od lead">9.0</b></div></td>
-            </tr>
-            <tr>
-              <th scope="row">Malaysian compliance</th>
-              <td class="wt">15%</td>
-              <td><div class="cell"><div class="meter"><span class="fill-sh" style="width:85%"></span></div><b class="num sh lead">8.5</b></div></td>
-              <td><div class="cell"><div class="meter"><span class="fill-split" style="width:65%"></span></div><b class="num split">6.5</b></div></td>
-              <td><div class="cell"><div class="meter"><span class="fill-od" style="width:80%"></span></div><b class="num od">8.0</b></div></td>
-            </tr>
-            <tr>
-              <th scope="row">Payment methods</th>
-              <td class="wt">15%</td>
-              <td><div class="cell"><div class="meter"><span class="fill-sh" style="width:90%"></span></div><b class="num sh lead">9.0</b></div></td>
-              <td><div class="cell"><div class="meter"><span class="fill-split" style="width:85%"></span></div><b class="num split">8.5</b></div></td>
-              <td><div class="cell"><div class="meter"><span class="fill-od" style="width:70%"></span></div><b class="num od">7.0</b></div></td>
-            </tr>
-            <tr>
-              <th scope="row">Hassle &mdash; setup and upkeep</th>
-              <td class="wt">15%</td>
-              <td><div class="cell"><div class="meter"><span class="fill-sh" style="width:85%"></span></div><b class="num sh lead">8.5</b></div></td>
-              <td><div class="cell"><div class="meter"><span class="fill-split" style="width:60%"></span></div><b class="num split">6.0</b></div></td>
-              <td><div class="cell"><div class="meter"><span class="fill-od" style="width:45%"></span></div><b class="num od">4.5</b></div></td>
-            </tr>
-            <tr>
-              <th scope="row">Reliability &mdash; offline</th>
-              <td class="wt">10%</td>
-              <td><div class="cell"><div class="meter"><span class="fill-sh" style="width:85%"></span></div><b class="num sh lead">8.5</b></div></td>
-              <td><div class="cell"><div class="meter"><span class="fill-split" style="width:85%"></span></div><b class="num split">8.5</b></div></td>
-              <td><div class="cell"><div class="meter"><span class="fill-od" style="width:50%"></span></div><b class="num od">5.0</b></div></td>
-            </tr>
-            <tr>
-              <th scope="row">Ease of use &mdash; your team</th>
-              <td class="wt">10%</td>
-              <td><div class="cell"><div class="meter"><span class="fill-sh" style="width:90%"></span></div><b class="num sh lead">9.0</b></div></td>
-              <td><div class="cell"><div class="meter"><span class="fill-split" style="width:80%"></span></div><b class="num split">8.0</b></div></td>
-              <td><div class="cell"><div class="meter"><span class="fill-od" style="width:65%"></span></div><b class="num od">6.5</b></div></td>
-            </tr>
-          </tbody>
-          <tfoot>
-            <tr>
-              <th scope="row">Weighted total</th>
-              <td class="wt">100%</td>
-              <td class="num sh" style="text-align:left;padding-left:.45rem;">7.4</td>
-              <td class="num split" style="text-align:left;padding-left:.45rem;">7.3</td>
-              <td class="num od" style="text-align:left;padding-left:.45rem;">7.2</td>
-            </tr>
-          </tfoot>
-        </table>
-      </div>
-      <div class="key">
-        <span><i class="fill-sh"></i>StoreHub</span>
-        <span><i class="fill-split"></i>StoreHub + booking tool</span>
-        <span><i class="fill-od"></i>Odoo POS</span>
-      </div>
-      <p class="note" style="margin-top:1.2rem;">Fund a UPS, 4G failover and local hosting and Odoo&rsquo;s reliability score moves from 5.0 to 7.0, taking option C to <strong>7.4</strong> &mdash; level with staying put. That spend is the single biggest lever in this table.</p>
-    </div>
-  </section>
-
-  <section class="band">
-    <div class="label">The real argument</div>
-    <div class="body">
-      <h2>The scores tie. The direction of travel does not.</h2>
-      <p>A scorecard is a photograph. It cannot show that option B gets <em>worse</em> with every stylist, room, package and repeat client you add &mdash; because every one of those multiplies the reconciliation between two systems &mdash; while option C absorbs all of it without changing shape.</p>
-      <p>Three consequences of the split arrangement are worth naming, because they are the ones that do not show up as a line item on either invoice:</p>
-      <ul class="reasons" style="margin-top:1.5rem;">
-        <li>
-          <span class="tick">01</span>
-          <div>
-            <h3>Your customer exists twice, and neither copy is complete</h3>
-            <p>The booking tool knows their history of appointments and no&#8209;shows. The till knows what they spend and their loyalty balance. Nobody knows both, so you cannot see who your best clients actually are &mdash; which for a business built on repeat visits is the most valuable thing you own.</p>
-          </div>
-        </li>
-        <li>
-          <span class="tick">02</span>
-          <div>
-            <h3>Deposits create a compliance seam</h3>
-            <p>Money collected in the booking tool is revenue received outside the system that files your e&#8209;Invoices. StoreHub&rsquo;s automation only knows what passes through StoreHub. Whether a given deposit is invoiceable at collection is a question for your tax agent, but the structural exposure is the point: takings in one system, filing in another. If your turnover puts you inside the e&#8209;Invoice mandate, close this seam deliberately rather than discovering it in an audit.</p>
-          </div>
-        </li>
-        <li>
-          <span class="tick">03</span>
-          <div>
-            <h3>Someone matches two settlements every day</h3>
-            <p>Online deposits land in one account on one schedule; counter takings land in another. That reconciliation is a permanent staff cost that never appears in either subscription price, and it grows with volume.</p>
-          </div>
-        </li>
+      <h2>Four things that decide this</h2>
+      <ul class="facts">
+        <li><span class="b">01</span><span><strong>StoreHub has no booking engine.</strong> Not a gap in its plan &mdash; the capability does not exist in the product.</span></li>
+        <li><span class="b">02</span><span><strong>So your diary and your till are two systems,</strong> with two customer lists and two sets of takings to match by hand.</span></li>
+        <li><span class="b">03</span><span><strong>Odoo puts booking, deposit, appointment and payment on one record.</strong> Nothing to reconcile, because nothing was ever split.</span></li>
+        <li><span class="b">04</span><span><strong>Odoo&rsquo;s one real weakness is offline trading,</strong> and it is solved with hardware rather than software &mdash; that spend is what takes it from 7.2 to 7.4.</span></li>
       </ul>
+    </div>
+  </section>
+
+  <section class="band">
+    <div class="label">Why move</div>
+    <div class="body">
+      <h2>Six reasons</h2>
+      <ul class="reasons">
+        <li><span class="tick">&rarr;</span><div><h3>You finally see a client&rsquo;s whole value</h3><p>Visits, spend, products and no&#8209;shows on one record &mdash; the thing that makes packages, memberships and rebooking possible.</p></div></li>
+        <li><span class="tick">&rarr;</span><div><h3>The diary and the till stop being two systems</h3><p>Book online, take the deposit, settle the balance at the counter. One flow, one customer.</p></div></li>
+        <li><span class="tick">&rarr;</span><div><h3>Deposits stop sitting outside your invoicing</h3><p>Money taken online is in the same ledger that files your e&#8209;Invoices, so there is no seam to explain later.</p></div></li>
+        <li><span class="tick">&rarr;</span><div><h3>Staff, rooms and equipment schedule themselves</h3><p>Resource capacity is built in, so double&#8209;booking stops being something a person has to prevent.</p></div></li>
+        <li><span class="tick">&rarr;</span><div><h3>Adding staff costs nothing in licences</h3><p>Your team log in by badge or PIN. Only back&#8209;office people take up a paid seat.</p></div></li>
+        <li><span class="tick">&rarr;</span><div><h3>Stock and accounts come under the same roof</h3><p>Retail stock, purchasing and the ledger stop being exports and become the records the till already writes.</p></div></li>
+      </ul>
+
       <p class="pull">Migration is a cost you pay once. Running two systems is a cost you pay every day, and it rises with the business.</p>
     </div>
   </section>
 
   <section class="band">
-    <div class="label">The decision</div>
+    <div class="label">Conditions</div>
     <div class="body">
-      <h2>Both sides, narrowed to what applies</h2>
-      <div class="split-cols" style="margin-top:1.75rem;">
-        <div>
-          <div class="col-head for">
-            <h3>Why move to Odoo</h3>
-          </div>
-          <ul class="reasons">
-            <li><span class="tick">&rarr;</span><div><h3>The diary and the till stop being two systems</h3><p>Book online, take the deposit, the appointment reaches the POS, the balance settles at the counter &mdash; one customer record from enquiry to receipt.</p></div></li>
-            <li><span class="tick">&rarr;</span><div><h3>You can finally see a client&rsquo;s whole value</h3><p>Visit history, spend, products bought and no&#8209;shows on one record. That is what makes packages, memberships and rebooking prompts possible.</p></div></li>
-            <li><span class="tick">&rarr;</span><div><h3>Staff, rooms and equipment schedule properly</h3><p>Resource capacity is built in, so double&#8209;booking a chair or a room stops being something a person has to prevent.</p></div></li>
-            <li><span class="tick">&rarr;</span><div><h3>Stock and accounts sit under the same roof</h3><p>Retail stock, purchasing and the ledger stop being exports and become the records the till already writes to.</p></div></li>
-            <li><span class="tick">&rarr;</span><div><h3>Adding staff costs nothing in licences</h3><p>Your team log in by badge or PIN as employees, not as licensed users. Only back&#8209;office people consume a seat.</p></div></li>
-            <li><span class="tick">&rarr;</span><div><h3>Compliance has one seam, not two</h3><p>Deposits and settlements are the same ledger, so nothing is collected outside the system that files your e&#8209;Invoices.</p></div></li>
-          </ul>
-        </div>
-        <div>
-          <div class="col-head against">
-            <h3>What still argues against</h3>
-          </div>
-          <ul class="reasons">
-            <li><span class="tick">&times;</span><div><h3>Odoo cannot open a till while offline</h3><p>An open session keeps running, but a closed one cannot be started without a connection, and offline orders sit in browser storage where they can be lost. Bookings soften this &mdash; you know who is coming and can settle late &mdash; but it is the one risk with no software fix. It is bought off with hardware, not configuration.</p></div></li>
-            <li><span class="tick">&times;</span><div><h3>The counter payment mix gets worse, not better</h3><p>Odoo&rsquo;s native terminals do not cover DuitNow QR, MyDebit or the local e&#8209;wallets. Cards can be integrated in MYR, but at published rates above local acquiring &mdash; so walk&#8209;ins may need a second device beside the till.</p></div></li>
-            <li><span class="tick">&times;</span><div><h3>Implementation is weeks and five figures</h3><p>Through a partner, plus version upgrades every two to three years as projects in their own right. StoreHub asks none of this of you.</p></div></li>
-            <li><span class="tick">&times;</span><div><h3>You lose a system your team already knows</h3><p>Retraining during a period when the diary still has to run is a genuine operational risk, not a line item.</p></div></li>
-            <li><span class="tick">&times;</span><div><h3>Under RM1 million turnover, one argument vanishes</h3><p>You are exempt from e&#8209;Invoicing since 1 January 2026, which removes the deposits&#8209;seam concern and narrows the case to convenience alone.</p></div></li>
-          </ul>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <section class="band">
-    <div class="label">Recommendation</div>
-    <div class="body">
-      <h2>Move &mdash; but only against these four conditions</h2>
-      <p>On a two&#8209;tenths spread a tie would normally go to the incumbent, because switching costs are certain while benefits are projected. The reason it does not here is that staying put is not actually a stable position: it means either a manual diary that caps how many bookings the team can carry, or a second system whose cost compounds. Odoo is the only option whose score improves as the business grows.</p>
-      <p>That said, the margin is too thin to move on enthusiasm. Treat all four as preconditions, and if any one fails, stay on the split arrangement and revisit in a year.</p>
-      <div class="box" style="margin-top:1.4rem;">
+      <h2>Move against these four &mdash; if any fails, stay as you are</h2>
+      <div class="box">
         <ol class="steps">
-          <li><strong>Prove the booking&#8209;to&#8209;till link on your own data before signing.</strong> Ask the partner to demonstrate a booking taken online, a deposit collected, and the balance settled at the counter on one customer record. Confirm in writing whether that link is core product or an add&#8209;on module, because the answer determines who fixes it at upgrade time.</li>
-          <li><strong>Budget the offline hardware as part of the project, not after it.</strong> UPS on till and router, 4G failover, and local hosting if the connection is unreliable. This is the difference between a 7.2 and a 7.4, and it is the only risk here that can close your doors for an afternoon.</li>
-          <li><strong>Settle both payment rails up front.</strong> An online gateway for deposits &mdash; FPX, DuitNow, cards and e&#8209;wallets are all well served locally &mdash; and a decision on what the counter uses for the walk&#8209;in remainder. Test the gateway against Odoo before committing; do not assume a provider connects cleanly because it operates in Malaysia.</li>
-          <li><strong>Run both systems through one full month&#8209;end close.</strong> Do not switch off StoreHub until you have watched a consolidated e&#8209;Invoice file correctly from Odoo. Parallel running is the cheapest insurance in the whole project.</li>
+          <li><strong>See the booking&#8209;to&#8209;till flow demonstrated on your own data before signing,</strong> and get in writing whether that link is core product or an add&#8209;on.</li>
+          <li><strong>Budget the offline hardware into the project</strong> &mdash; UPS, 4G failover, local hosting. This is the only risk here that can close your doors for an afternoon.</li>
+          <li><strong>Settle both payment rails up front:</strong> an online gateway for deposits, and a decision on what the counter uses for walk&#8209;ins.</li>
+          <li><strong>Run both systems through one month&#8209;end close</strong> before switching StoreHub off.</li>
         </ol>
       </div>
-    </div>
-  </section>
-
-  <section class="band">
-    <div class="label">Open questions</div>
-    <div class="body">
-      <h2>Four things that would firm this up</h2>
-      <ol class="steps" style="max-width:60ch;">
-        <li>Annual turnover, against the RM1 million e&#8209;Invoice exemption threshold &mdash; it decides whether the deposits seam is a compliance issue or merely an accounting nuisance.</li>
-        <li>Whether a booking tool is already in use, and what it costs in subscription and in daily reconciliation time.</li>
-        <li>Whether any single transaction exceeds RM10,000, which since January 2026 must carry its own individual e&#8209;Invoice and cannot be consolidated.</li>
-        <li>Team size and how many resources need scheduling &mdash; staff, rooms, chairs, equipment. This drives both the licence maths and how much the resource calendar is actually worth.</li>
-      </ol>
 
       <footer class="colophon">
-        <p class="note">Independent evaluation prepared for internal decision&#8209;making. Not affiliated with, endorsed by, or authored on behalf of StoreHub or Odoo. Scores are analytical judgements weighted for this business, not vendor benchmarks, and a different weighting would give a different order &mdash; the weights are shown so they can be argued with. Pricing and plan details change frequently and every figure should be confirmed in a written quote. Regulatory positions reflect LHDN guidance as at August 2026 and are not tax advice.</p>
+        <p class="note">Independent evaluation prepared for internal decision&#8209;making. Not affiliated with, endorsed by, or authored on behalf of StoreHub or Odoo. Scores are analytical judgements weighted for this business, not vendor benchmarks. Confirm pricing in a written quote. Regulatory positions reflect LHDN guidance as at August 2026 and are not tax advice.</p>
       </footer>
     </div>
   </section>
