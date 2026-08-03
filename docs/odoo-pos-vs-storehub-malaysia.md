@@ -33,9 +33,12 @@ immediately, while a missing ERP feature costs money slowly.
 | Hassle (implement, migrate, maintain) | 15% | **8.5** | 4.5 | StoreHub |
 | Ease of use — user/cashier side | 15% | **9.0** | 6.5 | StoreHub |
 | Reliability (offline, power outages) | 20% | **8.5** | 5.0 | StoreHub |
-| Use-case coverage | 15% | 7.0 | **9.0** | Odoo |
+| Use-case coverage | 15% | 6.0 | **9.5** | Odoo |
 | Ease of payment methods | 15% | **9.0** | 6.0 | StoreHub |
-| **Weighted total** | 100% | **8.4 / 10** | **6.5 / 10** | **StoreHub** |
+| **Weighted total** | 100% | **8.3 / 10** | **6.6 / 10** | **StoreHub** |
+
+Use-case coverage assumes a business that wants online bookings settling at the till (see §12).
+StoreHub has no booking engine at all, which is why it scores 6.0 there.
 
 **Separate score, different question:** Odoo evaluated as a *back-office ERP* sitting behind
 an existing POS — accounting, purchasing, stock, manufacturing, multi-entity — scores
@@ -196,7 +199,7 @@ the point of the score.
 
 ---
 
-## 7. Use cases — StoreHub 7.0 / Odoo 9.0
+## 7. Use cases — StoreHub 6.0 / Odoo 9.5
 
 **Where StoreHub is stronger (Malaysia-specific depth):**
 - QR order & pay, Beep ordering/delivery, loyalty, CRM and campaign tools built in.
@@ -329,6 +332,51 @@ upgrade lines that close the gap and usually cross it.
 5. Monthly card volume per outlet, and the current StoreHub Pay rate card.
 6. GrabFood/foodpanda/ShopeeFood volume as a share of sales.
 7. What is being run in spreadsheets today — that list *is* the Odoo business case.
+
+---
+
+## 12. Addendum — bookings and the Appointments question
+
+Added after a follow-up: *if the client wants the Appointments module and similar, does
+switching become the better call?*
+
+**Working assumption for this section:** Odoo Appointments integrates natively with Odoo POS —
+customer books online, pays a deposit, the appointment appears on the POS, balance settles at
+the counter, one customer record throughout.
+
+**StoreHub has no booking engine.** Its service-business offering is service menus, staff
+clock-ins, customer service history, loyalty and analytics. There is no customer-facing
+booking page, no deposits, no automated reminders, no room/chair/resource scheduling. A
+service business on StoreHub is necessarily running a second system and a second customer list.
+
+That is a genuine ceiling, and it drops StoreHub's use-case score from 7.0 to 6.0. It does not
+change anything about offline reliability, implementation hassle, or the local payment mix —
+which is why it narrows the gap without closing it.
+
+### Same scores, three weightings
+
+Base scores are identical across all three profiles. Only the weights change.
+
+| Business shape | Weighting emphasis | StoreHub | Odoo | Verdict |
+|---|---|---:|---:|---|
+| **Counter-led** — café, restaurant, retail floor | Compliance 20, Reliability 20, Use cases 15, Ease 15, Hassle 15, Payments 15 | **8.3** | 6.6 | Stay |
+| **Mixed** — counter plus a real appointment book | Use cases 30, Compliance 15, Reliability 15, Hassle 15, Payments 15, Ease 10 | **7.9** | 7.0 | Stay, add a booking tool |
+| **Booking-led** — bookings are the business, plus stock/purchasing/second entity | Use cases 40, Compliance 15, Payments 15, Reliability 10, Ease 10, Hassle 10 | **7.6** | 7.5 | Toss-up |
+
+In the booking-led profile Odoo trails by a tenth of a point, entirely on offline reliability.
+**If the client funds UPS, 4G failover and local hosting, Odoo's reliability score moves from
+5.0 to 7.0 and the total becomes 7.7 — ahead of StoreHub.** That infrastructure commitment,
+not the software comparison, is the actual decision point for a booking-led business.
+
+### The conclusion this leads to
+
+- **One gap is a tool purchase; three gaps is a platform decision.** If bookings are the only
+  thing missing, a dedicated booking product costs a rounding error against a POS migration.
+  Do not replace a working till to buy one feature.
+- **"Appointments, etc." is the important word.** Appointments alone does not justify the move.
+  Appointments *plus* stock, purchasing, recipes, B2B invoicing and a second entity does —
+  because at that point the cost of fragmentation exceeds the cost of migration.
+- The switch triggers in §9 stand unchanged, with "no booking engine" added as a seventh.
 
 ---
 
