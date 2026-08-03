@@ -4,6 +4,11 @@
 **Situation:** Client currently runs StoreHub. Question is whether to switch to Odoo POS.
 **Verdict up front:** **Do not switch the point of sale. Consider adding Odoo behind it.**
 
+> **Superseded for this client — see §13.** Sections 1–12 are the general comparison. Once the
+> client's profile was narrowed (booking-led; no multi-entity, no B2B, no delivery aggregators),
+> the recommendation changed to a conditional **move to Odoo**. Where §13 conflicts with anything
+> above, §13 governs.
+
 ---
 
 ## 1. Scope and assumptions
@@ -377,6 +382,85 @@ not the software comparison, is the actual decision point for a booking-led busi
   Appointments *plus* stock, purchasing, recipes, B2B invoicing and a second entity does —
   because at that point the cost of fragmentation exceeds the cost of migration.
 - The switch triggers in §9 stand unchanged, with "no booking engine" added as a seventh.
+
+---
+
+## 13. Revised for the client's actual profile — supersedes §1–12
+
+Client profile confirmed: **booking-led operation with a walk-in counter retained.** No
+multi-entity requirement, no B2B sales, no delivery-aggregator channel.
+
+### What this strikes from the analysis
+
+| Removed | Was a point for | Effect |
+|---|---|---|
+| Multi-entity / consolidation | Odoo | Speculative benefit, now worth nothing |
+| B2B and purchase-side e-Invoicing | Odoo | Was Odoo's strongest compliance argument — gone |
+| Delivery aggregator integration | StoreHub | Was one of StoreHub's three biggest advantages — gone |
+
+Net effect **favours Odoo**: the two Odoo strengths removed were speculative, while the
+StoreHub strength removed was doing real work in its favour.
+
+### The baseline was wrong
+
+The comparison in §1–12 was StoreHub vs Odoo. For a booking-led business that is not the
+real choice, because StoreHub has no booking engine — so the actual status quo is
+**StoreHub plus a separate booking tool**. That split arrangement is scored below as its own
+option, and it is the thing Odoo has to beat.
+
+### Revised scorecard
+
+Weights: use-case coverage rises to 35% (bookings originate the revenue); reliability and ease
+of use fall to 10% each — a booked customer is a known customer, so an outage delays a
+settlement rather than losing a sale, and a small tenured team absorbs a deeper interface more
+easily than a high-turnover counter.
+
+| Criterion | Weight | A: StoreHub | B: StoreHub + tool | C: Odoo |
+|---|---:|---:|---:|---:|
+| Use-case coverage | 35% | 5.0 | 7.0 | **9.0** |
+| Malaysian compliance | 15% | **8.5** | 6.5 | 8.0 |
+| Payment methods | 15% | **9.0** | 8.5 | 7.0 |
+| Hassle | 15% | **8.5** | 6.0 | 4.5 |
+| Reliability (offline) | 10% | **8.5** | **8.5** | 5.0 |
+| Ease of use | 10% | **9.0** | 8.0 | 6.5 |
+| **Weighted total** | 100% | **7.4** | **7.3** | **7.2** |
+
+Three options within two-tenths of a point — a statistical tie. Odoo's payments score rises
+from 6.0 to 7.0 versus §8, because most collection moves to online prepayment, a rail Malaysia
+serves well (FPX, DuitNow, cards, e-wallets via Curlec/Razorpay, Fiuu or iPay88). The counter
+remainder is still weaker than StoreHub. **Funding UPS + 4G failover + local hosting moves
+Odoo's reliability from 5.0 to 7.0 and the total to 7.4 — level with staying put.**
+
+### Why the recommendation is nonetheless to move
+
+A tie normally goes to the incumbent, since switching costs are certain and benefits projected.
+That does not apply here because **staying is not a stable position.** Option A caps how many
+bookings the team can carry behind a manual diary; option B carries three costs that compound:
+
+1. **The customer exists twice.** Booking tool holds appointment history; the till holds spend
+   and loyalty. Neither holds both — so the business cannot see who its best clients are,
+   which is the most valuable asset a repeat-visit business has.
+2. **Deposits create a compliance seam.** Money is collected in the booking tool, outside the
+   system that files e-Invoices. Whether a specific deposit is invoiceable at collection is a
+   question for the client's tax agent; the structural exposure — takings in one system, filing
+   in another — is the point, and it only matters if turnover puts them inside the mandate.
+3. **Two settlements reconciled daily.** A permanent staff cost in neither subscription price,
+   rising with volume.
+
+Odoo is the only option whose score improves as the business grows.
+
+### Four preconditions — if any fails, stay split and revisit in a year
+
+1. **Prove the booking-to-till link on their data before signing**, and get in writing whether
+   it is core product or an add-on module — that determines who fixes it at upgrade time.
+   (Research for §12 indicated the POS bridge is a third-party module rather than core Odoo;
+   the client instructed us to assume native, so this must be verified, not assumed.)
+2. **Budget offline hardware into the project**, not after it. UPS, 4G failover, local hosting.
+   This is the 7.2 → 7.4 difference and the only risk that can close the doors for an afternoon.
+3. **Settle both payment rails up front** — online gateway for deposits, a decision for the
+   counter remainder. Test the gateway against Odoo; do not assume a provider connects cleanly
+   because it operates in Malaysia.
+4. **Parallel-run through one full month-end close** before switching StoreHub off.
 
 ---
 
