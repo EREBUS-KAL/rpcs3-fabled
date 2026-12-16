@@ -1816,6 +1816,33 @@ namespace song_layer::formats
 		return -1;
 	}
 
+	// Rescales every tick to `division` ticks per beat (Rock Band MIDIs are 480: every measured custom is).
+	// A note-off is rounded up and everything else down, so a note keeps a length, and no event goes
+	// before the one ahead of it in its track (a rounded-up note-off can otherwise pass a note-on that
+	// shared its tick), so the order holds. Event times move by less than one new tick.
+	inline void rescale_midi(midi_file& midi, std::uint16_t division = 480)
+	{
+		if (midi.division == division || !midi.division)
+		{
+			return;
+		}
+
+		for (midi_track& track : midi.tracks)
+		{
+			std::uint32_t floor_tick = 0;
+
+			for (midi_event& e : track.events)
+			{
+				const std::uint64_t scaled = std::uint64_t{e.tick} * division;
+				const bool off = (e.status & 0xF0) == 0x80 || ((e.status & 0xF0) == 0x90 && e.data.size() == 2 && !e.data[1]);
+				e.tick = std::max(floor_tick, static_cast<std::uint32_t>(off ? (scaled + midi.division - 1) / midi.division : scaled / midi.division));
+				floor_tick = e.tick;
+			}
+		}
+
+		midi.division = division;
+	}
+
 	// Adds a VENUE track holding the three events every measured custom opens with (lighting, a
 	// post-processing look, a camera cut), at the [music_start] event or else at the start. Rock Band 4
 	// exports have none; Magma adds a venue to a song without one and Onyx always writes one (relayed:
@@ -2026,6 +2053,7 @@ namespace song_layer::formats
 	// same rules as parse_midi, which it fails on exactly when parse_midi does.
 	struct midi_summary
 	{
+		std::uint16_t division = 480;
 		std::vector<std::string> names;
 		int drum_mix = -1;
 		double first_note_seconds = -1;
@@ -2053,6 +2081,7 @@ namespace song_layer::formats
 		out = {};
 		const std::uint16_t format = static_cast<std::uint16_t>(p[8] << 8 | p[9]);
 		const std::uint16_t division = static_cast<std::uint16_t>(p[12] << 8 | p[13]);
+		out.division = division;
 
 		if (format > 1 || division == 0 || division & 0x8000)
 		{
@@ -2225,6 +2254,7 @@ namespace song_layer::formats
 	inline midi_summary summarize_midi(const midi_file& midi)
 	{
 		midi_summary out;
+		out.division = midi.division;
 
 		for (const midi_track& track : midi.tracks)
 		{

@@ -848,7 +848,7 @@ namespace
 
 		const bool has_venue = std::find(summary.names.begin(), summary.names.end(), "VENUE") != summary.names.end();
 
-		if (chart_text.empty() && (drum_layout >= 0 || lead_in || !has_venue))
+		if (chart_text.empty() && (drum_layout >= 0 || lead_in || !has_venue || summary.division != 480))
 		{
 			// This notes.mid changes, so now it is parsed in full
 			std::string error;
@@ -858,6 +858,13 @@ namespace
 				song_layer_log.notice("Skipped '%s': notes.mid could not be read (%s)", dir, error);
 				return {};
 			}
+		}
+
+		if (chart_text.empty() && midi.division != 480)
+		{
+			song_layer_log.notice("'%s': notes.mid has %d ticks per beat, rescaled to Rock Band's 480", dir, midi.division);
+			formats::rescale_midi(midi);
+			midi_changed = true;
 		}
 
 		if (chart_text.empty() && drum_layout >= 0)
