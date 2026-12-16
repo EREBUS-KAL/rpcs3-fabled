@@ -862,6 +862,31 @@ void cell_audio_thread::update_config(bool backend_changed)
 	reset_counters();
 }
 
+bool cell_audio_thread::try_update_downmixer_only()
+{
+	// Only for a forced reset with no emulator setting changed, which cellAudioOutConfigure requests whenever the game
+	// changes its output configuration. When the channel count stays the same, the backend stream is opened exactly as
+	// it already is, so only the mix needs the new downmixer. Reopening it holds the mutex below, and with it every
+	// cellAudio call the game makes, for as long as the audio device takes to initialize: over a second on some devices.
+	std::lock_guard lock(mutex);
+
+	if (m_backend_failed || !cfg.backend || !ringbuffer)
+	{
+		return false;
+	}
+
+	const auto [req_ch_cnt, downmix] = AudioBackend::get_channel_count_and_downmixer(0); // CELL_AUDIO_OUT_PRIMARY
+
+	if (static_cast<u32>(req_ch_cnt) != cfg.audio_channels)
+	{
+		return false;
+	}
+
+	cellAudio.notice("Audio output reconfigured for the same %u channels: downmixer %u -> %u, backend stream kept", cfg.audio_channels, static_cast<u32>(cfg.audio_downmix), static_cast<u32>(downmix));
+	cfg.audio_downmix = downmix;
+	return true;
+}
+
 void cell_audio_thread::reset_counters()
 {
 	m_counter = 0;
@@ -935,12 +960,18 @@ void cell_audio_thread::operator()()
 		if (update_req != audio_backend_update::NONE)
 		{
 			cellAudio.warning("Updating cell_audio_thread configuration");
+			bool raw_unchanged = false;
 			{
 				std::lock_guard lock{emu_cfg_upd_m};
+				raw_unchanged = update_req == audio_backend_update::PARAM && cfg.raw == cfg.new_raw;
 				cfg.raw = cfg.new_raw;
 				m_update_configuration = audio_backend_update::NONE;
 			}
-			update_config(update_req == audio_backend_update::ALL);
+
+			if (!raw_unchanged || !g_cfg.audio.keep_stream_on_downmixer_change || !try_update_downmixer_only())
+			{
+				update_config(update_req == audio_backend_update::ALL);
+			}
 		}
 
 		const bool emu_paused = Emu.IsPaused();

@@ -282,6 +282,7 @@ struct cfg_root : cfg::node
 		cfg::_bool low_latency_streaming{ this, "Low Latency Streaming", false, true }; // Halve the backend stream period floor (Cubeb: ~10.7ms -> ~5.3ms) to reduce output latency on modern audio stacks
 		cfg::_int <4, 250> desired_buffer_duration{ this, "Desired Audio Buffer Duration", 34, true };
 		cfg::_bool enable_time_stretching{ this, "Enable Time Stretching", false, true };
+		cfg::_bool keep_stream_on_downmixer_change{ this, "Keep Stream On Downmixer Change", false, true }; // A game that only picks a downmixer for the same channel count gets a new mix, not a reopened backend stream (a WASAPI reopen can take over a second and stalls the game)
 		cfg::_bool disable_sampling_skip{ this, "Disable Sampling Skip", false, true };
 		cfg::_int<0, 100> time_stretching_threshold{ this, "Time Stretching Threshold", 75, true };
 		cfg::_enum<microphone_handler> microphone_type{ this, "Microphone Type", microphone_handler::null };
@@ -348,6 +349,7 @@ struct cfg_root : cfg::node
 		cfg::string hdd_model{this, "HDD Model Name", ""};
 		cfg::string hdd_serial{this, "HDD Serial Number", ""};
 		cfg::node_map_entry sup_argv{ this, "Process ARGV" };
+		cfg::_bool skip_cellgame_delays{ this, "Skip cellGame Hardware Delays", false, true }; // Drop the emulated hardware latency of cellGameDataCheck (120-300 ms a call) and cellGameContentPermit (up to 200 ms)
 	} sys{ this };
 
 	struct node_net : cfg::node

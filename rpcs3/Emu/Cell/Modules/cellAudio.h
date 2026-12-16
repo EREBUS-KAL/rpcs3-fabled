@@ -240,6 +240,8 @@ struct cell_audio_config
 		audio_channel_layout channel_layout = audio_channel_layout::automatic;
 		audio_renderer renderer = audio_renderer::null;
 		audio_provider provider = audio_provider::none;
+
+		bool operator==(const raw_config&) const = default;
 	};
 
 	raw_config new_raw{};
@@ -405,6 +407,7 @@ private:
 	void finish_port_volume_stepping();
 
 	void update_config(bool backend_changed);
+	bool try_update_downmixer_only();
 	void reset_counters();
 
 public:

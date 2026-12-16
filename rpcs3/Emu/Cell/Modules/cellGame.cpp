@@ -2,6 +2,7 @@
 #include "Emu/localized_string.h"
 #include "Emu/emu_callbacks.h"
 #include "Emu/System.h"
+#include "Emu/system_config.h"
 #include "Emu/system_utils.hpp"
 #include "Emu/VFS.h"
 #include "Emu/IdManager.h"
@@ -918,7 +919,10 @@ error_code cellGameDataCheck(u32 type, vm::cptr<char> dirName, vm::ptr<CellGameC
 
 	// This function is incredibly slow, slower for DISC type and even if the game/disc data does not exist
 	// Null size does not change it
-	lv2_sleep(type == CELL_GAME_GAMETYPE_DISC ? 300000 : 120000);
+	if (!g_cfg.sys.skip_cellgame_delays)
+	{
+		lv2_sleep(type == CELL_GAME_GAMETYPE_DISC ? 300000 : 120000);
+	}
 
 	auto [sfo, psf_error] = psf::load(vfs::get(dir + "/PARAM.SFO"));
 
@@ -1060,7 +1064,10 @@ error_code cellGameContentPermit(ppu_thread& ppu, vm::ptr<char[CELL_GAME_PATH_MA
 	}
 
 	// This function is very slow by nature
-	lv2_sleep(utils::sub_saturate<u64>(!perm.temp.empty() || perm.can_create ? 200000 : 2000, get_guest_system_time() - start_sleep), &ppu);
+	if (!g_cfg.sys.skip_cellgame_delays)
+	{
+		lv2_sleep(utils::sub_saturate<u64>(!perm.temp.empty() || perm.can_create ? 200000 : 2000, get_guest_system_time() - start_sleep), &ppu);
+	}
 
 	// Cleanup
 	perm.reset();
