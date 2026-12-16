@@ -4175,8 +4175,8 @@ namespace song_layer::formats
 	// PART KEYS (from the *Single, *DoubleBass and *Keyboard tracks), PART DRUMS, EVENTS, BEAT and a
 	// minimal VENUE. What Rock Band has no place for is
 	// mapped or dropped and listed in notes: taps become forced HOPOs, open notes become green with the
-	// passage around them moved up a lane (an open note under a chord is dropped), lyrics are not
-	// converted (they carry no pitch). Where Onyx (the usual converter) has a rule for the same problem,
+	// passage around them moved up a lane (an open note under a chord is dropped), lyrics become an
+	// unpitched vocals part (they carry no pitch). Where Onyx (the usual converter) has a rule for the same problem,
 	// this follows it; the comments say where.
 	inline chart_result chart_to_midi(std::string_view text, const chart_options& options)
 	{
@@ -4907,6 +4907,217 @@ namespace song_layer::formats
 			}
 		}
 
+		// ---- Vocals, from the lyrics ----
+		// A .chart's lyrics ([Events] "lyric ...") carry no pitch, so they become Rock Band's unpitched
+		// ("talky") syllables: the lyric marked '#' after any joining '-' or '=' (as 1,090 official
+		// syllables write "ma-#" and none "ma#-"), kept if already '#' or '^', a trailing '*' read as '#'.
+		// Rich-text tags go, '_' and the section sign become spaces, and the display marks '%', '/' and
+		// '$' go (YARG.Core LyricSymbols.cs, MIT, read for what each means). A "+" (a pitch slide)
+		// lengthens the syllable before it. Each syllable is a note on one pitch (60) from its lyric to the
+		// next one or the phrase's end, less a 32nd, at most a beat. Phrases (note 105) run from each
+		// phrase_start to the next phrase_start or phrase_end; a chart with lyrics and no phrase_start gets
+		// one wherever two syllables are more than two beats apart. Lyrics outside every phrase, and
+		// phrases from [end] on, are dropped.
+		if (const auto* ev = find("Events"))
+		{
+			struct syllable
+			{
+				std::uint64_t tick;
+				std::string text;
+			};
+
+			std::vector<syllable> lyrics;
+			std::vector<std::uint64_t> starts, stops;
+
+			for (const chart_line& l : ev->lines)
+			{
+				if (l.kind != "E")
+				{
+					continue;
+				}
+
+				if (l.text.substr(0, 6) == "lyric ")
+				{
+					std::string t = strip_rich_text(l.text.substr(6));
+
+					for (std::size_t at = 0; (at = t.find("\xC2\xA7", at)) != std::string::npos;)
+					{
+						t.replace(at, 2, " ");
+					}
+
+					std::replace(t.begin(), t.end(), '_', ' ');
+					std::erase_if(t, [](char c) { return c == '%' || c == '/' || c == '$'; });
+
+					while (!t.empty() && t.front() == ' ')
+					{
+						t.erase(t.begin());
+					}
+
+					while (!t.empty() && t.back() == ' ')
+					{
+						t.pop_back();
+					}
+
+					if (!t.empty())
+					{
+						lyrics.push_back({l.tick, std::move(t)});
+					}
+				}
+				else if (l.text == "phrase_start")
+				{
+					starts.push_back(l.tick);
+				}
+				else if (l.text == "phrase_end")
+				{
+					stops.push_back(l.tick);
+				}
+			}
+
+			std::stable_sort(lyrics.begin(), lyrics.end(), [](const syllable& x, const syllable& y) { return x.tick < y.tick; });
+			std::sort(starts.begin(), starts.end());
+			std::sort(stops.begin(), stops.end());
+
+			// Phrases as [start, stop) in chart ticks
+			std::vector<std::pair<std::uint64_t, std::uint64_t>> phrases;
+			const std::uint64_t beat = res;
+
+			if (!lyrics.empty() && starts.empty())
+			{
+				std::uint64_t from = lyrics.front().tick;
+
+				for (std::size_t i = 1; i <= lyrics.size(); i++)
+				{
+					if (i == lyrics.size() || lyrics[i].tick - lyrics[i - 1].tick > 2 * beat)
+					{
+						phrases.emplace_back(from, lyrics[i - 1].tick + beat);
+
+						if (i < lyrics.size())
+						{
+							from = lyrics[i].tick;
+						}
+					}
+				}
+			}
+
+			for (std::size_t i = 0; i < starts.size(); i++)
+			{
+				if (i && starts[i] == starts[i - 1])
+				{
+					continue;
+				}
+
+				std::uint64_t stop = UINT64_MAX;
+
+				if (const auto next = std::upper_bound(starts.begin(), starts.end(), starts[i]); next != starts.end())
+				{
+					stop = *next;
+				}
+
+				if (const auto it = std::upper_bound(stops.begin(), stops.end(), starts[i]); it != stops.end())
+				{
+					stop = std::min(stop, *it);
+				}
+
+				if (stop == UINT64_MAX)
+				{
+					// The last phrase, left open: a beat past its last syllable
+					std::uint64_t last = starts[i];
+
+					for (const syllable& y : lyrics)
+					{
+						if (y.tick >= starts[i])
+						{
+							last = y.tick;
+						}
+					}
+
+					stop = last + beat;
+				}
+
+				phrases.emplace_back(starts[i], stop);
+			}
+
+			std::erase_if(phrases, [&](const auto& ph) { return ph.first >= end || ph.second <= ph.first; });
+
+			for (auto& ph : phrases)
+			{
+				ph.second = std::min(ph.second, end);
+			}
+
+			detail::track_builder vocals;
+			vocals.text(0, "PART VOCALS", 0x03);
+			std::size_t used = 0, dropped = 0, slides = 0, phrase_count = 0;
+			constexpr std::uint32_t gap = 15, longest = 480;
+
+			for (const auto& [from, to] : phrases)
+			{
+				std::vector<std::pair<std::uint64_t, std::string>> in;
+
+				for (const syllable& y : lyrics)
+				{
+					if (y.tick < from || y.tick >= to)
+					{
+						continue;
+					}
+
+					// A slide carries the syllable before it on; it has no text of its own
+					if (y.text.find('+') != std::string::npos && std::all_of(y.text.begin(), y.text.end(), [](char c) { return c == '+' || c == '-' || c == '='; }))
+					{
+						slides++;
+						continue;
+					}
+
+					std::string t = y.text;
+
+					if (t.back() == '*')
+					{
+						t.back() = '#';
+					}
+					else if (t.back() != '#' && t.back() != '^')
+					{
+						t += '#';
+					}
+
+					in.emplace_back(y.tick, std::move(t));
+				}
+
+				if (in.empty())
+				{
+					continue;
+				}
+
+				for (std::size_t i = 0; i < in.size(); i++)
+				{
+					const std::uint32_t at = out(in[i].first);
+					const std::uint32_t room = out(i + 1 < in.size() ? in[i + 1].first : to) - at;
+					const std::uint32_t length = std::min(longest, room > 2 * gap ? room - gap : std::max<std::uint32_t>(1, room / 2));
+					vocals.text(at, in[i].second, 0x05);
+					vocals.note(at, length, 60);
+				}
+
+				vocals.note(out(from), out(to) - out(from), 105);
+				used += in.size();
+				phrase_count++;
+			}
+
+			for (const syllable& y : lyrics)
+			{
+				dropped += std::none_of(phrases.begin(), phrases.end(), [&](const auto& ph) { return y.tick >= ph.first && y.tick < ph.second; });
+			}
+
+			if (used)
+			{
+				parts.push_back(vocals.build());
+				result.notes.push_back("lyrics became an unpitched vocals part: " + std::to_string(used) + " syllable(s) in " + std::to_string(phrase_count) + " phrase(s)" +
+					(starts.empty() ? " (phrases made from gaps: the chart has none)" : "") + (slides ? ", " + std::to_string(slides) + " slide(s) folded in" : "") +
+					(dropped ? ", " + std::to_string(dropped) + " outside every phrase dropped" : ""));
+			}
+			else if (!lyrics.empty())
+			{
+				result.notes.push_back("lyrics are not converted (none falls inside a phrase)");
+			}
+		}
+
 		detail::track_builder events;
 		events.text(0, "EVENTS", 0x03);
 		events.text(out(music_start), "[crowd_normal]");
@@ -4916,8 +5127,6 @@ namespace song_layer::formats
 
 		if (const auto* ev = find("Events"))
 		{
-			bool lyrics = false;
-
 			for (const chart_line& l : ev->lines)
 			{
 				if (l.kind == "E" && l.text.substr(0, 8) == "section ")
@@ -4929,13 +5138,8 @@ namespace song_layer::formats
 					}
 				}
 
-				lyrics |= l.kind == "E" && l.text.substr(0, 6) == "lyric ";
 			}
 
-			if (lyrics)
-			{
-				result.notes.push_back("lyrics are not converted (a .chart gives them no pitch)");
-			}
 		}
 
 		// Practice mode needs sections; without any, Onyx writes the ten 10% ones Rock Band has names
