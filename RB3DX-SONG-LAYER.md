@@ -440,8 +440,18 @@ so per song.
     knows to `prc_` symbols, and so shows localized names; not embedded here.
   - A chart without sections gets the ten 10% ones Rock Band has names for (`prc_ugc_section_10_N`).
   - `BEAT` is generated, and `VENUE` gets the three events every custom opens with.
+- **Vocals, from the lyrics**: a `.chart`'s lyrics carry no pitch, so they become a `PART VOCALS`
+  of Rock Band's unpitched ("talky") syllables, scored on voice rather than pitch. Each lyric is
+  marked `#` after any `-` / `=` join, as official vocals write it (1,090 `ma-#`, no `ma#-`), and
+  sits on a note (pitch 60) running to the next syllable or the phrase's end, less a 32nd, at most
+  a beat; a `+` slide lengthens the syllable before it. Phrases (note 105) run from each
+  `phrase_start` to the next start or a `phrase_end`; a chart without any `phrase_start` gets
+  phrases from gaps over two beats. Rich-text tags and display-only marks go. Tested on the 6
+  library charts with lyrics: all 3,388 syllables land, the chart's text in order, inside their
+  phrases; every other track is byte-identical to the conversion without vocals. **Unverified**
+  in the game, including how an all-talky part scores; there is no overdrive in it.
 - **Not converted**: rhythm, co-op lead and six-fret tracks (Rock Band has no part for them, and
-  the log says so), lyrics (a `.chart` gives them no pitch), the chart's `Offset` (YARG ignores it too;
+  the log says so), the chart's `Offset` (YARG ignores it too;
   song.ini's `delay` is applied, see above). No chart in this library has bass or keys: the test copies each chart's guitar
   sections as bass and keys and checks the tracks come out equal, minus the markers on keys.
 
@@ -498,7 +508,7 @@ The proof is still: a layer song playing, with a log excerpt showing the MOGG an
   Still open: 0x0C/0x0D MOGGs (10 of the 35 here).
 - **Clone Hero charts**: `.chart` → MIDI is done, guitar, bass, keys and drums (see "Clone Hero
   charts", including reduced difficulties). `BEAT` / `EVENTS` are made for a `notes.mid` without
-  them. Still open: vocals from lyrics.
+  them; lyrics become unpitched vocals.
 - A settings entry in the GUI's VFS tab.
 
 ## Prior art
