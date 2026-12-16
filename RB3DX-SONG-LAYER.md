@@ -249,11 +249,26 @@ byte for byte.
      all 283 library MIDIs into that layout: each comes back equal to the ordinary preparation of
      the original apart from its solos, with all 13,046 phrases on 116. None here sets 103, so it
      is **unverified** on a real one.
-  4. **Drum layout**, when the stems fit no split of the MIDI's (see **Audio** above).
-  5. **Venue**, below.
-  6. **Lead-in**, below (raised when song.ini's `delay` needs room).
+  4. **5-lane drums** (Guitar Hero's kit: green on note 101 for Expert), when song.ini's
+     `five_lane_drums` says so or, without it, a note sits on lane 5 (YARG decides it that way).
+     Mapped by the table YARG plays 5-lane on a 4-lane kit with (MIT, read for behaviour), which the
+     `.chart` path also uses: red stays, yellow is the yellow cymbal, blue the blue tom, orange the
+     green cymbal, green the green tom; an orange beside a green goes to the blue cymbal unless a
+     blue shares the instant, and then the green is dropped. The file's tom markers go (YARG ignores
+     them in 5-lane) and each tom gets one, short of its lane's next note; one marker serves every
+     difficulty, so a tom and another difficulty's cymbal on one lane and tick go to the tom
+     (counted in the log). Tested by rewriting every library `PART DRUMS` as a 5-lane file would
+     hold it: the 172 with a green tom come back note for note (804,527 drum notes, no conflicts,
+     other tracks byte-identical), the 111 without are left alone, and 4 hand cases pass. None here
+     is 5-lane, so it is **unverified** on a real one.
+  5. **Drum layout**, when the stems fit no split of the MIDI's (see **Audio** above).
+  6. **Venue**, below.
+  7. **Lead-in**, below (raised when song.ini's `delay` needs room).
 
-  With nothing removed, the output equals the inline pipeline it replaced on all 283.
+  With nothing removed, the output equals the inline pipeline it replaced on all 283. All of it at
+  once (a copy of each library MIDI at 960 ticks, without `BEAT`, `EVENTS` or `VENUE`, star power
+  on 103, a 1.5 s delay) serves all 283 with every playable note of the original within 3 ms of
+  its place plus the lead-in (2,789,246 notes), star power back on 116 and the structure whole.
 - **Venue**: a `notes.mid` without a `VENUE` track (all 65 of them here are Rock Band 4 exports)
   gets the three events every measured custom opens with, at `[music_start]`. Magma adds a venue
   to a song without one and Onyx always writes one (**relayed**); whether the game needs it is
