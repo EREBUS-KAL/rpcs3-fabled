@@ -14,6 +14,18 @@ on:
     branches:
       - master
   workflow_dispatch:
+    inputs:
+      cpu_baseline:
+        description: 'Code-generation baseline for the emulator itself (avx2 needs a Haswell/Zen or newer CPU)'
+        type: choice
+        options:
+          - generic
+          - avx2
+        default: generic
+      publish:
+        description: 'Publish the build as a prerelease on this repo'
+        type: boolean
+        default: false
 
 concurrency:
   group: windows-build-${{ github.ref }}
@@ -105,7 +117,8 @@ jobs:
 
       - name: Compile RPCS3
         shell: pwsh
-        run: msbuild rpcs3.sln /p:Configuration=Release /v:minimal /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:CLToolPath=${{ env.CCACHE_BIN_DIR }} /p:UseMultiToolTask=true /p:CustomAfterMicrosoftCommonTargets="${{ github.workspace }}\buildfiles\msvc\ci_only.targets"
+        # cpu_baseline=avx2 layers /arch:AVX2 on top of ci_only.targets (see fabled_avx2.targets)
+        run: msbuild rpcs3.sln /p:Configuration=Release /v:minimal /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:CLToolPath=${{ env.CCACHE_BIN_DIR }} /p:UseMultiToolTask=true /p:CustomAfterMicrosoftCommonTargets="${{ github.workspace }}\buildfiles\msvc\${{ inputs.cpu_baseline == 'avx2' && 'fabled_avx2.targets' || 'ci_only.targets' }}"
 
       - name: Pack up build artifacts
         run: |
@@ -115,19 +128,22 @@ jobs:
       - name: Upload artifacts (7z)
         uses: actions/upload-artifact@main
         with:
-          name: rpcs3-windows-x64
+          name: rpcs3-windows-x64-${{ inputs.cpu_baseline || 'generic' }}
           path: ${{ env.BUILD_ARTIFACTSTAGINGDIRECTORY }}
           compression-level: 0
           if-no-files-found: error
 
       - name: Publish Windows build to this repo's Releases
-        if: github.event_name != 'pull_request'
+        # Pushes to master always publish; manual runs only when asked to
+        if: github.event_name == 'push' || inputs.publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CPU_BASELINE: ${{ inputs.cpu_baseline || 'generic' }}
         run: |
           set -e
-          TAG="win-v${AVVER}"
-          TITLE="RPCS3 Fabled ${AVVER} (Windows x64)"
+          SUFFIX=""; [ "$CPU_BASELINE" = "avx2" ] && SUFFIX="-avx2"
+          TAG="win-v${AVVER}${SUFFIX}"
+          TITLE="RPCS3 Fabled ${AVVER}${SUFFIX} (Windows x64)"
           NOTES=$(cat <<EOF
           Automated Windows x64 build of \`${GITHUB_REPOSITORY}\` @ \`${GITHUB_SHA}\`.
 
