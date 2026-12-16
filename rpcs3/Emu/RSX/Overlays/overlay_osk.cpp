@@ -641,10 +641,14 @@ namespace rsx
 			if (!pad_input_enabled || ignore_device_events)
 				return;
 
-			if (input_device.exchange(CELL_OSKDIALOG_INPUT_DEVICE_PAD) != CELL_OSKDIALOG_INPUT_DEVICE_PAD)
+			if (const auto previous_device = input_device.exchange(CELL_OSKDIALOG_INPUT_DEVICE_PAD); previous_device != CELL_OSKDIALOG_INPUT_DEVICE_PAD)
 			{
-				osk.notice("on_button_pressed: sending CELL_SYSUTIL_OSKDIALOG_INPUT_DEVICE_CHANGED with CELL_OSKDIALOG_INPUT_DEVICE_PAD");
-				sysutil_send_system_cmd(CELL_SYSUTIL_OSKDIALOG_INPUT_DEVICE_CHANGED, CELL_OSKDIALOG_INPUT_DEVICE_PAD);
+				// With the keyboard for system dialogs only, the game never heard of the keyboard, so going back to the pad is no change to it.
+				if (!(g_cfg.io.keyboard_dialogs_only && previous_device == CELL_OSKDIALOG_INPUT_DEVICE_KEYBOARD))
+				{
+					osk.notice("on_button_pressed: sending CELL_SYSUTIL_OSKDIALOG_INPUT_DEVICE_CHANGED with CELL_OSKDIALOG_INPUT_DEVICE_PAD");
+					sysutil_send_system_cmd(CELL_SYSUTIL_OSKDIALOG_INPUT_DEVICE_CHANGED, CELL_OSKDIALOG_INPUT_DEVICE_PAD);
+				}
 			}
 
 			if (input_device != CELL_OSKDIALOG_INPUT_DEVICE_PAD)
@@ -899,8 +903,16 @@ namespace rsx
 
 			if (input_device.exchange(CELL_OSKDIALOG_INPUT_DEVICE_KEYBOARD) != CELL_OSKDIALOG_INPUT_DEVICE_KEYBOARD)
 			{
-				osk.notice("on_key_pressed: sending CELL_SYSUTIL_OSKDIALOG_INPUT_DEVICE_CHANGED with CELL_OSKDIALOG_INPUT_DEVICE_KEYBOARD");
-				sysutil_send_system_cmd(CELL_SYSUTIL_OSKDIALOG_INPUT_DEVICE_CHANGED, CELL_OSKDIALOG_INPUT_DEVICE_KEYBOARD);
+				if (g_cfg.io.keyboard_dialogs_only)
+				{
+					// The game is shown no keyboard, so it is not told one is in use either.
+					osk.notice("on_key_pressed: keyboard in use; not telling the game (Keyboard for system dialogs only)");
+				}
+				else
+				{
+					osk.notice("on_key_pressed: sending CELL_SYSUTIL_OSKDIALOG_INPUT_DEVICE_CHANGED with CELL_OSKDIALOG_INPUT_DEVICE_KEYBOARD");
+					sysutil_send_system_cmd(CELL_SYSUTIL_OSKDIALOG_INPUT_DEVICE_CHANGED, CELL_OSKDIALOG_INPUT_DEVICE_KEYBOARD);
+				}
 			}
 
 			if (input_device != CELL_OSKDIALOG_INPUT_DEVICE_KEYBOARD)

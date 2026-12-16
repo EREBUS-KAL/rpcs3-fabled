@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "KeyboardHandler.h"
+#include "Emu/system_config.h"
 
 LOG_CHANNEL(input_log, "Input");
 
@@ -66,6 +67,20 @@ keyboard_consumer& KeyboardHandlerBase::AddConsumer(keyboard_consumer::identifie
 		keyboard_consumer& consumer = m_consumers[id];
 		consumer = keyboard_consumer(id);
 		Init(consumer, max_connect);
+
+		if (id == keyboard_consumer::identifier::cellKb && g_cfg.io.keyboard_dialogs_only)
+		{
+			// rpcs3-fabled: the host keyboard serves RPCS3's own dialogs (the native on-screen keyboard) and the
+			// game is shown none connected, as with the Null handler. For games that crash on keyboard input
+			// (Rock Band 3 Deluxe, on Enter) but whose text entry goes through the system OSK.
+			KbInfo& info = consumer.GetInfo();
+			const u32 game_max_connect = info.max_connect;
+			info = {};
+			info.max_connect = game_max_connect;
+			consumer.GetKeyboards().clear();
+			input_log.notice("Keyboard for system dialogs only: the game is shown no keyboard (max_connect=%d)", game_max_connect);
+		}
+
 		return consumer;
 	}
 
