@@ -132,6 +132,7 @@ namespace
 		std::vector<u8> midi_data; // the MIDI served instead: a converted notes.chart, or notes.mid with a lead-in or another drum layout
 		u32 lead_in_ms = 0;        // silence added before the song's notes, in the MIDI
 		u32 audio_delay_ms = 0;    // silence added before the audio: the lead-in less song.ini's delay
+		s64 hopo_threshold = 170;  // songs.dta's natural HOPO threshold, in 480ths of a beat
 		std::string art_path;      // a song folder's album.png / album.jpg
 		bool album_art = false;    // gen/<short>_keep.png_ps3 was written for this entry
 		std::vector<audio_input> inputs;
@@ -302,6 +303,25 @@ namespace
 	{
 		const auto found = ini.find(key);
 		return found != ini.end() && (fmt::to_lower(found->second) == "true" || found->second == "1");
+	}
+
+	// song.ini's natural-HOPO settings (see formats::hopo_threshold)
+	formats::hopo_settings ini_hopo(const std::map<std::string, std::string>& ini)
+	{
+		formats::hopo_settings out;
+		out.frequency = std::max<s64>(0, ini_int(ini, "hopo_frequency", 0));
+
+		if (const auto found = ini.find("eighthnote_hopo"); found != ini.end() && !found->second.empty())
+		{
+			out.eighth_note = ini_bool(ini, "eighthnote_hopo") ? 1 : 0;
+		}
+
+		if (const s64 index = ini_int(ini, "hopofreq", -1); index >= 0 && index <= 5)
+		{
+			out.freq_index = static_cast<int>(index);
+		}
+
+		return out;
 	}
 
 	std::string ini_str(const std::map<std::string, std::string>& ini, const std::string& key, std::string_view fallback)
@@ -564,12 +584,9 @@ namespace
 
 		out += "      (drum_solo (seqs (kick.cue snare.cue tom1.cue tom2.cue crash.cue)))\n";
 		out += "      (drum_freestyle (seqs (kick.cue snare.cue hat.cue ride.cue crash.cue)))\n";
-		// The natural HOPO threshold in ticks: song.ini's hopo_frequency where it has one, else Rock Band's
-		// 170. The official Rock Band exports here set it (170 on 170 songs; 250, 90, 95 or 92 on 22),
-		// presumably from their own songs.dta. A converted .chart forces every note, so there it changes
-		// nothing.
-		const s64 hopo = ini_int(ini, "hopo_frequency", 170);
-		out += fmt::format("      (hopo_threshold %d)\n", hopo > 0 && hopo <= 1920 ? hopo : 170);
+		// The natural HOPO threshold (see the scan). A converted .chart forces every note, so there it
+		// changes nothing.
+		out += fmt::format("      (hopo_threshold %d)\n", song.hopo_threshold);
 		out += "   )\n";
 		out += "   (bank sfx/tambourine_bank.milo)\n";
 		out += "   (drum_bank sfx/kit01_bank.milo)\n";
@@ -739,6 +756,7 @@ namespace
 			const fs::file file(dir + chart->second);
 			chart_text = file ? file.to_string() : std::string();
 			chart_options.pro_drums = ini_bool(ini, "pro_drums");
+			chart_options.hopo = ini_hopo(ini);
 			chart_options.five_lane_drums = ini_bool(ini, "five_lane_drums");
 			formats::chart_result converted = formats::chart_to_midi(chart_text, chart_options);
 
@@ -758,6 +776,24 @@ namespace
 			{
 				parts.emplace(name);
 			}
+		}
+
+		// songs.dta's natural HOPO threshold, in 480ths of a beat: song.ini's hopo_frequency (in the MIDI's
+		// own ticks) where it has one, eighthnote_hopo or hopofreq as YARG reads them, else Rock Band's 170.
+		// The official Rock Band exports here set hopo_frequency (170 on 170 songs; 250, 90, 95 or 92 on
+		// 22), presumably from their own songs.dta.
+		if (const formats::hopo_settings hopo = ini_hopo(ini); hopo.frequency > 0)
+		{
+			song.hopo_threshold = hopo.frequency * 480 / std::max<s64>(1, summary.division);
+		}
+		else if (hopo.eighth_note >= 0 || hopo.freq_index >= 0)
+		{
+			song.hopo_threshold = formats::hopo_threshold(hopo, 480, false);
+		}
+
+		if (song.hopo_threshold <= 0 || song.hopo_threshold > 1920)
+		{
+			song.hopo_threshold = 170;
 		}
 
 		std::set<std::string> used;

@@ -2752,8 +2752,45 @@ namespace song_layer::formats
 
 	// ---- Clone Hero / Moonscraper .chart to a Rock Band MIDI ----
 
+	// song.ini's natural-HOPO settings, as YARG reads them (see hopo_threshold)
+	struct hopo_settings
+	{
+		std::int64_t frequency = 0; // hopo_frequency, in the chart's ticks; 0 when unset
+		int eighth_note = -1;       // eighthnote_hopo: 1 true, 0 false, -1 unset
+		int freq_index = -1;        // hopofreq (0-5), -1 unset
+	};
+
+	// The natural HOPO threshold in ticks at `resolution` per beat, the way YARG works it out (YARG.Core,
+	// MIT, read for behaviour: SongEntry.IniBase.cs and ChartReader.cs): hopo_frequency when it is above
+	// 0; else a half beat with eighthnote_hopo true, a third with it false; else hopofreq's 1/24, 1/16,
+	// 1/12, 1/8, 1/6 or 1/4 of a whole note for 0-5; else a third of a beat. A .chart adds
+	// resolution / 192 to all but hopo_frequency, which makes the default Clone Hero's 65 at 192. A note
+	// is a natural HOPO when it is at most this far after the previous one (MoonNote.cs).
+	inline std::int64_t hopo_threshold(const hopo_settings& ini, std::int64_t resolution, bool chart)
+	{
+		if (ini.frequency > 0)
+		{
+			return ini.frequency;
+		}
+
+		static constexpr std::int64_t freq_denominators[] = {24, 16, 12, 8, 6, 4};
+		std::int64_t ticks = resolution / 3;
+
+		if (ini.eighth_note >= 0)
+		{
+			ticks = resolution / (ini.eighth_note ? 2 : 3);
+		}
+		else if (ini.freq_index >= 0 && ini.freq_index <= 5)
+		{
+			ticks = 4 * resolution / freq_denominators[ini.freq_index];
+		}
+
+		return chart ? ticks + static_cast<std::int64_t>(static_cast<double>(resolution) / 192.0) : ticks;
+	}
+
 	struct chart_options
 	{
+		hopo_settings hopo;            // song.ini's natural-HOPO settings
 		int drum_mix = 0;              // the [mix N drumsN] layout written for every difficulty
 		bool pro_drums = false;        // song.ini pro_drums: yellow, blue, green without a cymbal flag are toms
 		bool five_lane_drums = false;  // song.ini five_lane_drums (also assumed when a drum track uses lane 5)
@@ -3482,6 +3519,7 @@ namespace song_layer::formats
 		}
 
 		const std::uint64_t res = static_cast<std::uint64_t>(resolution);
+		const std::uint64_t hopo_ticks = static_cast<std::uint64_t>(std::max<std::int64_t>(0, hopo_threshold(options.hopo, resolution, true)));
 		const auto out = [&](std::uint64_t tick) { return static_cast<std::uint32_t>((tick * 480 * 2 + res) / (res * 2)); };
 
 		// Tempo map and time signatures
@@ -3721,10 +3759,11 @@ namespace song_layer::formats
 					}
 				}
 
-				// Clone Hero's HOPO rule (Moonscraper's, as Onyx has it), with the default threshold of 65
-				// ticks at 192 per beat: one note, no further than that after the previous one, and not the
-				// same colours as it (so a note after a chord counts, even one of the chord's) is a HOPO; a
-				// chord is not. The forced flag flips that; a tap is always a HOPO here.
+				// Clone Hero's HOPO rule (Moonscraper's, as Onyx and YARG have it), with song.ini's threshold
+				// as YARG reads it (hopo_threshold; 65 ticks at 192 per beat by default): one note, no further
+				// than that after the previous one, and not the same colours as it (so a note after a chord
+				// counts, even one of the chord's) is a HOPO; a chord is not. The forced flag flips that; a
+				// tap is always a HOPO here.
 				//
 				// Sustains follow Onyx's Rock Band rule, since the game cannot hold one fret while another
 				// is played: a chord holds as long as its longest note, ends 1/8 beat before the next one,
@@ -3771,7 +3810,7 @@ namespace song_layer::formats
 						count += (colours >> b) & 1;
 					}
 
-					const bool natural = i > 0 && count == 1 && (c.tick - list[i - 1].tick) * 192 <= 65 * res && colours != previous_colours;
+					const bool natural = i > 0 && count == 1 && c.tick - list[i - 1].tick <= hopo_ticks && colours != previous_colours;
 					g.hopo = c.tap || (natural != c.forced);
 					previous_colours = colours;
 					taps += c.tap && from == d ? 1 : 0;
