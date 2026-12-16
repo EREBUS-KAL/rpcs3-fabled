@@ -124,6 +124,25 @@ byte for byte.
 - **Coverage of this library (measured** with a scan of `E:\GAMES\YARC\Songs`): 301 song folders;
   283 have a `notes.mid` with `BEAT` and `EVENTS` tracks and load; 18 are `.chart`-only and are
   skipped. Stems found: 1,846 `.ogg`, 13 `.mp3`.
+- **Downloaded customs (Rock Band packages, `CON` / `LIVE`)** anywhere in the folder, usually named
+  `..._rb3con` with no extension. The layer reads the Xbox 360 STFS container itself
+  (`song_layer_formats.h`, no emulator dependencies) and adds each song in its `songs.dta`:
+  - the DTA entry goes into the layer's `songs.dta` with three fixes: a text `song_id` becomes a
+    number (the layer's own songs use numbers; how the PS3 game treats text ids is
+    **unverified**), `rating 4` (Unrated) becomes 2 (**relayed**, Onyx: Unrated is locked on PS3),
+    and `album_art` is turned off because the Xbox art is not converted yet;
+  - the MIDI is copied as `<folder>.mid.edat` and the lipsync `.milo_xbox` as `gen/<folder>.milo_ps3`
+    at boot (that an Xbox milo works on PS3 is **unverified**);
+  - the MOGG is copied out when first needed: 0x0B as it is, 0x0A encrypted as 0x0B with the
+    package's own seek map kept. 0x0C and later use other keys and are skipped with a log line.
+  - **measured** on this library: 35 packages, all one song each, all single-hash-table STFS. 25
+    load (19 with 0x0A MOGGs, 6 with 0x0B); 10 are skipped (0x0C: 4, 0x0D: 6). 15 have text song
+    ids, 5 are rated 4, all 35 have album art.
+  - **Tested offline**, not in the game: a standalone build of the header extracted all 175 files of
+    the 35 packages byte-identical to an independent Python extractor (whose 0x0A/0x0B MOGGs parse
+    as Ogg from start to end), and its DTA fixes changed exactly the three values in all 35 entries.
+    Negative controls: one altered expected hash is reported as a difference; with the rating fix
+    switched off, exactly the 5 unrated songs fail.
 - **Audio**: one MOGG per song, built by an external ffmpeg with libvorbis. Every stem becomes
   stereo, in Onyx's channel order (drums, bass, guitar, vocals, keys, backing, crowd); a charted part
   with no stem gets one silent channel, because the game freezes when a part owns no channel
@@ -206,10 +225,8 @@ The proof is still: a layer song playing, with a log excerpt showing the MOGG an
   game.
 - **Empty lipsync milo**, written by our own serializer from the container format (Onyx's is GPL-3).
 - **Album art**: `album.png`/`.jpg` → `png_ps3` (DXT1 with mipmaps).
-- **Downloaded customs (`rb3con`, Xbox CON)**: read the STFS container, take `songs.dta`, MOGG,
-  MIDI and milo as they are, and byte-swap `png_xbox` into `png_ps3`. This covers the "DLC
-  downloaded online" case: 35 such files are in the library today (**measured**). Their MOGGs are
-  0x0A (19), 0x0B (6), 0x0C (4) and 0x0D (6); 0x0C and 0x0D use other keys.
+- **Downloaded customs (`rb3con`, Xbox CON)**: done for 0x0A/0x0B MOGGs (see "What v0 does").
+  Still open: album art (`png_xbox` -> `png_ps3`), and 0x0C/0x0D MOGGs (10 of the 35 here).
 - **Clone Hero charts**: `.chart` → MIDI, and generate `BEAT`/`EVENTS`/`[end]` for MIDIs without
   them (the 18 skipped songs, and CH-only charts in general).
 - A settings entry in the GUI's VFS tab.

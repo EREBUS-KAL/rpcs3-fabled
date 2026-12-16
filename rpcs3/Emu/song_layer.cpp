@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "song_layer.h"
+#include "song_layer_formats.h"
 
 #include "Emu/System.h"
 #include "Emu/VFS.h"
@@ -38,6 +39,8 @@ LOG_CHANNEL(song_layer_log, "SongLayer");
 
 namespace
 {
+	namespace formats = song_layer::formats;
+
 	// Folder name of the virtual pack inside USRDIR (Onyx names PS3 packs in upper-case alphanumerics too)
 	constexpr std::string_view pack_dir_name = "SONGLAYER";
 
@@ -108,7 +111,10 @@ namespace
 
 	struct layer_song
 	{
-		std::string short_name;
+		std::string short_name; // lower-case key; also the cache folder name for YARG songs
+		std::string dir_name;   // folder and file name under songs/ (a package's own spelling)
+		std::string package_path; // set for songs read from a Rock Band package (CON / LIVE)
+		std::string package_mogg; // the MOGG's path inside that package
 		std::string source_dir;
 		std::string midi_path;
 		std::vector<audio_input> inputs;
@@ -658,7 +664,27 @@ namespace
 		return song;
 	}
 
-	void scan_folder(const std::string& root, const std::string& dir, const std::string& rel, u32 depth, std::vector<std::string>& out)
+	// Rock Band packages usually have no extension ("..._rb3con"), so every file whose extension does
+	// not say it is something else is checked for the STFS magic
+	bool may_be_package(std::string_view name)
+	{
+		static const std::set<std::string, std::less<>> other_types{"ogg", "opus", "mp3", "wav", "flac", "mid", "midi", "ini", "chart", "sng",
+			"png", "jpg", "jpeg", "bmp", "txt", "json", "zip", "rar", "7z", "mogg", "dta", "xml", "pdf", "exe", "dll", "md", "webm", "mp4", "mkv",
+			"avi", "lnk", "url", "nfo", "db", "yarg", "yargsong", "edat", "pkg"};
+
+		const usz dot = name.find_last_of('.');
+		return dot == umax || !other_types.contains(fmt::to_lower(name.substr(dot + 1)));
+	}
+
+	bool is_package(const std::string& path)
+	{
+		const fs::file file(path);
+		char magic[4]{};
+		return file && file.read_at(0, magic, 4) == 4 && (std::memcmp(magic, "CON ", 4) == 0 || std::memcmp(magic, "LIVE", 4) == 0);
+	}
+
+	// Collects folders holding a song.ini (YARG / Clone Hero songs) and Rock Band package files
+	void scan_folder(const std::string& root, const std::string& dir, const std::string& rel, u32 depth, std::vector<std::string>& out, std::vector<std::string>& packages)
 	{
 		if (depth > 8)
 		{
@@ -686,6 +712,10 @@ namespace
 			{
 				has_ini = true;
 			}
+			else if (may_be_package(entry.name) && is_package(root + dir + entry.name))
+			{
+				packages.push_back(dir + entry.name);
+			}
 		}
 
 		if (has_ini)
@@ -696,7 +726,7 @@ namespace
 
 		for (const std::string& sub : subdirs)
 		{
-			scan_folder(root, dir + sub + '/', rel.empty() ? sub : rel + '/' + sub, depth + 1, out);
+			scan_folder(root, dir + sub + '/', rel.empty() ? sub : rel + '/' + sub, depth + 1, out, packages);
 		}
 	}
 
@@ -934,6 +964,48 @@ namespace
 		return map;
 	}
 
+	std::array<u8, 16> make_mogg_iv(u32 seed)
+	{
+		std::array<u8, 16> iv{};
+
+		for (u32 i = 4; i < 16; i++)
+		{
+			iv[i] = static_cast<u8>(fnv1a(fmt::format("%d:%d", seed, i)));
+		}
+
+		return iv;
+	}
+
+	// Counter mode as Onyx's VorbisEncrypter.cpp does it: the counter is the IV as two little-endian
+	// u64 words, plus (position in the Ogg data / 16) added to the low word. data[from..] is the Ogg data.
+	void mogg_ctr_crypt(std::vector<u8>& data, usz from, const std::array<u8, 16>& iv)
+	{
+		aes_context aes{};
+		aes_setkey_enc(&aes, mogg_0b_key.data(), 128);
+
+		const u64 iv_lo = read_from_ptr<le_t<u64>>(iv, 0);
+		const u64 iv_hi = read_from_ptr<le_t<u64>>(iv, 8);
+		const usz size = data.size() - from;
+
+		for (usz block = 0; block * 16 < size; block++)
+		{
+			const u64 lo = iv_lo + block;
+			const u64 hi = iv_hi + (lo < iv_lo ? 1 : 0);
+
+			std::array<u8, 16> counter{};
+			write_to_ptr<le_t<u64>>(counter, 0, lo);
+			write_to_ptr<le_t<u64>>(counter, 8, hi);
+
+			std::array<u8, 16> keystream{};
+			aes_crypt_ecb(&aes, AES_ENCRYPT, counter.data(), keystream.data());
+
+			for (usz i = 0; i < 16 && block * 16 + i < size; i++)
+			{
+				data[from + block * 16 + i] ^= keystream[i];
+			}
+		}
+	}
+
 	// [version][ogg offset][map][(0x0B: 16-byte IV)][Ogg data, encrypted for 0x0B]
 	std::vector<u8> wrap_mogg(std::vector<u8> ogg, bool encrypt, u32 iv_seed)
 	{
@@ -952,48 +1024,265 @@ namespace
 
 		if (encrypt)
 		{
-			// Counter mode as Onyx's VorbisEncrypter.cpp does it: the counter is the IV as two
-			// little-endian u64 words, plus (position in the Ogg data / 16) added to the low word
-			std::array<u8, 16> iv{};
-
-			for (u32 i = 4; i < 16; i++)
-			{
-				iv[i] = static_cast<u8>(fnv1a(fmt::format("%d:%d", iv_seed, i)));
-			}
-
+			const std::array<u8, 16> iv = make_mogg_iv(iv_seed);
 			std::memcpy(out.data() + 8 + map.size(), iv.data(), iv.size());
-
-			aes_context aes{};
-			aes_setkey_enc(&aes, mogg_0b_key.data(), 128);
-
-			const u64 iv_lo = read_from_ptr<le_t<u64>>(iv, 0);
-			const u64 iv_hi = read_from_ptr<le_t<u64>>(iv, 8);
-
-			for (usz block = 0; block * 16 < ogg.size(); block++)
-			{
-				const u64 lo = iv_lo + block;
-				const u64 hi = iv_hi + (lo < iv_lo ? 1 : 0);
-
-				std::array<u8, 16> counter{};
-				write_to_ptr<le_t<u64>>(counter, 0, lo);
-				write_to_ptr<le_t<u64>>(counter, 8, hi);
-
-				std::array<u8, 16> keystream{};
-				aes_crypt_ecb(&aes, AES_ENCRYPT, counter.data(), keystream.data());
-
-				for (usz i = 0; i < 16 && block * 16 + i < ogg.size(); i++)
-				{
-					ogg[block * 16 + i] ^= keystream[i];
-				}
-			}
+			mogg_ctr_crypt(ogg, 0, iv);
 		}
 
 		out.insert(out.end(), ogg.begin(), ogg.end());
 		return out;
 	}
 
+	// A package's MOGG for the PS3: 0x0B stays as it is; 0x0A is encrypted as 0x0B (Onyx: PS3 RB3
+	// cannot play 0x0A) unless keep_0a, keeping the package's own seek map. Empty if malformed.
+	std::vector<u8> package_mogg_for_ps3(std::vector<u8> mogg, bool keep_0a, u32 iv_seed)
+	{
+		if (mogg.size() < 8)
+		{
+			return {};
+		}
+
+		const u32 version = read_from_ptr<le_t<u32>>(mogg, 0);
+		const u32 ogg_offset = read_from_ptr<le_t<u32>>(mogg, 4);
+
+		if ((version != 0x0A && version != 0x0B) || ogg_offset < 8 || ogg_offset > mogg.size())
+		{
+			return {};
+		}
+
+		if (version == 0x0B || keep_0a)
+		{
+			return mogg;
+		}
+
+		const std::array<u8, 16> iv = make_mogg_iv(iv_seed);
+		std::vector<u8> out(ogg_offset + iv.size());
+		write_to_ptr<le_t<u32>>(out, 0, u32{0x0B});
+		write_to_ptr<le_t<u32>>(out, 4, static_cast<u32>(ogg_offset + iv.size()));
+		std::memcpy(out.data() + 8, mogg.data() + 8, ogg_offset - 8);
+		std::memcpy(out.data() + ogg_offset, iv.data(), iv.size());
+		out.insert(out.end(), mogg.begin() + ogg_offset, mogg.end());
+		mogg_ctr_crypt(out, ogg_offset + iv.size(), iv);
+		return out;
+	}
+
+	bool open_package(fs::file& file, formats::stfs_reader& reader, const std::string& path)
+	{
+		if (!file.open(path))
+		{
+			return false;
+		}
+
+		return reader.open([&file](u64 offset, void* dst, usz size)
+		{
+			return file.read_at(offset, dst, size) == size;
+		});
+	}
+
+	// Writes a file from a package to dst unless dst is already there, the same size and newer than the package
+	bool extract_if_stale(formats::stfs_reader& reader, const formats::stfs_entry& entry, const std::string& dst, s64 package_mtime)
+	{
+		if (fs::stat_t info{}; fs::get_stat(dst, info) && info.size == entry.size && info.mtime >= package_mtime)
+		{
+			return true;
+		}
+
+		std::vector<u8> data;
+
+		if (!reader.read(entry, data))
+		{
+			song_layer_log.error("Could not read '%s' from a package (%s)", entry.path, reader.error());
+			return false;
+		}
+
+		if (!fs::write_file(dst, fs::rewrite, data))
+		{
+			song_layer_log.error("Could not write '%s' (%s)", dst, fs::g_tls_error);
+			return false;
+		}
+
+		return true;
+	}
+
+	// Adds the songs of one Rock Band package (CON / LIVE, the format customs are downloaded in). Its
+	// songs.dta entries go into the layer's songs.dta with three PS3 fixes; the MIDI and the lipsync
+	// milo are copied into the cache now, the MOGG when it is first needed. Returns songs added.
+	usz scan_package(const std::string& path, const std::string& rel, const std::string& songs_dir, bool keep_0a, std::unordered_map<std::string, layer_song>& songs, std::string& songs_dta)
+	{
+		fs::file file;
+		formats::stfs_reader reader;
+
+		if (!open_package(file, reader, path))
+		{
+			song_layer_log.error("Skipped package '%s': %s", rel, file ? reader.error() : std::string("cannot open"));
+			return 0;
+		}
+
+		const s64 package_mtime = file.get_stat().mtime;
+		const formats::stfs_entry* dta_file = reader.find("songs/songs.dta");
+		std::vector<u8> dta_bytes;
+
+		if (!dta_file || !reader.read(*dta_file, dta_bytes))
+		{
+			song_layer_log.error("Skipped package '%s': no readable songs/songs.dta", rel);
+			return 0;
+		}
+
+		const std::string dta_text(dta_bytes.begin(), dta_bytes.end());
+		const std::vector<std::string_view> entries = formats::split_dta(dta_text);
+
+		if (entries.empty())
+		{
+			song_layer_log.error("Skipped package '%s': its songs.dta does not parse", rel);
+			return 0;
+		}
+
+		usz added = 0;
+
+		for (const std::string_view entry : entries)
+		{
+			const std::string folder = formats::dta_song_folder(entry);
+			const std::string short_name = fmt::to_lower(folder);
+
+			if (folder.empty() || folder.find_first_of("\\:") != umax || folder == "." || folder == "..")
+			{
+				song_layer_log.error("Skipped an entry of package '%s': no usable \"songs/<folder>/\" path", rel);
+				continue;
+			}
+
+			if (songs.contains(short_name))
+			{
+				song_layer_log.error("Skipped '%s' in package '%s': another song already uses that folder name", folder, rel);
+				continue;
+			}
+
+			const std::string base = "songs/" + folder + "/";
+			const formats::stfs_entry* mogg = reader.find(base + folder + ".mogg");
+			const formats::stfs_entry* midi = reader.find(base + folder + ".mid");
+			const formats::stfs_entry* milo = reader.find(base + "gen/" + folder + ".milo_xbox");
+			std::vector<u8> head;
+
+			if (!mogg || !midi || !reader.read(*mogg, head, 8) || head.size() < 8)
+			{
+				song_layer_log.error("Skipped '%s' in package '%s': MOGG or MIDI missing", folder, rel);
+				continue;
+			}
+
+			const u32 version = read_from_ptr<le_t<u32>>(head, 0);
+
+			if (version != 0x0A && version != 0x0B)
+			{
+				// 0x0C and up are encrypted with other keys
+				song_layer_log.warning("Skipped '%s' in package '%s': MOGG version 0x%02x is not supported yet (0x0A and 0x0B are)", folder, rel, version);
+				continue;
+			}
+
+			const std::string dir = songs_dir + folder + "/";
+			fs::create_path(dir + "gen");
+
+			// RPCS3 serves the plain MIDI as the .mid.edat (see on_boot). The milo is the lipsync
+			// data; the Xbox file is used as the PS3 one (unverified in the game)
+			if (!extract_if_stale(reader, *midi, dir + folder + ".mid.edat", package_mtime) ||
+				(milo && !extract_if_stale(reader, *milo, dir + "gen/" + folder + ".milo_ps3", package_mtime)))
+			{
+				continue;
+			}
+
+			std::vector<std::string> fixes;
+
+			// Numeric song ids only: the layer's own songs use numbers too (PS3 behaviour with text
+			// ids is unverified)
+			std::string fixed = formats::edit_dta_values(std::string(entry), "song_id", [&](std::string_view value) -> std::string
+			{
+				if (!value.empty() && std::all_of(value.begin(), value.end(), [](char c) { return c >= '0' && c <= '9'; }))
+				{
+					return {};
+				}
+
+				const u32 id = 1'800'000'000 + fnv1a("package:" + short_name) % 100'000'000;
+				fixes.push_back(fmt::format("song_id %s -> %d", value, id));
+				return fmt::format("%d", id);
+			});
+
+			// Onyx: an Unrated (4) song is locked on PS3
+			fixed = formats::edit_dta_values(std::move(fixed), "rating", [&](std::string_view value) -> std::string
+			{
+				if (value != "4")
+				{
+					return {};
+				}
+
+				fixes.push_back("rating 4 -> 2");
+				return "2";
+			});
+
+			// The album art (png_xbox) is not converted yet: show the default cover
+			fixed = formats::edit_dta_values(std::move(fixed), "album_art", [&](std::string_view value) -> std::string
+			{
+				if (value == "FALSE" || value == "0")
+				{
+					return {};
+				}
+
+				fixes.push_back("album_art off");
+				return "FALSE";
+			});
+
+			layer_song song;
+			song.short_name = short_name;
+			song.dir_name = folder;
+			song.package_path = path;
+			song.package_mogg = mogg->path;
+			song.source_dir = path;
+			song.mogg_0a = version == 0x0A && keep_0a;
+			song.dta = fixed + "\n";
+			song.sort_key = short_name;
+
+			songs_dta += song.dta;
+			song_layer_log.notice("Song '%s' <- package '%s' (MOGG 0x%02x%s%s)", folder, rel, version, fixes.empty() ? "" : "; ", fmt::merge(fixes, ", "));
+			songs.emplace(short_name, std::move(song));
+			added++;
+		}
+
+		return added;
+	}
+
+	// A package song's MOGG: copied out of the package, encrypted as 0x0B if it is 0x0A
+	bool extract_package_mogg(const layer_song& song, const std::string& mogg_path)
+	{
+		fs::file file;
+		formats::stfs_reader reader;
+		const formats::stfs_entry* entry = nullptr;
+		std::vector<u8> mogg;
+
+		if (!open_package(file, reader, song.package_path) || !(entry = reader.find(song.package_mogg)) || !reader.read(*entry, mogg))
+		{
+			song_layer_log.error("Could not read '%s' from '%s' (%s)", song.package_mogg, song.package_path, reader.error());
+			return false;
+		}
+
+		mogg = package_mogg_for_ps3(std::move(mogg), song.mogg_0a, fnv1a(song.short_name));
+
+		const std::string tmp_path = fmt::format("%s.%d.tmp", mogg_path, s_tmp_counter++);
+
+		if (mogg.empty() || !fs::write_file(tmp_path, fs::rewrite, mogg) || !fs::rename(tmp_path, mogg_path, true))
+		{
+			song_layer_log.error("Could not write '%s' (%s)", mogg_path, mogg.empty() ? "malformed MOGG" : fmt::format("%s", fs::g_tls_error));
+			fs::remove_file(tmp_path);
+			return false;
+		}
+
+		song_layer_log.success("Extracted '%s' (%d bytes, version 0x%02x)", mogg_path, mogg.size(), read_from_ptr<le_t<u32>>(mogg, 0));
+		return true;
+	}
+
 	bool build_mogg(const layer_song& song, const std::string& mogg_path, bool background)
 	{
+		if (!song.package_path.empty())
+		{
+			return extract_package_mogg(song, mogg_path);
+		}
+
 		const std::string tmp_base = fmt::format("%s.%d", mogg_path, s_tmp_counter++);
 		const std::string ogg_path = tmp_base + ".tmp.ogg";
 		const std::string log_path = tmp_base + ".ffmpeg.log";
@@ -1092,6 +1381,12 @@ namespace
 			return false;
 		}
 
+		if (!song.package_path.empty())
+		{
+			fs::stat_t package{};
+			return fs::get_stat(song.package_path, package) && package.mtime <= mogg.mtime;
+		}
+
 		for (const audio_input& in : song.inputs)
 		{
 			fs::stat_t stem{};
@@ -1123,7 +1418,7 @@ namespace
 			}
 
 			song = found->second;
-			mogg_path = s_state.pack_root + "songs/" + short_name + "/" + short_name + ".mogg";
+			mogg_path = s_state.pack_root + "songs/" + song.dir_name + "/" + song.dir_name + ".mogg";
 			auto& slot = s_state.build_locks[short_name];
 
 			if (!slot)
@@ -1373,7 +1668,8 @@ void song_layer::on_boot(const std::string& title_id)
 	}
 
 	std::vector<std::string> folders;
-	scan_folder(source, "", "", 0, folders);
+	std::vector<std::string> packages;
+	scan_folder(source, "", "", 0, folders, packages);
 
 	std::string songs_dta;
 	std::unordered_map<std::string, layer_song> songs;
@@ -1429,10 +1725,18 @@ void song_layer::on_boot(const std::string& title_id)
 
 			variant.dta = make_dta(variant, ini, parts, variant.mogg_0a && mode == mogg_mode::both);
 			variant.sort_key = fmt::to_lower(ini_str(ini, "name", rel)) + '/' + variant.short_name;
+			variant.dir_name = variant.short_name;
 			songs_dta += variant.dta;
 			song_layer_log.notice("Song '%s' <- '%s'", variant.short_name, rel);
 			songs.emplace(variant.short_name, std::move(variant));
 		}
+	}
+
+	usz package_songs = 0;
+
+	for (const std::string& rel : packages)
+	{
+		package_songs += scan_package(source + rel, rel, songs_dir, mode == mogg_mode::v0a, songs, songs_dta);
 	}
 
 	if (!fs::write_file(songs_dir + "songs.dta", fs::rewrite, songs_dta))
@@ -1443,10 +1747,10 @@ void song_layer::on_boot(const std::string& title_id)
 
 	const usz song_count = songs.size();
 
-	// Cache folders of songs no longer in the song folder (only names the layer itself makes)
+	// Cache folders of songs no longer in the song folder (everything under songs/ is the layer's own)
 	for (auto&& entry : fs::dir(songs_dir))
 	{
-		if (entry.is_directory && entry.name.starts_with("sl") && (entry.name.size() == 10 || entry.name.size() == 11) && !songs.contains(entry.name))
+		if (entry.is_directory && entry.name != "." && entry.name != ".." && !songs.contains(fmt::to_lower(entry.name)))
 		{
 			fs::remove_all(songs_dir + entry.name);
 			song_layer_log.notice("Removed the cache of '%s' (no longer in the song folder)", entry.name);
@@ -1488,8 +1792,8 @@ void song_layer::on_boot(const std::string& title_id)
 
 	s_active = true;
 
-	song_layer_log.success("Mounted %d song(s) from '%s' at %s (%d folder(s) skipped, MOGG %s, cache limit %d MB)", song_count, source, vpath, skipped,
-		mode == mogg_mode::v0a ? "0x0A" : mode == mogg_mode::both ? "0x0B + 0x0A" : "0x0B", cache_budget >> 20);
+	song_layer_log.success("Mounted %d song(s) from '%s' at %s (%d from %d package(s); %d folder(s) skipped; MOGG %s; cache limit %d MB)", song_count, source, vpath,
+		package_songs, packages.size(), skipped, mode == mogg_mode::v0a ? "0x0A" : mode == mogg_mode::both ? "0x0B + 0x0A" : "0x0B", cache_budget >> 20);
 
 	if (jobs > 0 && !order.empty())
 	{

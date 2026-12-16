@@ -2222,6 +2222,9 @@
     <ClInclude Include="Emu\song_layer.h">
       <Filter>Emu</Filter>
     </ClInclude>
+    <ClInclude Include="Emu\song_layer_formats.h">
+      <Filter>Emu</Filter>
+    </ClInclude>
     <ClInclude Include="..\Utilities\StrUtil.h">
       <Filter>Utilities</Filter>
     </ClInclude>

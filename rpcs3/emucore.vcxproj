@@ -1123,6 +1123,7 @@
     <ClInclude Include="Emu\RSX\rsx_vertex_data.h" />
     <ClInclude Include="Emu\VFS.h" />
     <ClInclude Include="Emu\song_layer.h" />
+    <ClInclude Include="Emu\song_layer_formats.h" />
     <ClInclude Include="Emu\GameInfo.h" />
     <ClInclude Include="Emu\IdManager.h" />
     <ClInclude Include="Emu\Io\KeyboardHandler.h" />
