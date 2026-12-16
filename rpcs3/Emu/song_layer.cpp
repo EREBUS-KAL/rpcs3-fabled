@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
@@ -2058,6 +2059,8 @@ namespace
 
 void song_layer::on_boot(const std::string& title_id)
 {
+	// The scan runs before the game starts, so its time is boot time: logged, for large libraries
+	const auto scan_start = std::chrono::steady_clock::now();
 	s_active = false;
 	s_generation++;
 
@@ -2324,9 +2327,9 @@ void song_layer::on_boot(const std::string& title_id)
 
 	s_active = true;
 
-	song_layer_log.success("Mounted %d song(s) from '%s' at %s (%d from %d package(s); %d folder(s) skipped; MOGG %s; folder songs' lipsync %s; cache limit %d MB)", song_count,
-		source, vpath, package_songs, packages.size(), skipped, mode == mogg_mode::v0a ? "0x0A" : mode == mogg_mode::both ? "0x0B + 0x0A" : "0x0B", write_milo ? "empty" : "none",
-		cache_budget >> 20);
+	song_layer_log.success("Mounted %d song(s) from '%s' at %s in %d ms (%d from %d package(s); %d folder(s) skipped; MOGG %s; folder songs' lipsync %s; cache limit %d MB)", song_count,
+		source, vpath, std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - scan_start).count(), package_songs, packages.size(), skipped,
+		mode == mogg_mode::v0a ? "0x0A" : mode == mogg_mode::both ? "0x0B + 0x0A" : "0x0B", write_milo ? "empty" : "none", cache_budget >> 20);
 
 	if (jobs > 0 && !order.empty())
 	{

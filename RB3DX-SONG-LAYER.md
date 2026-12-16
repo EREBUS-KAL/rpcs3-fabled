@@ -547,6 +547,12 @@ the public branch.
    to -1 dBFS (see **Audio**). Whether the game's decoder would have clipped them is not known; the
    limited kits have not been heard.
 8. **Album art**: the `png_ps3` layout is relayed, not measured, and the game has not shown one.
+9. **Large libraries.** The scan runs at every boot, before the game starts, and keeps no cache
+   between boots. Its note work measures 2.37 ms per `notes.mid` (283 library MIDIs, read,
+   summarized and prepared: 670 ms) and 4.29 ms per `notes.chart` (18 charts: 77 ms) on this PC with
+   the files cached (`tools/cpp/time_prepare.cpp`), so about 12 s per 5,000 songs before reading
+   the files from disk and the stems' lengths, which are not measured. The mount line in the log
+   now gives the whole scan's time. Whether the game has a song-count limit is not known here.
 
 The proof is still: a layer song playing, with a log excerpt showing the MOGG and the MIDI opened.
 
