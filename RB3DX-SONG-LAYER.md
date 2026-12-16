@@ -330,8 +330,23 @@ so per song.
     cymbal, or the blue one beside a green tom.
   - Fills, rolls, overdrive and 2x kick are kept.
   - The mix event names the layout chosen from the stems.
-- **Missing difficulties** are copied from the nearest one, so Easy can be the Expert chart.
-  Onyx writes reductions instead; this does not, yet.
+- **Missing difficulties** (13 of the 16 guitar charts here have Expert only) are reduced from the
+  nearest harder one, or copied from an easier one when there is none. The rules are fitted, not
+  Harmonix's: each candidate was scored on how well it turns the official Expert of the official
+  Rock Band charts in the library (512 guitar/bass and 256 drum tracks with all four difficulties)
+  into the official lower difficulty, and the best kept.
+
+  | | Guitar, bass, keys | Drums |
+  |---|---|---|
+  | Hard | notes at least 1/3 beat apart, chords of two | one instant per half beat, kicks 1/2 beat apart |
+  | Medium | the strongest metric place in each beat, four lanes, chords of two, no HOPOs | one per beat, kicks a beat apart |
+  | Easy | the strongest place in each two beats, three lanes, single notes, no HOPOs | one per beat, kicks two beats apart |
+
+  Drums keep at most two gems at once, pads before a kick. Measured (medians per track): five-fret
+  precision/recall 0.90/0.99 on Hard, 0.84/0.82 on Medium, 0.80/0.67 on Easy, 0.95-1.05x the
+  official note count; the same frets at 93% of shared Hard ticks but only 64% on Medium and Easy
+  (no simple fold did better: Harmonix chooses lanes by hand). Drums F1 0.90, 0.79 and 0.70. A C++
+  test reproduces the fit's numbers from the converter's own functions.
 - **Events**:
   - `[music_start]` goes at the first note's measure, `[music_end]` at the measure after the last
     note, and `[end]` at the last beat of the audio.
@@ -397,8 +412,7 @@ The proof is still: a layer song playing, with a log excerpt showing the MOGG an
 - **Downloaded customs (`rb3con`, Xbox CON)**: done for 0x0A/0x0B MOGGs (see "What v0 does").
   Still open: 0x0C/0x0D MOGGs (10 of the 35 here).
 - **Clone Hero charts**: `.chart` → MIDI is done, guitar, bass, keys and drums (see "Clone Hero
-  charts"). Still open: reductions for missing difficulties (13 of the 16 guitar charts here have
-  Expert only, so Easy plays the Expert chart), vocals from lyrics, and generating `BEAT` /
+  charts", including reduced difficulties). Still open: vocals from lyrics, and generating `BEAT` /
   `EVENTS` for a `notes.mid` without them (none in this library).
 - A settings entry in the GUI's VFS tab.
 
