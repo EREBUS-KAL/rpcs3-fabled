@@ -1495,6 +1495,10 @@ void song_layer::on_boot(const std::string& title_id)
 	const std::string mode_text = fmt::to_lower(get_env_utf8("RPCS3_SONG_LAYER_MOGG"));
 	const mogg_mode mode = mode_text == "0a" ? mogg_mode::v0a : mode_text == "both" ? mogg_mode::both : mogg_mode::v0b;
 
+	// Every custom ships a lipsync milo; a song folder has none, so by default the layer writes one that
+	// moves nothing. "none" leaves it out (to find out whether the game needs it).
+	const bool write_milo = fmt::to_lower(get_env_utf8("RPCS3_SONG_LAYER_MILO")) != "none";
+
 	const std::string pack_root = rpcs3::utils::get_cache_dir() + "songlayer/" + std::string(cache_format) + "/" + title_id + "/" + std::string(pack_dir_name) + "/";
 	const std::string songs_dir = pack_root + "songs/";
 
@@ -1558,6 +1562,26 @@ void song_layer::on_boot(const std::string& title_id)
 					song_layer_log.error("Could not copy '%s' (%s)", variant.midi_path, fs::g_tls_error);
 					continue;
 				}
+			}
+
+			const std::string milo_path = dir + "gen/" + variant.short_name + ".milo_ps3";
+
+			if (write_milo)
+			{
+				// 30 frames per second of song (customs: 27.6-29.7, their lipsync ending at the last word)
+				const std::vector<u8> milo = formats::make_empty_lipsync_milo(static_cast<u32>(std::max<u64>(variant.length_ms, 1000) * 30 / 1000));
+
+				if (fs::file old(milo_path); !old || old.size() != milo.size() || old.to_vector<u8>() != milo)
+				{
+					if (!fs::write_file(milo_path, fs::rewrite, milo))
+					{
+						song_layer_log.error("Could not write '%s' (%s)", milo_path, fs::g_tls_error);
+					}
+				}
+			}
+			else
+			{
+				fs::remove_file(milo_path);
 			}
 
 			variant.dta = make_dta(variant, ini, parts, variant.mogg_0a && mode == mogg_mode::both);
@@ -1629,8 +1653,9 @@ void song_layer::on_boot(const std::string& title_id)
 
 	s_active = true;
 
-	song_layer_log.success("Mounted %d song(s) from '%s' at %s (%d from %d package(s); %d folder(s) skipped; MOGG %s; cache limit %d MB)", song_count, source, vpath,
-		package_songs, packages.size(), skipped, mode == mogg_mode::v0a ? "0x0A" : mode == mogg_mode::both ? "0x0B + 0x0A" : "0x0B", cache_budget >> 20);
+	song_layer_log.success("Mounted %d song(s) from '%s' at %s (%d from %d package(s); %d folder(s) skipped; MOGG %s; folder songs' lipsync %s; cache limit %d MB)", song_count,
+		source, vpath, package_songs, packages.size(), skipped, mode == mogg_mode::v0a ? "0x0A" : mode == mogg_mode::both ? "0x0B + 0x0A" : "0x0B", write_milo ? "empty" : "none",
+		cache_budget >> 20);
 
 	if (jobs > 0 && !order.empty())
 	{

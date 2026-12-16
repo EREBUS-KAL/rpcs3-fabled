@@ -155,6 +155,18 @@ byte for byte.
   RPCS3's bundled ffmpeg cannot do this: its native Vorbis encoder "only supports 2 channels"
   (**measured**), and it has no libvorbis (**measured**: encoders in the shipped `avcodec-61.dll` are
   vorbis, opus, aac, flac, mpeg4, pcm, h264_mf).
+- **Lipsync**: every custom carries a lipsync milo, and a song folder has none, so the layer writes
+  `gen/<short>.milo_ps3` itself: one `CharLipSync` that moves nothing (`make_empty_lipsync_milo`).
+  Its layout is taken from the 35 customs' milos, which a parser accounts for to the last byte (93
+  lipsync objects): milo version 28, one uncompressed block under the `0xCABEDEAF` magic, an
+  `ObjectDir` named `lipsync` whose 391-byte body is identical in all 35, and per object a fixed
+  17-byte header, the viseme names, one byte per frame (the number of viseme changes) and a zero
+  word. The layer uses their smallest viseme set (4 names, seen 3 times) and 30 frames per second of
+  song (theirs: 27.6-29.7, ending at the last sung word). The result matches the one-entry custom
+  "Bad Boy" byte for byte through its first 483 bytes, and the same parser accounts for all of it;
+  against a three-entry custom the comparison fails, as it should. Whether the game needs a milo at
+  all, and whether it accepts this one, is **unverified** (risk 2); `RPCS3_SONG_LAYER_MILO=none`
+  leaves it out to test that.
 - **songs.dta**: fields follow Onyx's RB3 import: `version 30`, `format 10`, `hopo_threshold
   170`, `rating 2` (Unrated is locked on PS3, per Onyx), `game_origin ugc_plus`, `song_id` from a hash
   of the folder path. Difficulty ranks come from the `diff_*` keys in `song.ini`; the rank tables are
@@ -169,6 +181,7 @@ byte for byte.
   | (none) | `RPCS3_SONG_LAYER_JOBS` | background encoders, default 2, `0` turns background encoding off |
   | (none) | `RPCS3_SONG_LAYER_CACHE_MB` | MOGG cache limit in MB, default 4096 |
   | (none) | `RPCS3_SONG_LAYER_FREE_MB` | background encoding stops when the cache drive has less free, default 4096 |
+  | (none) | `RPCS3_SONG_LAYER_MILO` | `none` leaves out the empty lipsync milo written for song folders (default: written) |
 
   Only Rock Band 3 (`BLUS30463`, `BLES00986`) is affected. The pack and the MOGG cache live in
   `<cache>/songlayer/v2/<title>/SONGLAYER/`. The log channel is `SongLayer`.
@@ -238,7 +251,8 @@ customs, with RPCS3's own `Crypto/aes.cpp`:
 ## Open risks
 
 1. **0x0A or 0x0B.** Not reached: the run crashed on the 0x0B entry before the 0x0A one was tried.
-2. **No milo.** Not reached.
+2. **No milo.** Not reached. Song folders now get an empty lipsync milo built to the customs' layout
+   (see "Lipsync"), so the next run tests that milo, and `RPCS3_SONG_LAYER_MILO=none` tests none.
 3. **Stat at scan time.** **Settled**: the game opened no MOGG while building the library.
 4. **First-play wait.** **Seen**: the game opens the MOGG when a song is *highlighted* (the
    preview), on its main thread, so the encode freezes the menu (36.7 s for a 5:24 song). Encoding
@@ -254,7 +268,8 @@ The proof is still: a layer song playing, with a log excerpt showing the MOGG an
 - **Encode ahead.** Done in `feat/song-folder-layer` after the first run (see "What v0 does"), with
   a cache limit because the whole library does not fit on this PC's drive. **unverified** in the
   game.
-- **Empty lipsync milo**, written by our own serializer from the container format (Onyx's is GPL-3).
+- **Empty lipsync milo**: done (see "Lipsync"), written from the measured layout, not from Onyx
+  (GPL-3). **unverified** in the game.
 - **Album art**: `album.png`/`.jpg` → `png_ps3` (DXT1 with mipmaps).
 - **Downloaded customs (`rb3con`, Xbox CON)**: done for 0x0A/0x0B MOGGs (see "What v0 does").
   Still open: album art (`png_xbox` -> `png_ps3`), and 0x0C/0x0D MOGGs (10 of the 35 here).

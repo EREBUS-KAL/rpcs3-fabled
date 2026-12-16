@@ -3,13 +3,16 @@
 // Song layer file formats with no emulator dependencies, so they can be tested on their own:
 // - reading files out of an Xbox 360 STFS package (the CON / LIVE files Rock Band customs ship in)
 // - splitting and editing Rock Band DTA text
-// - building MOGGs: the seek map, 0x0B counter-mode encryption (the AES block function is passed in)
+// - building MOGGs: Ogg/Vorbis parsing, exact granules, the seek map, 0x0B counter-mode encryption (the
+//   AES block function is passed in)
+// - an empty lipsync milo
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <string>
 #include <string_view>
@@ -1086,6 +1089,117 @@ namespace song_layer::formats
 		std::memcpy(out.data() + ogg_offset, iv.data(), iv.size());
 		out.insert(out.end(), mogg.begin() + ogg_offset, mogg.end());
 		mogg_ctr_crypt(out, ogg_offset + iv.size(), iv, encrypt_block);
+		return out;
+	}
+
+	// ---- Lipsync milo ----
+
+	namespace detail
+	{
+		// The ObjectDir body that every lipsync milo inside 35 measured customs carries, byte for byte (one
+		// variant across all of them): six header words (27 is the ObjectDir version; the next four are
+		// zero; 7 is the viewport count), seven editor viewports (a 3x3 rotation and a translation each, as
+		// float bit patterns: a perspective camera and six axis views 768 units out), then a tail of flags.
+		constexpr std::uint32_t lipsync_dir_head[6]{27, 2, 0, 0, 0, 7};
+
+		constexpr std::uint32_t lipsync_dir_viewports[7][12]{
+			{0x3F3504F3, 0xBF3504F3, 0x00000000, 0x3F13CD3A, 0x3F13CD3A, 0xBF13CD3A, 0x3ED105EB, 0x3ED105EB, 0x3F5105EB, 0xC3DDB3D7, 0xC3DDB3D7, 0x43DDB3D7}, // 0.707107 -0.707107 0 0.57735 0.57735 -0.57735 0.408248 0.408248 0.816497 -443.405 -443.405 443.405
+			{0x00000000, 0xBF800000, 0x00000000, 0x3F800000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x3F800000, 0xC4400000, 0x00000000, 0x00000000}, // 0 -1 0 1 0 0 0 0 1 -768 0 0
+			{0x00000000, 0x3F800000, 0x00000000, 0xBF800000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x3F800000, 0x44400000, 0x00000000, 0x00000000}, // 0 1 0 -1 0 0 0 0 1 768 0 0
+			{0x3F800000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0xBF800000, 0x00000000, 0x3F800000, 0x00000000, 0x00000000, 0x00000000, 0x44400000}, // 1 0 0 0 0 -1 0 1 0 0 0 768
+			{0x3F800000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x3F800000, 0x00000000, 0xBF800000, 0x00000000, 0x00000000, 0x00000000, 0xC4400000}, // 1 0 0 0 0 1 0 -1 0 0 0 -768
+			{0x3F800000, 0x00000000, 0x00000000, 0x00000000, 0x3F800000, 0x00000000, 0x00000000, 0x00000000, 0x3F800000, 0x00000000, 0xC4400000, 0x00000000}, // 1 0 0 0 1 0 0 0 1 0 -768 0
+			{0xBF800000, 0x00000000, 0x00000000, 0x00000000, 0xBF800000, 0x00000000, 0x00000000, 0x00000000, 0x3F800000, 0x00000000, 0x44400000, 0x00000000}, // -1 0 0 0 -1 0 0 0 1 0 768 0
+		};
+
+		constexpr std::uint8_t lipsync_dir_tail[31]{0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+	}
+
+	// A lipsync milo that moves nothing: an ObjectDir "lipsync" holding one CharLipSync, "song.lipsync",
+	// whose frames change no viseme. Same layout as every milo in the 35 measured customs: milo version
+	// 28, big-endian, one uncompressed block under the 0xCABEDEAF magic with its data at 0x810, the
+	// directory body above, each object ended by 0xADDEADDE. The viseme set is the smallest they use (4
+	// names), and frames is meant to be 30 per second of song: the customs have 27.6-29.7 per second,
+	// since their lipsync stops at the last sung word.
+	inline std::vector<std::uint8_t> make_empty_lipsync_milo(std::uint32_t frames)
+	{
+		std::vector<std::uint8_t> raw;
+
+		const auto u32 = [&](std::uint32_t v)
+		{
+			for (int i = 3; i >= 0; i--)
+			{
+				raw.push_back(static_cast<std::uint8_t>(v >> (8 * i)));
+			}
+		};
+
+		const auto str = [&](std::string_view text)
+		{
+			u32(static_cast<std::uint32_t>(text.size()));
+			raw.insert(raw.end(), text.begin(), text.end());
+		};
+
+		constexpr std::string_view dir_name = "lipsync";
+		constexpr std::string_view entry_name = "song.lipsync";
+		constexpr std::uint32_t object_end = 0xADDEADDE;
+
+		// Directory: its name and entries, then the string table size the customs give (2 + 2 per entry
+		// strings; each name's length plus one)
+		u32(28);
+		str("ObjectDir");
+		str(dir_name);
+		u32(2 + 2 * 1);
+		u32(static_cast<std::uint32_t>(dir_name.size() + 1 + entry_name.size() + 1));
+		u32(1);
+		str("CharLipSync");
+		str(entry_name);
+
+		for (const std::uint32_t word : detail::lipsync_dir_head)
+		{
+			u32(word);
+		}
+
+		for (const auto& viewport : detail::lipsync_dir_viewports)
+		{
+			for (const std::uint32_t word : viewport)
+			{
+				u32(word);
+			}
+		}
+
+		raw.insert(raw.end(), std::begin(detail::lipsync_dir_tail), std::end(detail::lipsync_dir_tail));
+		u32(object_end);
+
+		// song.lipsync: the 17-byte object header every custom has, the visemes, then one byte per frame
+		// (the number of viseme changes in it, 0 here), and a closing zero word
+		u32(1);
+		u32(2);
+		u32(0);
+		u32(0);
+		raw.push_back(0);
+
+		constexpr std::string_view visemes[]{"Blink", "Brow_aggressive", "Brow_down", "Squint"};
+		u32(static_cast<std::uint32_t>(std::size(visemes)));
+
+		for (const std::string_view viseme : visemes)
+		{
+			str(viseme);
+		}
+
+		u32(frames);
+		u32(frames);
+		raw.insert(raw.end(), frames, 0);
+		u32(0);
+		u32(object_end);
+
+		// Container: magic, data offset, block count, largest block, block sizes, zero padding
+		std::vector<std::uint8_t> out(0x810);
+		put_le32(out.data(), 0xCABEDEAF);
+		put_le32(out.data() + 4, 0x810);
+		put_le32(out.data() + 8, 1);
+		put_le32(out.data() + 12, static_cast<std::uint32_t>(raw.size()));
+		put_le32(out.data() + 16, static_cast<std::uint32_t>(raw.size()));
+		out.insert(out.end(), raw.begin(), raw.end());
 		return out;
 	}
 }
