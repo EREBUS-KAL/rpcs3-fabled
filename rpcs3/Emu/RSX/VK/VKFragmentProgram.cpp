@@ -23,7 +23,7 @@ std::string VKFragmentDecompilerThread::getFunction(FUNCTION f)
 
 std::string VKFragmentDecompilerThread::compareFunction(COMPARE f, std::string_view Op0, std::string_view Op1)
 {
-	return glsl::compareFunctionImpl(f, Op0, Op1);
+	return glsl::compareFunctionAlias(f, Op0, Op1);
 }
 
 void VKFragmentDecompilerThread::prepareBindingTable()
@@ -96,6 +96,15 @@ void VKFragmentDecompilerThread::prepareBindingTable()
 	{
 		vk_prog->binding_table.frag_depth_input_location = location++;
 	}
+
+	std::memset(vk_prog->binding_table.frag_src_location, 0xff, sizeof(vk_prog->binding_table.frag_src_location));
+	if (m_prog.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING)
+	{
+		for (u32 i = 0; i < m_prog.mrt_buffers_count; ++i)
+		{
+			vk_prog->binding_table.frag_src_location[i] = location++;
+		}
+	}
 }
 
 void VKFragmentDecompilerThread::insertHeader(std::stringstream & OS)
@@ -111,6 +120,12 @@ void VKFragmentDecompilerThread::insertHeader(std::stringstream & OS)
 	if (device_props.has_native_half_support)
 	{
 		required_extensions.emplace_back("GL_EXT_shader_explicit_arithmetic_types_float16");
+	}
+
+	if ((device_props.supports_spirv_intrinsics && !device_props.has_native_half_support) ||
+		device_props.supports_denorm_preserve_f32)
+	{
+		required_extensions.emplace_back("GL_EXT_spirv_intrinsics");
 	}
 
 	if (properties.multisampled_sampler_mask)
@@ -130,6 +145,13 @@ void VKFragmentDecompilerThread::insertHeader(std::stringstream & OS)
 	}
 
 	OS << "#extension GL_ARB_separate_shader_objects: enable\n\n";
+
+	if (device_props.supports_denorm_preserve_f32)
+	{
+		// RSX compares and moves keep full f32 denormals. Some hardware does not support this (NVIDIA, ironically)
+		// Capability DenormPreserve (4464), ExecutionMode DenormPreserve (4459), bit width 32
+		OS << "spirv_execution_mode(capabilities = [4464], 4459, 32);\n\n";
+	}
 
 	glsl::insert_subheader_block(OS);
 }
@@ -247,7 +269,7 @@ void VKFragmentDecompilerThread::insertConstants(std::stringstream & OS)
 
 	if (m_prog.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)
 	{
-		const auto frag_depth_type = (m_prog.ctrl & RSX_SHADER_CONTROL_MULTISAMPLED_ZBUFFER)
+		const auto frag_depth_type = (m_prog.ctrl & RSX_SHADER_CONTROL_ROP_MULTISAMPLED)
 			? "sampler2DMS"
 			: "sampler2D";
 
@@ -262,11 +284,37 @@ void VKFragmentDecompilerThread::insertConstants(std::stringstream & OS)
 		));
 	}
 
+	if (m_prog.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING)
+	{
+		const std::string_view att_type = (m_prog.ctrl & RSX_SHADER_CONTROL_ROP_MULTISAMPLED)
+			? "subpassInputMS"sv
+			: "subpassInput"sv;
+
+		for (u32 i = 0; i < m_prog.mrt_buffers_count; ++i)
+		{
+			OS << "layout(input_attachment_index= " << i << ", set=" << vk::glsl::binding_set_index_fragment << ", binding=" << vk_prog->binding_table.frag_src_location[i] << ") uniform " << att_type << " frag_src_" << i << ";\n";
+
+			inputs.push_back(vk::glsl::program_input::make(
+				glsl::glsl_fragment_program,
+				fmt::format("frag_src_%u", i),
+				vk::glsl::input_type_attachment,
+				vk::glsl::binding_set_index_fragment,
+				vk_prog->binding_table.frag_src_location[i]
+			));
+		}
+	}
+
 	// Draw params are always provided by vertex program. Instead of pointer chasing, they're provided as varyings.
 	if (!(m_prog.ctrl & RSX_SHADER_CONTROL_INTERPRETER_MODEL))
 	{
 		OS <<
 			"layout(location=" << vk::get_varying_register_location("usr") << ") in flat uvec4 draw_params_payload;\n\n";
+	}
+
+	if (m_prog.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE)
+	{
+		OS <<
+			"layout(location=" << vk::get_varying_register_location("depth_range") << ") in flat vec2 depth_range;\n\n";
 	}
 
 	OS <<
@@ -299,6 +347,29 @@ void VKFragmentDecompilerThread::insertConstants(std::stringstream & OS)
 	OS << "{\n";
 	OS << "	uvec4 stipple_pattern[];\n";
 	OS << "};\n\n";
+
+	if (m_prog.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING)
+	{
+		OS <<
+			"layout(push_constant) uniform push_constants_block\n"
+			"{\n"
+			"	layout(offset = 4) uint blend_eqn;\n"
+			"	uint blend_sfactors;\n"
+			"	uint blend_dfactors;\n"
+			"	vec4 blend_constants;\n"
+			"};\n\n";
+
+		vk::glsl::program_input push_constants
+		{
+			.domain = glsl::glsl_fragment_program,
+			.type = vk::glsl::input_type_push_constant,
+			.bound_data = vk::glsl::push_constant_ref{ .offset = 4, .size = 28 },
+			.set = vk::glsl::binding_set_index_fragment,
+			.location = umax,
+			.name = "push_constants_block"
+		};
+		inputs.push_back(std::move(push_constants));
+	}
 
 	vk::glsl::program_input in
 	{
@@ -344,18 +415,21 @@ void VKFragmentDecompilerThread::insertGlobalFunctions(std::stringstream &OS)
 	m_shader_props.require_srgb_to_linear = properties.has_upg;
 	m_shader_props.require_linear_to_srgb = properties.has_pkg;
 	m_shader_props.require_fog_read = properties.in_register_mask & in_fogc;
-	m_shader_props.emulate_shadow_compare = device_props.emulate_depth_compare;
+	m_shader_props.emulate_shadow_compare = device_props.emulate_depth_compare || device_props.emulated_depth_storage;
 
-	m_shader_props.low_precision_tests = device_props.has_low_precision_rounding && !(m_prog.ctrl & RSX_SHADER_CONTROL_ATTRIBUTE_INTERPOLATION);
 	m_shader_props.disable_early_discard = !vk::is_NVIDIA(vk::get_driver_vendor());
 	m_shader_props.supports_native_fp16 = device_props.has_native_half_support;
 
-	m_shader_props.ROP_output_rounding = (g_cfg.video.shader_precision != gpu_preset_level::low) && !!(m_prog.ctrl & RSX_SHADER_CONTROL_8BIT_FRAMEBUFFER);
+	m_shader_props.ROP_output_8bit = !!(m_prog.ctrl & RSX_SHADER_CONTROL_8BIT_FRAMEBUFFER);
+	m_shader_props.ROP_output_rounding = (g_cfg.video.shader_precision != gpu_preset_level::low) && m_shader_props.ROP_output_8bit;
+	m_shader_props.ROP_output_fp16_quantize = !!(m_prog.ctrl & RSX_SHADER_CONTROL_F16_FRAMEBUFFER);
 	m_shader_props.ROP_sRGB_packing = !!(m_prog.ctrl & RSX_SHADER_CONTROL_SRGB_FRAMEBUFFER);
 	m_shader_props.ROP_alpha_test = !!(m_prog.ctrl & RSX_SHADER_CONTROL_ALPHA_TEST);
 	m_shader_props.ROP_alpha_to_coverage_test = !!(m_prog.ctrl & RSX_SHADER_CONTROL_ALPHA_TO_COVERAGE);
 	m_shader_props.ROP_polygon_stipple_test = !!(m_prog.ctrl & RSX_SHADER_CONTROL_POLYGON_STIPPLE);
 	m_shader_props.ROP_discard = !!(m_prog.ctrl & RSX_SHADER_CONTROL_USES_KIL);
+	m_shader_props.ROP_channel_remap = !!(m_prog.ctrl & RSX_SHADER_CONTROL_ROP_OUTPUT_REMAP);
+	m_shader_props.ROP_programmable_blend = !!(m_prog.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING);
 
 	m_shader_props.require_tex1D_ops = properties.has_tex1D;
 	m_shader_props.require_tex2D_ops = properties.has_tex2D;
@@ -364,7 +438,10 @@ void VKFragmentDecompilerThread::insertGlobalFunctions(std::stringstream &OS)
 	m_shader_props.require_alpha_kill = !!(m_prog.ctrl & RSX_SHADER_CONTROL_TEXTURE_ALPHA_KILL);
 	m_shader_props.require_color_format_convert = !!(m_prog.ctrl & RSX_SHADER_CONTROL_TEXTURE_FORMAT_CONVERT);
 	m_shader_props.emulate_depth_compare = !!(m_prog.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE);
-	m_shader_props.depth_buffer_multisampled = !!(m_prog.ctrl & RSX_SHADER_CONTROL_MULTISAMPLED_ZBUFFER);
+	m_shader_props.ROP_output_multisampled = !!(m_prog.ctrl & RSX_SHADER_CONTROL_ROP_MULTISAMPLED);
+	m_shader_props.ROP_emulate_depth_range = !!(m_prog.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE);
+	m_shader_props.ROP_depth_export = !!(m_prog.ctrl & CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT) && m_shader_props.ROP_emulate_depth_range;
+	m_shader_props.emulated_depth_storage = device_props.emulated_depth_storage;
 
 	// Declare global constants
 	if (m_shader_props.require_fog_read)
@@ -465,10 +542,10 @@ void VKFragmentDecompilerThread::insertMainStart(std::stringstream & OS)
 	if (m_prog.two_sided_lighting)
 	{
 		if (properties.in_register_mask & in_diff_color)
-			OS << "	vec4 diff_color = gl_FrontFacing ? diff_color1 : diff_color0;\n";
+			OS << "	vec4 diff_color = gl_FrontFacing ? diff_color0 : diff_color1;\n";
 
 		if (properties.in_register_mask & in_spec_color)
-			OS << "	vec4 spec_color = gl_FrontFacing ? spec_color1 : spec_color0;\n";
+			OS << "	vec4 spec_color = gl_FrontFacing ? spec_color0 : spec_color1;\n";
 	}
 
 	for (u16 i = 0, mask = (properties.common_access_sampler_mask | properties.shadow_sampler_mask); mask != 0; ++i, mask >>= 1)
@@ -489,15 +566,26 @@ void VKFragmentDecompilerThread::insertMainEnd(std::stringstream & OS)
 	OS << "void main()\n";
 	OS << "{\n";
 
-	if ((m_prog.ctrl & RSX_SHADER_CONTROL_ALPHA_TEST) ||
-		(m_prog.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE))
+	constexpr u32 ROP_control_access_options =
+		RSX_SHADER_CONTROL_ALPHA_TEST |
+		RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE |
+		RSX_SHADER_CONTROL_ROP_OUTPUT_REMAP |
+		RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING |
+		RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE;
+
+	if (m_prog.ctrl & ROP_control_access_options)
 	{
-		OS <<
-			"	const uint rop_control = fs_contexts[_fs_context_offset].rop_control;\n"
-			"	const float alpha_ref = fs_contexts[_fs_context_offset].alpha_ref;\n\n";
+		OS << "	const uint rop_control = fs_contexts[_fs_context_offset].rop_control;\n";
+
+		if (m_prog.ctrl & RSX_SHADER_CONTROL_ALPHA_TEST)
+		{
+			OS << "	const float alpha_ref = fs_contexts[_fs_context_offset].alpha_ref;\n";
+		}
+
+		OS << "\n";
 	}
 
-	::glsl::insert_rop_init(OS);
+	::glsl::insert_rop_init(OS, m_prog.mrt_buffers_count);
 
 	OS << "\n" << "	fs_main();\n\n";
 
@@ -519,9 +607,8 @@ void VKFragmentDecompilerThread::insertMainEnd(std::stringstream & OS)
 			// NOTE: Depth writes are always from a fp32 register. See issues section on nvidia's NV_fragment_program spec
 			// https://www.khronos.org/registry/OpenGL/extensions/NV/NV_fragment_program.txt
 
-			// NOTE: Depth writes in OpenGL (and by extension RSX) are clamped to 0,1 range.
-			// Indeed, hardware tests on realhw prove that even in depth float mode, values outside this range are clamped.
-			OS << "	gl_FragDepth = _saturate(r1.z);\n";
+			// NOTE: Depth writes are unclamped. Targeted hardware tests disprove the theory that depth must be clamped.
+			OS << "	gl_FragDepth = r1.z;\n";
 		}
 		else
 		{
@@ -529,6 +616,8 @@ void VKFragmentDecompilerThread::insertMainEnd(std::stringstream & OS)
 			OS << "	//gl_FragDepth = r1.z;\n";
 		}
 	}
+
+	glsl::insert_fragment_epilogue(OS, m_shader_props);
 
 	OS << "}\n";
 }
@@ -553,17 +642,29 @@ void VKFragmentProgram::Decompile(const RSXFragmentProgram& prog)
 	VKFragmentDecompilerThread decompiler(source, parr, prog, size, *this);
 
 	const auto pdev = vk::get_current_renderer();
-	if (g_cfg.video.shader_precision == gpu_preset_level::low)
+	const auto precision = g_cfg.video.shader_precision.get();
+	decompiler.device_props.shader_precision = precision;
+
+	// Ultra keeps the emulated f16 path using f32 as it allows 1:1 accuracy with RSX
+	if (precision != gpu_preset_level::ultra)
 	{
 		decompiler.device_props.has_native_half_support = pdev->get_shader_types_support().allow_float16;
 	}
 
+	if (precision != gpu_preset_level::low)
+	{
+		// Disable DAZ mode only needed when shader precision is high and above
+		decompiler.device_props.supports_denorm_preserve_f32 = pdev->get_shader_denorm_preserve_f32_support();
+	}
+
 	decompiler.device_props.emulate_depth_compare = !pdev->get_formats_support().d24_unorm_s8;
+	decompiler.device_props.emulated_depth_storage = vk::emulate_extended_depth_range();
 	decompiler.device_props.has_low_precision_rounding = vk::is_NVIDIA(vk::get_driver_vendor());
+	decompiler.device_props.supports_spirv_intrinsics = true;
 	decompiler.Task();
 
 	constant_offsets = std::move(decompiler.properties.constant_offsets);
-	shader.create(::glsl::program_domain::glsl_fragment_program, source);
+	shader.create(::glsl::program_domain::glsl_fragment_program, source, ::glsl::get_ucode_hash_tag(prog));
 }
 
 void VKFragmentProgram::Compile()

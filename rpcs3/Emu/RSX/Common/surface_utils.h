@@ -3,19 +3,23 @@
 #include "util/types.hpp"
 #include "Utilities/geometry.h"
 #include "TextureUtils.h"
-#include "../rsx_utils.h"
+#include "../Utils/rsx_utils.h"
 #include "Emu/Memory/vm.h"
+#include "Emu/system_config.h"
 
 #define ENABLE_SURFACE_CACHE_DEBUG 0
 
 namespace rsx
 {
+	struct context;
+
 	enum surface_state_flags : u32
 	{
-		ready = 0,
-		erase_bkgnd = 1,
-		require_resolve = 2,
-		require_unresolve = 4
+		ready               = 0x00,
+		erase_bkgnd         = 0x01,
+		require_resolve     = 0x02,
+		require_unresolve   = 0x04,
+		force_data_load     = 0x08
 	};
 
 	enum class surface_sample_layout : u32
@@ -38,9 +42,10 @@ namespace rsx
 		u32 base_address = 0;
 		bool is_depth = false;
 		bool is_clipped = false;
+		bool is_reloaded = false;
 
-		coordu src_area;
-		coordu dst_area;
+		coordu src_area;  //<- Always computed in source image coordinates
+		coordu dst_area;  //<- Always computed in destination (requester) image coordinates
 	};
 
 	template <typename surface_type>
@@ -126,6 +131,7 @@ namespace rsx
 	template <typename image_storage_type>
 	struct render_target_descriptor : public rsx::ref_counted
 	{
+		rsx::context* ctx = nullptr; // Context owning the surface cache this surface belongs to
 		u64 last_use_tag = 0;         // tag indicating when this block was last confirmed to have been written to
 		u32 base_addr = 0;
 
@@ -145,6 +151,9 @@ namespace rsx
 		u8  spp = 1;
 		u8  samples_x = 1;
 		u8  samples_y = 1;
+
+		// AA mode
+		rsx::surface_antialiasing aa_mode = rsx::surface_antialiasing::center_1_sample;
 
 		// Scaling configuration
 		surface_scaling_config_t resolution_scaling_config;
@@ -257,6 +266,8 @@ namespace rsx
 
 		void set_aa_mode(rsx::surface_antialiasing aa)
 		{
+			aa_mode = aa;
+
 			switch (aa)
 			{
 				case rsx::surface_antialiasing::center_1_sample:
@@ -274,6 +285,11 @@ namespace rsx
 				default:
 					fmt::throw_exception("Unknown AA mode 0x%x", static_cast<u8>(aa));
 			}
+		}
+
+		rsx::surface_antialiasing get_aa_mode() const
+		{
+			return aa_mode;
 		}
 
 		void set_spp(u8 count)
@@ -344,6 +360,23 @@ namespace rsx
 		inline bool write_through() const
 		{
 			return (state_flags & rsx::surface_state_flags::erase_bkgnd) && old_contents.empty();
+		}
+
+		inline bool needs_cpu_upload() const
+		{
+			if ((state_flags & rsx::surface_state_flags::erase_bkgnd) == 0) [[ likely ]]
+			{
+				return false;
+			}
+
+			if (state_flags & rsx::surface_state_flags::force_data_load)
+			{
+				return true;
+			}
+
+			return is_depth_surface()
+				? !!g_cfg.video.read_depth_buffer
+				: !!g_cfg.video.read_color_buffers;
 		}
 
 #if (ENABLE_SURFACE_CACHE_DEBUG)
@@ -475,6 +508,21 @@ namespace rsx
 			}
 
 			old_contents.clear();
+		}
+
+		// True if resolving old_contents would advance this surface's tag, changing its order as an inheritance source
+		template <typename T>
+		bool has_newer_old_contents() const
+		{
+			for (const auto& section : old_contents)
+			{
+				if (static_cast<const T*>(section.source)->last_use_tag > last_use_tag)
+				{
+					return true;
+				}
+			}
+
+			return false;
 		}
 
 		template <typename T>

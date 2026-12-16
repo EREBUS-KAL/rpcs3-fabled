@@ -2,6 +2,7 @@
 #include "Emu/VFS.h"
 #include "Emu/IdManager.h"
 #include "Emu/Cell/PPUModule.h"
+#include "Emu/savestate_utils.hpp"
 
 // STB_IMAGE_IMPLEMENTATION is already defined in stb_image.cpp
 #include <stb_image.h>
@@ -10,6 +11,33 @@
 #include "cellGifDec.h"
 
 LOG_CHANNEL(cellGifDec);
+
+GifStreamHost::GifStreamHost(utils::serial& ar)
+	: stream_addr(ar.pop<u32>()), fd(ar.pop<u32>()), fileSize(ar.pop<u64>())
+{
+}
+
+void GifStreamHost::save(utils::serial& ar)
+{
+	ar(stream_addr, fd, fileSize);
+}
+
+namespace gifdec_internal
+{
+	// The GifStream is in guest memory, so the ID of the host state can't be trusted
+	stx::shared_ptr<GifStreamHost> get_stream_host(vm::cptr<GifStream> stream)
+	{
+		auto host = idm::get_unlocked<GifStreamHost>(stream->host_id);
+
+		if (!host || host->stream_addr != stream.addr())
+		{
+			cellGifDec.error("Invalid GIF stream (stream=*0x%x, host_id=0x%x)", stream, stream->host_id);
+			return null_ptr;
+		}
+
+		return host;
+	}
+}
 
 template <>
 void fmt_class_string<CellGifDecError>::format(std::string& out, u64 arg)
@@ -97,7 +125,7 @@ error_code cellGifDecExtCreate(vm::ptr<GifDecoder> mainHandle, vm::cptr<CellGifD
 	return CELL_OK;
 }
 
-error_code cellGifDecOpen(vm::ptr<GifDecoder> mainHandle, vm::pptr<GifStream> subHandle, vm::cptr<CellGifDecSrc> src, vm::ptr<CellGifDecOpnInfo> openInfo)
+error_code cellGifDecOpen(ppu_thread& ppu, vm::ptr<GifDecoder> mainHandle, vm::pptr<GifStream> subHandle, vm::cptr<CellGifDecSrc> src, vm::ptr<CellGifDecOpnInfo> openInfo)
 {
 	cellGifDec.warning("cellGifDecOpen(mainHandle=*0x%x, subHandle=**0x%x, src=*0x%x, openInfo=*0x%x)", mainHandle, subHandle, src, openInfo);
 
@@ -117,7 +145,8 @@ error_code cellGifDecOpen(vm::ptr<GifDecoder> mainHandle, vm::pptr<GifStream> su
 	}
 
 	GifStream current_subHandle{};
-	current_subHandle.fd = 0;
+	u32 fd = 0;
+	u64 fileSize = 0;
 	current_subHandle.src = *src;
 
 	switch (src->srcSelect)
@@ -129,7 +158,7 @@ error_code cellGifDecOpen(vm::ptr<GifDecoder> mainHandle, vm::pptr<GifStream> su
 			return CELL_GIFDEC_ERROR_ARG;
 		}
 
-		current_subHandle.fileSize = src->streamSize;
+		fileSize = src->streamSize;
 		break;
 	}
 	case CELL_GIFDEC_FILE:
@@ -152,8 +181,8 @@ error_code cellGifDecOpen(vm::ptr<GifDecoder> mainHandle, vm::pptr<GifStream> su
 			return CELL_GIFDEC_ERROR_ARG;
 		}
 
-		current_subHandle.fileSize = file_s.size();
-		current_subHandle.fd = idm::make<lv2_fs_object, lv2_file>(src->fileName.get_ptr(), std::move(file_s), 0, 0, real_path);
+		fileSize = file_s.size();
+		fd = idm::make<lv2_fs_object, lv2_file>(src->fileName.get_ptr(), std::move(file_s), 0, 0, real_path);
 		break;
 	}
 	default:
@@ -162,7 +191,30 @@ error_code cellGifDecOpen(vm::ptr<GifDecoder> mainHandle, vm::pptr<GifStream> su
 	}
 	}
 
+	ppu.state += cpu_flag::wait;
+
 	subHandle->set(vm::alloc(sizeof(GifStream), vm::main));
+
+	ppu.check_state();
+
+	if (!*subHandle)
+	{
+		idm::remove<lv2_fs_object, lv2_file>(fd);
+		return CELL_GIFDEC_ERROR_FATAL;
+	}
+
+	// The stream is in guest memory, so it only gets the ID of the host state
+	current_subHandle.host_id = idm::make<GifStreamHost>(subHandle->addr(), fd, fileSize);
+	if (!current_subHandle.host_id)
+	{
+		idm::remove<lv2_fs_object, lv2_file>(fd);
+
+		ppu.state += cpu_flag::wait;
+		vm::dealloc(subHandle->addr());
+		ppu.check_state();
+
+		return CELL_GIFDEC_ERROR_FATAL;
+	}
 
 	**subHandle = current_subHandle;
 
@@ -189,7 +241,6 @@ error_code cellGifDecExtOpen(vm::ptr<GifDecoder> mainHandle, vm::pptr<GifStream>
 	}
 
 	GifStream current_subHandle{};
-	current_subHandle.fd = 0;
 	current_subHandle.src = *src;
 
 	switch (src->srcSelect)
@@ -201,7 +252,6 @@ error_code cellGifDecExtOpen(vm::ptr<GifDecoder> mainHandle, vm::pptr<GifStream>
 			return CELL_GIFDEC_ERROR_ARG;
 		}
 
-		current_subHandle.fileSize = src->streamSize;
 		break;
 	}
 	case CELL_GIFDEC_FILE:
@@ -224,8 +274,7 @@ error_code cellGifDecExtOpen(vm::ptr<GifDecoder> mainHandle, vm::pptr<GifStream>
 			return CELL_GIFDEC_ERROR_ARG;
 		}
 
-		current_subHandle.fileSize = file_s.size();
-		current_subHandle.fd = idm::make<lv2_fs_object, lv2_file>(src->fileName.get_ptr(), std::move(file_s), 0, 0, real_path);
+		idm::make<lv2_fs_object, lv2_file>(src->fileName.get_ptr(), std::move(file_s), 0, 0, real_path);
 		break;
 	}
 	default:
@@ -266,7 +315,13 @@ error_code cellGifDecReadHeader(vm::ptr<GifDecoder> mainHandle, vm::ptr<GifStrea
 		return CELL_GIFDEC_ERROR_ARG;
 	}
 
-	const u32 fd = subHandle->fd;
+	const auto host = gifdec_internal::get_stream_host(subHandle);
+	if (!host)
+	{
+		return CELL_GIFDEC_ERROR_ARG;
+	}
+
+	const u32 fd = host->fd;
 	CellGifDecInfo& current_info = subHandle->info;
 
 	// Write the header to buffer
@@ -282,6 +337,13 @@ error_code cellGifDecReadHeader(vm::ptr<GifDecoder> mainHandle, vm::ptr<GifStrea
 	case CELL_GIFDEC_FILE:
 	{
 		auto file = idm::get_unlocked<lv2_fs_object, lv2_file>(fd);
+
+		// The file descriptor is visible to the guest, which can close it
+		if (!file)
+		{
+			return { CELL_GIFDEC_ERROR_FATAL, "The GIF file was closed (fd=0x%x)", fd };
+		}
+
 		file->file.seek(0);
 		file->file.read(buffer, sizeof(buffer));
 		break;
@@ -478,8 +540,14 @@ error_code cellGifDecDecodeData(vm::ptr<GifDecoder> mainHandle, vm::cptr<GifStre
 
 	dataOutInfo->status = CELL_GIFDEC_DEC_STATUS_STOP;
 
-	const u32 fd = subHandle->fd;
-	const u64 fileSize = subHandle->fileSize;
+	const auto host = gifdec_internal::get_stream_host(subHandle);
+	if (!host)
+	{
+		return CELL_GIFDEC_ERROR_ARG;
+	}
+
+	const u32 fd = host->fd;
+	const u64 fileSize = host->fileSize;
 	const CellGifDecOutParam& current_outParam = subHandle->outParam;
 
 	//Copy the GIF file to a buffer
@@ -494,6 +562,13 @@ error_code cellGifDecDecodeData(vm::ptr<GifDecoder> mainHandle, vm::cptr<GifStre
 	case CELL_GIFDEC_FILE:
 	{
 		auto file = idm::get_unlocked<lv2_fs_object, lv2_file>(fd);
+
+		// The file descriptor is visible to the guest, which can close it
+		if (!file)
+		{
+			return { CELL_GIFDEC_ERROR_FATAL, "The GIF file was closed (fd=0x%x)", fd };
+		}
+
 		file->file.seek(0);
 		file->file.read(gif.get(), fileSize);
 		break;
@@ -502,8 +577,8 @@ error_code cellGifDecDecodeData(vm::ptr<GifDecoder> mainHandle, vm::cptr<GifStre
 	}
 
 	//Decode GIF file. (TODO: Is there any faster alternative? Can we do it without external libraries?)
-	int width, height, actual_components;
-	auto image = std::unique_ptr<unsigned char,decltype(&::free)>
+	int width = 0, height = 0, actual_components = 0;
+	auto image = std::unique_ptr<u8, decltype(&::free)>
 		(
 			stbi_load_from_memory(gif.get(), ::narrow<int>(fileSize), &width, &height, &actual_components, 4),
 			&::free
@@ -515,6 +590,7 @@ error_code cellGifDecDecodeData(vm::ptr<GifDecoder> mainHandle, vm::cptr<GifStre
 	const int bytesPerLine = static_cast<int>(dataCtrlParam->outputBytesPerLine);
 	constexpr char nComponents = 4;
 	const u32 image_size = width * height * nComponents;
+	u8* src = image.get();
 
 	switch(current_outParam.outputColorSpace)
 	{
@@ -527,12 +603,12 @@ error_code cellGifDecDecodeData(vm::ptr<GifDecoder> mainHandle, vm::cptr<GifStre
 			{
 				const int dstOffset = i * bytesPerLine;
 				const int srcOffset = width * nComponents * i;
-				memcpy(&data[dstOffset], &image.get()[srcOffset], linesize);
+				std::memcpy(&data[dstOffset], &src[srcOffset], linesize);
 			}
 		}
 		else
 		{
-			memcpy(data.get_ptr(), image.get(), image_size);
+			std::memcpy(data.get_ptr(), src, image_size);
 		}
 		break;
 	}
@@ -549,10 +625,10 @@ error_code cellGifDecDecodeData(vm::ptr<GifDecoder> mainHandle, vm::cptr<GifStre
 				const int srcOffset = width * nComponents * i;
 				for (int j = 0; j < linesize; j += nComponents)
 				{
-					output[j + 0] = image.get()[srcOffset + j + 3];
-					output[j + 1] = image.get()[srcOffset + j + 0];
-					output[j + 2] = image.get()[srcOffset + j + 1];
-					output[j + 3] = image.get()[srcOffset + j + 2];
+					output[j + 0] = src[srcOffset + j + 3];
+					output[j + 1] = src[srcOffset + j + 0];
+					output[j + 2] = src[srcOffset + j + 1];
+					output[j + 3] = src[srcOffset + j + 2];
 				}
 				std::memcpy(&data[dstOffset], output.get(), linesize);
 			}
@@ -560,7 +636,7 @@ error_code cellGifDecDecodeData(vm::ptr<GifDecoder> mainHandle, vm::cptr<GifStre
 		else
 		{
 			const auto img = std::make_unique<uint[]>(image_size);
-			uint* source_current = reinterpret_cast<uint*>(image.get());
+			uint* source_current = reinterpret_cast<uint*>(src);
 			uint* dest_current = img.get();
 			for (uint i = 0; i < image_size / nComponents; i++)
 			{
@@ -615,7 +691,7 @@ error_code cellGifDecExtDecodeData(vm::ptr<GifDecoder> mainHandle, vm::cptr<GifS
 	return CELL_OK;
 }
 
-error_code cellGifDecClose(vm::ptr<GifDecoder> mainHandle, vm::cptr<GifStream> subHandle)
+error_code cellGifDecClose(ppu_thread& ppu, vm::ptr<GifDecoder> mainHandle, vm::cptr<GifStream> subHandle)
 {
 	cellGifDec.warning("cellGifDecClose(mainHandle=*0x%x, subHandle=*0x%x)", mainHandle, subHandle);
 
@@ -634,9 +710,20 @@ error_code cellGifDecClose(vm::ptr<GifDecoder> mainHandle, vm::cptr<GifStream> s
 		return CELL_GIFDEC_ERROR_ARG;
 	}
 
-	idm::remove<lv2_fs_object, lv2_file>(subHandle->fd);
+	const auto host = gifdec_internal::get_stream_host(subHandle);
+	if (!host)
+	{
+		return CELL_GIFDEC_ERROR_ARG;
+	}
+
+	idm::remove<lv2_fs_object, lv2_file>(host->fd);
+	idm::remove_verify<GifStreamHost>(subHandle->host_id, host);
+
+	ppu.state += cpu_flag::wait;
 
 	vm::dealloc(subHandle.addr());
+
+	ppu.check_state();
 
 	return CELL_OK;
 }

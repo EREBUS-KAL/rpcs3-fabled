@@ -35,10 +35,17 @@ namespace gl
 
 	void pipe_compiler::operator()()
 	{
+		thread_ctrl::scoped_priority low_prio(-1);
+
 		while (thread_ctrl::state() != thread_state::aborting)
 		{
 			for (auto&& job : m_work_queue.pop_all())
 			{
+				if (thread_ctrl::state() == thread_state::aborting)
+				{
+					break;
+				}
+
 				if (!m_context_ready.test_and_set())
 				{
 					// Bind context on first use
@@ -130,6 +137,15 @@ namespace gl
 
 	void destroy_pipe_compiler()
 	{
+		if (g_pipe_compilers)
+		{
+			// Abort all workers first, otherwise each worker is only aborted when it is joined, while the others keep compiling.
+			for (auto& thread : *g_pipe_compilers)
+			{
+				thread = thread_state::aborting;
+			}
+		}
+
 		g_pipe_compilers.reset();
 	}
 

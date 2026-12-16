@@ -2,6 +2,7 @@
 
 #include "Emu/system_utils.hpp"
 #include "Emu/Io/usb_device.h"
+#include "Emu/Io/usio_types.h"
 
 class usb_device_usio : public usb_device_emulated
 {
@@ -29,17 +30,8 @@ private:
 private:
 	bool is_used = false;
 	const std::string usio_backup_path = rpcs3::utils::get_hdd1_dir() + "/caches/usiobackup.bin";
+	static constexpr const char usio_card_path[] = "%s/caches/usio_card_p%d.bin";
 	std::vector<u8> response;
 
-	struct io_status
-	{
-		bool test_on = false;
-		bool test_key_pressed = false;
-		bool coin_key_pressed = false;
-		bool card_tapped = false;
-		le_t<u16> coin_counter = 0;
-		usz card_index = 0;
-	};
-
-	std::array<io_status, 2> m_io_status;
+	std::array<usio_io_status, 2> m_io_status;
 };

@@ -19,6 +19,7 @@ add_library(rpcs3_emu STATIC
     perf_monitor.cpp
     IPC_config.cpp
     IPC_socket.cpp
+    Io/SkylanderPortalIPC_config.cpp
 )
 
 if(USE_LTO)
@@ -27,6 +28,17 @@ endif()
 
 if(USE_ASAN)
     set_source_files_properties(../../Utilities/Thread.cpp PROPERTIES COMPILE_DEFINITIONS USE_ASAN)
+endif()
+
+# GCC overemits weak type information when using LTO
+# This causes an issue with LLVM 22 which is build without RTTI
+# Issue is specifically related to vfs::ProxyFileSystem
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set_source_files_properties(
+        Cell/PPUThread.cpp
+        Cell/SPULLVMRecompiler.cpp
+        PROPERTIES COMPILE_OPTIONS -fno-lto
+    )
 endif()
 
 if(NOT USE_SYSTEM_OPENAL)
@@ -126,6 +138,8 @@ target_sources(rpcs3_emu PRIVATE
     ../Loader/PSF.cpp
     ../Loader/PUP.cpp
     ../Loader/TAR.cpp
+    ../Loader/IRD.cpp
+    ../Loader/IRD_validation.cpp
     ../Loader/ISO.cpp
     ../Loader/iso_cache.cpp
     ../Loader/content_validation.cpp
@@ -187,6 +201,7 @@ target_sources(rpcs3_emu PRIVATE
     Cell/SPUThread.cpp
     Cell/lv2/lv2.cpp
     Cell/lv2/sys_bdemu.cpp
+    Cell/lv2/sys_bluetooth.cpp
     Cell/lv2/sys_btsetting.cpp
     Cell/lv2/sys_cond.cpp
     Cell/lv2/sys_console.cpp
@@ -235,13 +250,19 @@ target_sources(rpcs3_emu PRIVATE
     Cell/lv2/sys_uart.cpp
     Cell/lv2/sys_usbd.cpp
     Cell/lv2/sys_vm.cpp
+    Cell/Modules/BEISOBMFExportForUser.cpp
+    Cell/Modules/BEMP2SYSExportForUser.cpp
     Cell/Modules/cellAdec.cpp
+    Cell/Modules/cellAsfParser2AStd.cpp
     Cell/Modules/cellAtrac.cpp
     Cell/Modules/cellAtracMulti.cpp
     Cell/Modules/cellAtracXdec.cpp
     Cell/Modules/cellAudio.cpp
     Cell/Modules/cellAudioOut.cpp
     Cell/Modules/cellAuthDialog.cpp
+    Cell/Modules/cellAvcEnc.cpp
+    Cell/Modules/cellAvcEncSmall.cpp
+    Cell/Modules/cellAvchatJpgDec.cpp
     Cell/Modules/cellAvconfExt.cpp
     Cell/Modules/cellBgdl.cpp
     Cell/Modules/cellCamera.cpp
@@ -249,6 +270,7 @@ target_sources(rpcs3_emu PRIVATE
     Cell/Modules/cellCelpEnc.cpp
     Cell/Modules/cellCrossController.cpp
     Cell/Modules/cellDaisy.cpp
+    Cell/Modules/cellDecPsnvideoUtility.cpp
     Cell/Modules/cellDmux.cpp
     Cell/Modules/cellDmuxPamf.cpp
     Cell/Modules/cellDtcpIpUtility.cpp
@@ -271,6 +293,10 @@ target_sources(rpcs3_emu PRIVATE
     Cell/Modules/cellKey2char.cpp
     Cell/Modules/cellL10n.cpp
     Cell/Modules/cellLibprof.cpp
+    Cell/Modules/cellM2AACenc.cpp
+    Cell/Modules/cellM2AACenc_spurs.cpp
+    Cell/Modules/cellM4hdEnc.cpp
+    Cell/Modules/cellM4vEnc.cpp
     Cell/Modules/cellMic.cpp
     Cell/Modules/cellMouse.cpp
     Cell/Modules/cellMsgDialog.cpp
@@ -288,6 +314,8 @@ target_sources(rpcs3_emu PRIVATE
     Cell/Modules/cellPhotoDecode.cpp
     Cell/Modules/cellPhotoExport.cpp
     Cell/Modules/cellPhotoImport.cpp
+    Cell/Modules/cellPhotoNetSharingUtil.cpp
+    Cell/Modules/cellPhotoUtility2.cpp
     Cell/Modules/cellPngDec.cpp
     Cell/Modules/cellPngEnc.cpp
     Cell/Modules/cellPrint.cpp
@@ -298,6 +326,7 @@ target_sources(rpcs3_emu PRIVATE
     Cell/Modules/cellRtc.cpp
     Cell/Modules/cellRudp.cpp
     Cell/Modules/cellSail.cpp
+    Cell/Modules/cellSailAvi.cpp
     Cell/Modules/cellSailRec.cpp
     Cell/Modules/cellSaveData.cpp
     Cell/Modules/cellScreenshot.cpp
@@ -309,6 +338,7 @@ target_sources(rpcs3_emu PRIVATE
     Cell/Modules/cellSpursSpu.cpp
     Cell/Modules/cellSsl.cpp
     Cell/Modules/cellStorage.cpp
+    Cell/Modules/cellStorageData.cpp
     Cell/Modules/cellSubDisplay.cpp
     Cell/Modules/cellSync2.cpp
     Cell/Modules/cellSync.cpp
@@ -322,6 +352,7 @@ target_sources(rpcs3_emu PRIVATE
     Cell/Modules/cellSysutil.cpp
     Cell/Modules/cellSysutilMisc.cpp
     Cell/Modules/cellSysutilNpEula.cpp
+    Cell/Modules/cellSysutilSysChat.cpp
     Cell/Modules/cellUsbd.cpp
     Cell/Modules/cellUsbpspcm.cpp
     Cell/Modules/cellUserInfo.cpp
@@ -332,9 +363,11 @@ target_sources(rpcs3_emu PRIVATE
     Cell/Modules/cellVideoUpload.cpp
     Cell/Modules/cellVoice.cpp
     Cell/Modules/cellVpost.cpp
+    Cell/Modules/cellVpost2.cpp
     Cell/Modules/cellWebBrowser.cpp
     Cell/Modules/HLE_PATCHES.cpp
     Cell/Modules/libad_async.cpp
+    Cell/Modules/libad_billboard_util.cpp
     Cell/Modules/libad_core.cpp
     Cell/Modules/libavcdec.cpp
     Cell/Modules/libdivx311dec.cpp
@@ -414,12 +447,14 @@ target_sources(rpcs3_emu PRIVATE
     Io/GHLtar.cpp
     Io/GunCon3.cpp
     Io/Infinity.cpp
+    Io/wiimote_config.cpp
     Io/interception.cpp
     Io/KamenRider.cpp
     Io/KeyboardHandler.cpp
     Io/midi_config_types.cpp
     Io/mouse_config.cpp
     Io/MouseHandler.cpp
+    Io/nfc_reader.cpp
     Io/pad_config.cpp
     Io/pad_config_types.cpp
     Io/pad_types.cpp
@@ -431,6 +466,7 @@ target_sources(rpcs3_emu PRIVATE
     Io/RB3MidiKeyboard.cpp
     Io/recording_config.cpp
     Io/Skylander.cpp
+    Io/SkylanderPortalIPC.cpp
     Io/TopShotElite.cpp
     Io/TopShotFearmaster.cpp
     Io/Turntable.cpp
@@ -445,6 +481,7 @@ target_sources(rpcs3_emu PRIVATE
 # Np
 target_sources(rpcs3_emu PRIVATE
     NP/pb_helpers.cpp
+    NP/np_avatar.cpp
     NP/np_cache.cpp
     NP/np_gui_cache.cpp
     NP/np_contexts.cpp
@@ -464,6 +501,9 @@ target_sources(rpcs3_emu PRIVATE
     NP/upnp_config.cpp
     NP/upnp_handler.cpp
     NP/ip_address.cpp
+	NP/cmrc2_entitlements.cpp
+	NP/cmrc2_products.cpp
+	NP/cmrc2_util.cpp
     NP/generated/np2_structs.pb.cc
 )
 
@@ -482,14 +522,21 @@ target_sources(rpcs3_emu PRIVATE
     RSX/Common/texture_cache.cpp
     RSX/Common/texture_cache_types.cpp
     RSX/Core/RSXContext.cpp
+    RSX/Core/RSXCoreRenderer.cpp
+    RSX/Core/RSXDisplayEngine.cpp
+    RSX/Core/RSXDisplayOutput.cpp
+    RSX/Core/RSXPowerMgmt.cpp
+    RSX/Core/RSXRenderBackend.cpp
+    RSX/Core/RSXRendererFactory.cpp
     RSX/Core/RSXDisplay.cpp
     RSX/Core/RSXDrawCommands.cpp
+    RSX/Core/RSXGraphEngine.cpp
     RSX/gcm_enums.cpp
     RSX/gcm_printing.cpp
-    RSX/GSRender.cpp
     RSX/Host/MM.cpp
     RSX/Host/RSXDMAWriter.cpp
     RSX/Null/NullGSRender.cpp
+    RSX/NV47/FW/context.cpp
     RSX/NV47/FW/draw_call.cpp
     RSX/NV47/FW/reg_context.cpp
     RSX/NV47/HW/common.cpp
@@ -507,6 +554,13 @@ target_sources(rpcs3_emu PRIVATE
     RSX/Overlays/HomeMenu/overlay_home_menu_page.cpp
     RSX/Overlays/HomeMenu/overlay_home_menu_settings.cpp
     RSX/Overlays/HomeMenu/overlay_home_menu_savestate.cpp
+    RSX/Overlays/HomeMenu/overlay_home_menu_sidebar_page.cpp
+    RSX/Overlays/HomeMenu/overlay_home_menu_voice_chat.cpp
+    RSX/Overlays/BigPicture/overlay_big_picture.cpp
+    RSX/Overlays/BigPicture/overlay_big_picture_game_details.cpp
+    RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp
+    RSX/Overlays/BigPicture/overlay_big_picture_game_info.cpp
+    RSX/Overlays/BigPicture/overlay_big_picture_main_menu.cpp
     RSX/Overlays/Network/overlay_recvmessage_dialog.cpp
     RSX/Overlays/Network/overlay_sendmessage_dialog.cpp
     RSX/Overlays/Trophies/overlay_trophy_list_dialog.cpp
@@ -529,6 +583,7 @@ target_sources(rpcs3_emu PRIVATE
     RSX/Overlays/overlay_osk.cpp
     RSX/Overlays/overlay_osk_panel.cpp
     RSX/Overlays/overlay_perf_metrics.cpp
+    RSX/Overlays/overlay_gauge_button.cpp
     RSX/Overlays/overlay_progress_bar.cpp
     RSX/Overlays/overlay_save_dialog.cpp
     RSX/Overlays/overlay_select.cpp
@@ -538,7 +593,6 @@ target_sources(rpcs3_emu PRIVATE
     RSX/Overlays/overlay_user_list_dialog.cpp
     RSX/Overlays/overlay_utils.cpp
     RSX/Overlays/overlay_video.cpp
-    RSX/Overlays/Shaders/shader_loading_dialog.cpp
     RSX/Overlays/Shaders/shader_loading_dialog_native.cpp
     RSX/Program/Assembler/FPASM.cpp
     RSX/Program/Assembler/FPOpcodes.cpp
@@ -563,8 +617,8 @@ target_sources(rpcs3_emu PRIVATE
     RSX/RSXThread.cpp
     RSX/RSXZCULL.cpp
     RSX/rsx_methods.cpp
-    RSX/rsx_utils.cpp
     RSX/rsx_vertex_data.cpp
+    RSX/Utils/rsx_utils.cpp
 )
 
 if(NOT ANDROID AND NOT APPLE)
@@ -576,6 +630,7 @@ if(NOT ANDROID AND NOT APPLE)
         RSX/GL/GLFragmentProgram.cpp
         RSX/GL/GLGSRender.cpp
         RSX/GL/GLHelpers.cpp
+        RSX/GL/GLOpenXRShare.cpp
         RSX/GL/GLOverlays.cpp
         RSX/GL/GLPipelineCompiler.cpp
         RSX/GL/GLPresent.cpp
@@ -610,6 +665,7 @@ if(TARGET 3rdparty_vulkan)
         RSX/VK/vkutils/commands.cpp
         RSX/VK/vkutils/ex.cpp
         RSX/VK/vkutils/data_heap.cpp
+        RSX/VK/vkutils/debug_print.cpp
         RSX/VK/vkutils/descriptors.cpp
         RSX/VK/vkutils/image.cpp
         RSX/VK/vkutils/image_helpers.cpp
@@ -637,6 +693,7 @@ if(TARGET 3rdparty_vulkan)
         RSX/VK/VKHelpers.cpp
         RSX/VK/VKMemAlloc.cpp
         RSX/VK/VKOverlays.cpp
+        RSX/VK/VKOpenXRShare.cpp
         RSX/VK/VKPipelineCompiler.cpp
         RSX/VK/VKPresent.cpp
         RSX/VK/VKProgramPipeline.cpp
@@ -659,6 +716,15 @@ if(TARGET 3rdparty_vulkan)
     endif()
 endif()
 
+# OpenXR
+if(TARGET 3rdparty_openxr)
+    target_sources(rpcs3_emu PRIVATE
+        Io/openxr/openxr_input.cpp
+        Io/openxr/openxr_renderer.cpp
+        Io/openxr/openxr_session.cpp
+    )
+endif()
+
 if(NOT WIN32)
     set(THREADS_PREFER_PTHREAD_FLAG ON)
 endif()
@@ -673,8 +739,10 @@ target_link_libraries(rpcs3_emu
         3rdparty::opengl
         3rdparty::stblib
         3rdparty::vulkan
+        3rdparty::openxr
         3rdparty::glew
         3rdparty::libusb
+        3rdparty::hidapi
         3rdparty::wolfssl
         3rdparty::openal
         3rdparty::cubeb

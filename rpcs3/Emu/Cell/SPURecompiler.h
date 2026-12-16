@@ -91,6 +91,15 @@ public:
 	atomic_t<u8> cached = false;
 	atomic_t<u8> logged = false;
 
+	enum class llvm_build_state : u32
+	{
+		pending,
+		building,
+		built,
+	};
+
+	atomic_t<llvm_build_state> llvm_state = llvm_build_state::pending;
+
 	spu_item(spu_program&& data)
 		: data(std::move(data))
 	{
@@ -683,9 +692,13 @@ public:
 			return true;
 		}
 
-		bool is_gpr_not_NaN_hint(u32 i) const noexcept
+		bool is_gpr_not_NaN_hint([[maybe_unused]] u32 i) const noexcept
 		{
+#ifdef ARCH_X64
 			return gpr_not_nans.test(i);
+#else
+			return false;
+#endif
 		}
 
 		origin_t get_reg(u32 reg_val) noexcept

@@ -1,12 +1,14 @@
 #pragma once
 
 #include "util/types.hpp"
+#include <functional>
+#include <memory>
 #include <vector>
 
 #include "VulkanAPI.h"
 #include "Utilities/geometry.h"
 #include "Emu/RSX/Common/TextureUtils.h"
-#include "Emu/RSX/rsx_utils.h"
+#include "Emu/RSX/Utils/rsx_utils.h"
 
 #define OCCLUSION_MAX_POOL_SIZE   DESCRIPTOR_MAX_DRAW_CALLS
 
@@ -21,6 +23,7 @@ namespace vk
 	struct buffer;
 	class command_buffer;
 	class data_heap;
+	struct framebuffer_holder;
 	struct fence;
 	class image;
 	class instance;
@@ -54,6 +57,7 @@ namespace vk
 	bool sanitize_fp_values();
 	bool fence_reset_disabled();
 	bool emulate_conditional_rendering();
+	bool emulate_extended_depth_range();
 	bool use_strict_query_scopes();
 	bool force_reuse_query_pools();
 	VkFlags get_heap_compatible_buffer_types();
@@ -95,16 +99,26 @@ namespace vk
 	void copy_buffer_to_image(const vk::command_buffer& cmd, const vk::buffer* src, const vk::image* dst, const VkBufferImageCopy& region);
 	u64  calculate_working_buffer_size(u64 base_size, VkImageAspectFlags aspect);
 
-	void copy_image_typeless(const command_buffer &cmd, image *src, image *dst, const areai& src_rect, const areai& dst_rect,
-		u32 mipmaps, VkImageAspectFlags src_transfer_mask = 0xFF, VkImageAspectFlags dst_transfer_mask = 0xFF);
-
-	void copy_image(const vk::command_buffer& cmd, vk::image* src, vk::image* dst,
-			const areai& src_rect, const areai& dst_rect, u32 mipmaps,
+	void copy_image_typeless(const command_buffer &cmd, image *src, image *dst,
+			const coord3i& src_rect, const coord3i& dst_rect,
+			const rsx::image_copy_subresource_layers& mip_layers = {},
 			VkImageAspectFlags src_transfer_mask = 0xFF, VkImageAspectFlags dst_transfer_mask = 0xFF);
 
-	void copy_scaled_image(const vk::command_buffer& cmd, vk::image* src, vk::image* dst,
-			const areai& src_rect, const areai& dst_rect, u32 mipmaps,
-			bool compatible_formats, VkFilter filter = VK_FILTER_LINEAR);
+	void copy_image(const vk::command_buffer& cmd, vk::image* src, vk::image* dst,
+			const coord3i& src_rect, const coord3i& dst_rect,
+			const rsx::image_copy_subresource_layers& mip_layers = {},
+			VkImageAspectFlags src_transfer_mask = 0xFF, VkImageAspectFlags dst_transfer_mask = 0xFF);
+
+	// Copies rect of src into a cached image (dst) with the same size and format as src and draws the overlays into it with the given render pass.
+	// Used for recordings with overlays and for headset rendering, since RSX draws the overlays directly to the window.
+	image* copy_image_with_overlays(const render_device& dev, const command_buffer& cmd, std::unique_ptr<image>& dst, image* src, const areai& rect, VkRenderPass pass,
+		const std::function<void(framebuffer_holder* fbo)>& draw_overlays);
+
+	void copy_scaled_image(const vk::command_buffer& cmd,
+			vk::image* src, vk::image* dst,
+			const coord3i& src_rect, const coord3i& dst_rect,
+			const rsx::image_copy_subresource_layers& mip_layers = {},
+			bool compatible_formats = false, VkFilter filter = VK_FILTER_LINEAR);
 
 	std::pair<VkFormat, VkComponentMapping> get_compatible_surface_format(rsx::surface_color_format color_format);
 

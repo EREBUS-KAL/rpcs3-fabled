@@ -1,6 +1,6 @@
 #include "stdafx.h"
 #include "ProgramStateCache.h"
-#include "FragmentProgramDecompiler.h"
+#include "ProgramStateCache512.h"
 #include "Emu/system_config.h"
 #include "Emu/RSX/Core/RSXDriverState.h"
 #include "util/sysinfo.hpp"
@@ -9,7 +9,6 @@
 
 #if defined(ARCH_X64)
 #include "emmintrin.h"
-#include "immintrin.h"
 #endif
 
 #ifdef ARCH_ARM64
@@ -24,91 +23,8 @@
 #endif
 #endif
 
-#ifdef _MSC_VER
-#define AVX512_ICL_FUNC
-#else
-#define AVX512_ICL_FUNC __attribute__((__target__("avx512f,avx512bw,avx512dq,avx512cd,avx512vl,avx512bitalg,avx512ifma,avx512vbmi,avx512vbmi2,avx512vnni,avx512vpopcntdq")))
-#endif
-
-
 using namespace program_hash_util;
 
-#ifdef ARCH_X64
-AVX512_ICL_FUNC usz get_vertex_program_ucode_hash_512(const RSXVertexProgram &program)
-{
-	// Load all elements of the instruction_mask bitset
-	const __m512i* instMask512 = utils::bless<const __m512i>(&program.instruction_mask);
-	const __m128i* instMask128 = utils::bless<const __m128i>(&program.instruction_mask);
-
-	const __m512i lowerMask = _mm512_loadu_si512(instMask512);
-	const __m128i upper128 = _mm_loadu_si128(instMask128 + 4);
-	const __m512i upperMask = _mm512_zextsi128_si512(upper128);
-	
-	__m512i maskIndex = _mm512_setzero_si512();
-	const __m512i negativeOnes = _mm512_set1_epi64(-1);
-
-	// Special masks to test against bitset 
-	const __m512i testMask0 = _mm512_set_epi64(
-	0x0808080808080808,
-	0x0808080808080808,
-	0x0404040404040404,
-	0x0404040404040404,
-	0x0202020202020202,
-	0x0202020202020202,
-	0x0101010101010101,
-	0x0101010101010101);
-
-	const __m512i testMask1 = _mm512_set_epi64(
-	0x8080808080808080,
-	0x8080808080808080,
-	0x4040404040404040,
-	0x4040404040404040,
-	0x2020202020202020,
-	0x2020202020202020,
-	0x1010101010101010,
-	0x1010101010101010);
-
-	const __m512i* instBuffer = reinterpret_cast<const __m512i*>(program.data.data());
-	__m512i acc0 = _mm512_setzero_si512();
-	__m512i acc1 = _mm512_setzero_si512();
-
-	__m512i rotMask0 = _mm512_set_epi64(7, 6, 5, 4, 3, 2, 1, 0);
-	__m512i rotMask1 = _mm512_set_epi64(15, 14, 13, 12, 11, 10, 9, 8);
-	const __m512i rotMaskAdd = _mm512_set_epi64(16, 16, 16, 16, 16, 16, 16, 16);
-
-	u32 instIndex = 0;
-
-	// If there is remainder, add an extra (masked) iteration
-	const u32 extraIteration = (program.data.size() % 32 != 0) ? 1 : 0;
-	const u32 length = static_cast<u32>(program.data.size() / 32) + extraIteration;
-
-	// The instruction mask will prevent us from reading out of bounds, we do not need a seperate masked loop
-	// for the remainder, or a scalar loop.
-	while (instIndex < (length))
-	{
-		const __m512i masks = _mm512_permutex2var_epi8(lowerMask, maskIndex, upperMask);
-		const __mmask8 result0 = _mm512_test_epi64_mask(masks, testMask0);
-		const __mmask8 result1 = _mm512_test_epi64_mask(masks, testMask1);
-		const __m512i load0 = _mm512_maskz_loadu_epi64(result0, (instBuffer + instIndex * 2));
-		const __m512i load1 = _mm512_maskz_loadu_epi64(result1, (instBuffer + (instIndex * 2)+ 1));
-
-		const __m512i rotated0 = _mm512_rorv_epi64(load0, rotMask0);
-		const __m512i rotated1 = _mm512_rorv_epi64(load1, rotMask1);
-
-		acc0 = _mm512_add_epi64(acc0, rotated0);
-		acc1 = _mm512_add_epi64(acc1, rotated1);
-
-		rotMask0 = _mm512_add_epi64(rotMask0, rotMaskAdd);
-		rotMask1 = _mm512_add_epi64(rotMask1, rotMaskAdd);
-		maskIndex = _mm512_sub_epi8(maskIndex, negativeOnes);
-
-		instIndex++;
-	}
-
-	const __m512i result = _mm512_add_epi64(acc0, acc1);
-	return _mm512_reduce_add_epi64(result);
-}
-#endif
 
 usz vertex_program_utils::get_vertex_program_ucode_hash(const RSXVertexProgram &program)
 {
@@ -143,14 +59,14 @@ vertex_program_utils::vertex_program_metadata vertex_program_utils::analyse_vert
 	bit_set<rsx::max_vertex_program_instructions> instructions_to_patch;
 	std::pair<u32, u32> instruction_range{ umax, 0 };
 	bool has_branch_instruction = false;
-	std::stack<u32> call_stack;
+	std::stack<u32, std::vector<u32>> call_stack;
 
 	D3 d3{};
 	D2 d2{};
 	D1 d1{};
 	D0 d0{};
 
-	std::function<void(u32, bool)> walk_function = [&](u32 start, bool fast_exit)
+	auto walk_function = [&](auto&& self, u32 start, bool fast_exit) -> void
 	{
 		u32 current_instruction = start;
 		std::set<u32> conditional_targets;
@@ -224,7 +140,7 @@ vertex_program_utils::vertex_program_metadata vertex_program_utils::analyse_vert
 			case RSX_VEC_OPCODE_TXL:
 			{
 				result.referenced_textures_mask |= (1 << d2.tex_num);
-				break;
+				[[ fallthrough ]];
 			}
 			default:
 			{
@@ -334,7 +250,7 @@ vertex_program_utils::vertex_program_metadata vertex_program_utils::analyse_vert
 		{
 			if (!result.instruction_mask[target])
 			{
-				walk_function(target, true);
+				self(self, target, true);
 			}
 		}
 	};
@@ -347,7 +263,7 @@ vertex_program_utils::vertex_program_metadata vertex_program_utils::analyse_vert
 		dump.close();
 	}
 
-	walk_function(entry, false);
+	walk_function(walk_function, entry, false);
 
 	const u32 instruction_count = (instruction_range.second - instruction_range.first + 1);
 	result.ucode_length = instruction_count * 16;
@@ -450,83 +366,6 @@ usz vertex_program_storage_hash::operator()(const RSXVertexProgram &program) con
 	return rpcs3::hash64(ucode_hash, metadata_hash);
 }
 
-#ifdef ARCH_X64
-AVX512_ICL_FUNC bool vertex_program_compare_512(const RSXVertexProgram &binary1, const RSXVertexProgram &binary2)
-	{
-		// Load all elements of the instruction_mask bitset
-		const __m512i* instMask512 = utils::bless<const __m512i>(&binary1.instruction_mask);
-		const __m128i* instMask128 = utils::bless<const __m128i>(&binary1.instruction_mask);
-
-		const __m512i lowerMask = _mm512_loadu_si512(instMask512);
-		const __m128i upper128 = _mm_loadu_si128(instMask128 + 4);
-		const __m512i upperMask = _mm512_zextsi128_si512(upper128);
-		
-		__m512i maskIndex = _mm512_setzero_si512();
-		const __m512i negativeOnes = _mm512_set1_epi64(-1);
-
-		// Special masks to test against bitset 
-		const __m512i testMask0 = _mm512_set_epi64(
-		0x0808080808080808,
-		0x0808080808080808,
-		0x0404040404040404,
-		0x0404040404040404,
-		0x0202020202020202,
-		0x0202020202020202,
-		0x0101010101010101,
-		0x0101010101010101);
-
-		const __m512i testMask1 = _mm512_set_epi64(
-		0x8080808080808080,
-		0x8080808080808080,
-		0x4040404040404040,
-		0x4040404040404040,
-		0x2020202020202020,
-		0x2020202020202020,
-		0x1010101010101010,
-		0x1010101010101010);
-
-		const __m512i* instBuffer1 = reinterpret_cast<const __m512i*>(binary1.data.data());
-		const __m512i* instBuffer2 = reinterpret_cast<const __m512i*>(binary2.data.data());
-
-		// If there is remainder, add an extra (masked) iteration
-		const u32 extraIteration = (binary1.data.size() % 32 != 0) ? 1 : 0;
-		const u32 length = static_cast<u32>(binary1.data.size() / 32) + extraIteration;
-
-		u32 instIndex = 0;
-
-		// The instruction mask will prevent us from reading out of bounds, we do not need a seperate masked loop
-		// for the remainder, or a scalar loop.
-		while (instIndex < (length))
-		{
-			const __m512i masks = _mm512_permutex2var_epi8(lowerMask, maskIndex, upperMask);
-
-			const __mmask8 result0 = _mm512_test_epi64_mask(masks, testMask0);
-			const __mmask8 result1 = _mm512_test_epi64_mask(masks, testMask1);
-
-			const __m512i load0 = _mm512_maskz_loadu_epi64(result0, (instBuffer1 + (instIndex * 2)));
-			const __m512i load1 = _mm512_maskz_loadu_epi64(result0, (instBuffer2 + (instIndex * 2)));
-			const __m512i load2 = _mm512_maskz_loadu_epi64(result1, (instBuffer1 + (instIndex * 2) + 1));
-			const __m512i load3 = _mm512_maskz_loadu_epi64(result1, (instBuffer2 + (instIndex * 2)+ 1));
-
-			const __mmask8 res0 = _mm512_cmpneq_epi64_mask(load0, load1);
-			const __mmask8 res1 = _mm512_cmpneq_epi64_mask(load2, load3);
-
-			const u8 result = _kortestz_mask8_u8(res0, res1);
-
-			//kortestz will set result to 1 if all bits are zero, so invert the check for result
-			if (!result)
-			{
-				return false;
-			}
-
-			maskIndex = _mm512_sub_epi8(maskIndex, negativeOnes);
-
-			instIndex++;
-		}
-
-		return true;
-	}
-#endif
 
 bool vertex_program_compare::operator()(const RSXVertexProgram &binary1, const RSXVertexProgram &binary2) const
 {
@@ -590,8 +429,9 @@ usz fragment_program_utils::get_fragment_program_ucode_size(const void* ptr)
 	{
 		const v128 inst = v128::loadu(instBuffer, instIndex);
 		const bool end = (inst._u32[0] >> 8) & 0x1;
+		const bool is_flow_control = !!(inst._u32[2] & 0x800000);
 
-		if (is_any_src_constant(inst))
+		if (!is_flow_control && is_any_src_constant(inst))
 		{
 			instIndex += 2;
 			if (end)
@@ -616,6 +456,7 @@ fragment_program_utils::fragment_program_metadata fragment_program_utils::analys
 	{
 		const auto inst = v128::loadu(instBuffer, index);
 
+		// NOTE: We don't need to check opcode_hi here. 0x40=BRK which doesn't matter outside flow-control.
 		const u32 opcode = (inst._u32[0] >> 16) & 0x3F;
 		if (opcode)
 		{
@@ -639,7 +480,8 @@ fragment_program_utils::fragment_program_metadata fragment_program_utils::analys
 	{
 		const auto inst = v128::loadu(instBuffer, index);
 		const auto d0 = OPDEST::from_be32(inst._u32[0]);
-		const auto opcode = static_cast<rsx::assembler::FP_opcode>(d0.opcode);
+		const auto opcode_hi = (inst._u32[2] >> 23u) & 0x1u; // SRC1::from_be32(inst._u32[2]).opcode_hi
+		const auto opcode = static_cast<rsx::assembler::FP_opcode>(d0.opcode | (opcode_hi << 6));
 
 		switch (opcode)
 		{
@@ -679,9 +521,10 @@ fragment_program_utils::fragment_program_metadata fragment_program_utils::analys
 			break;
 		}
 
-		if (is_any_src_constant(inst))
+		if (!opcode_hi && is_any_src_constant(inst))
 		{
 			// Instruction references constant, skip one slot occupied by data
+			// NOTE: Data slots are not skipped by flow-control instructions
 			index++;
 			result.program_constants_buffer_length += 16;
 		}
@@ -700,6 +543,13 @@ fragment_program_utils::fragment_program_metadata fragment_program_utils::analys
 
 usz fragment_program_utils::get_fragment_program_ucode_hash(const RSXFragmentProgram& program)
 {
+#ifdef ARCH_X64
+	if (program.ucode_length >= 128 && utils::has_avx512_icl())
+	{
+		return get_fragment_program_ucode_hash_512(program);
+	}
+#endif
+
 	// Checksum as hash with rotated data
 	const void* instbuffer = program.get_data();
 	usz acc0 = 0;
@@ -711,10 +561,13 @@ usz fragment_program_utils::get_fragment_program_ucode_hash(const RSXFragmentPro
 		acc0 += tmp0;
 		const usz tmp1 = std::rotr(inst._u64[1], (instIndex * 2) + 1);
 		acc1 += tmp1;
-		// Skip constants
-		if (fragment_program_utils::is_any_src_constant(inst))
-			instIndex++;
 
+		// Skip constants
+		if (const auto is_flow_control = !!(inst._u32[2] & 0x800000);
+			!is_flow_control && fragment_program_utils::is_any_src_constant(inst))
+		{
+			instIndex++;
+		}
 	}
 	return acc0 + acc1;
 }
@@ -746,6 +599,18 @@ bool fragment_program_compare::operator()(const RSXFragmentProgram& binary1, con
 
 	const void* instBuffer1 = binary1.get_data();
 	const void* instBuffer2 = binary2.get_data();
+#ifdef ARCH_X64
+	if (binary1.ucode_length >= 128 && utils::has_avx512_icl())
+	{
+		const auto inst1 = v128::loadu(instBuffer1, 0);
+		const auto inst2 = v128::loadu(instBuffer2, 0);
+		if (inst1._u ^ inst2._u)
+		{
+			return false;
+		}
+		return compare_fragment_program_ucode_512(instBuffer1, instBuffer2, binary1.ucode_length / 16);
+	}
+#endif
 	for (usz instIndex = 0; instIndex < (binary1.ucode_length / 16); instIndex++)
 	{
 		const auto inst1 = v128::loadu(instBuffer1, instIndex);
@@ -757,8 +622,11 @@ bool fragment_program_compare::operator()(const RSXFragmentProgram& binary1, con
 		}
 
 		// Skip constants
-		if (fragment_program_utils::is_any_src_constant(inst1))
+		if (const auto is_flow_control = !!(inst1._u32[2] & 0x800000);
+			!is_flow_control && fragment_program_utils::is_any_src_constant(inst1))
+		{
 			instIndex++;
+		}
 	}
 	
 	return true;
@@ -777,7 +645,8 @@ bool fragment_program_compare::compare_properties(const RSXFragmentProgram& bina
 namespace rsx
 {
 #if defined(ARCH_X64) || defined(ARCH_ARM64)
-	static inline void write_fragment_constants_to_buffer_sse2(const std::span<f32>& buffer, const RSXFragmentProgram& rsx_prog, const std::vector<u32>& offsets_cache, bool sanitize)
+	template <bool SanitizeNan = false>
+	void write_fragment_constants_to_buffer_sse2(const std::span<f32>& buffer, const RSXFragmentProgram& rsx_prog, const std::vector<u32>& offsets_cache)
 	{
 		f32* dst = buffer.data();
 		for (u32 offset_in_fragment_program : offsets_cache)
@@ -787,11 +656,11 @@ namespace rsx
 			const __m128i vector = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data));
 			const __m128i shuffled_vector = _mm_or_si128(_mm_slli_epi16(vector, 8), _mm_srli_epi16(vector, 8));
 
-			if (sanitize)
+			if constexpr (SanitizeNan)
 			{
-				//Convert NaNs and Infs to 0
+				// Zero NaNs as a host driver workaround, realhw keeps NaN and Inf as is
 				const auto masked = _mm_and_si128(shuffled_vector, _mm_set1_epi32(0x7fffffff));
-				const auto valid = _mm_cmplt_epi32(masked, _mm_set1_epi32(0x7f800000));
+				const auto valid = _mm_cmplt_epi32(masked, _mm_set1_epi32(0x7f800001));
 				const auto result = _mm_and_si128(shuffled_vector, valid);
 				_mm_stream_si128(utils::bless<__m128i>(dst), result);
 			}
@@ -817,7 +686,7 @@ namespace rsx
 				const u32 value = reinterpret_cast<const u32*>(data)[i];
 				const u32 shuffled = ((value >> 8) & 0xff00ff) | ((value << 8) & 0xff00ff00);
 
-				if (sanitize && (shuffled & 0x7fffffff) >= 0x7f800000)
+				if (sanitize && (shuffled & 0x7fffffff) > 0x7f800000)
 				{
 					dst[i] = 0.f;
 				}
@@ -835,7 +704,10 @@ namespace rsx
 	void write_fragment_constants_to_buffer(const std::span<f32>& buffer, const RSXFragmentProgram& rsx_prog, const std::vector<u32>& offsets_cache, bool sanitize)
 	{
 #if defined(ARCH_X64) || defined(ARCH_ARM64)
-		write_fragment_constants_to_buffer_sse2(buffer, rsx_prog, offsets_cache, sanitize);
+		auto write_fn = sanitize
+			? write_fragment_constants_to_buffer_sse2<true>
+			: write_fragment_constants_to_buffer_sse2<false>;
+		write_fn(buffer, rsx_prog, offsets_cache);
 #else
 		write_fragment_constants_to_buffer_fallback(buffer, rsx_prog, offsets_cache, sanitize);
 #endif

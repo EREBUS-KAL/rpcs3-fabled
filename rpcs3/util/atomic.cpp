@@ -1,5 +1,11 @@
 #include "atomic.hpp"
 
+#if defined(ARCH_ARM64) && (defined(__linux__) || defined(_WIN32)) && !defined(ARM_FEATURE_LSE2)
+#include "sysinfo.hpp"
+
+const bool utils::g_atomic_lse2 = utils::has_lse2();
+#endif
+
 #if defined(__linux__) || defined(__APPLE__)
 #define USE_FUTEX
 #elif !defined(_WIN32)
@@ -34,9 +40,12 @@ static bool has_waitv()
 	static const bool s_has_waitv = []
 	{
 #ifndef ANDROID
+		// Clear errno in order to inspect it later
+		errno = 0;
+
 		// FIXME: it produces SIGSYS signal
 		syscall(SYS_futex_waitv, 0, 0, 0, 0, 0);
-		return errno != ENOSYS;
+		return errno != ENOSYS && errno != EPERM;
 #endif
 		return false;
 	}();
@@ -53,6 +62,10 @@ static bool has_waitv()
 
 #ifdef __linux__
 #include <pthread.h>
+#endif
+
+#if defined(__DragonFly__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+#include <pthread_np.h>
 #endif
 
 #include "asm.hpp"
@@ -186,9 +199,17 @@ namespace
 #ifdef _WIN32
 			tid = GetCurrentThreadId();
 #elif defined(ANDROID)
-			tid = pthread_self();
+			tid = pthread_gettid_np(pthread_self());
+#elif defined(__linux__)
+			tid = syscall(SYS_gettid);
+#elif defined(__APPLE__)
+			u64 tid_temp{};
+			pthread_threadid_np(nullptr, &tid_temp);
+			tid = tid_temp; // Use a temporary for extra safety
+#elif defined(__FreeBSD__)
+			tid = pthread_getthreadid_np();
 #else
-			tid = reinterpret_cast<u64>(pthread_self());
+			tid = pthread_self();
 #endif
 
 #ifdef USE_STD

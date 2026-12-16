@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/system_config.h"
 #include "VKHelpers.h"
 #include "VKGSRender.h"
 #include "VKCompute.h"
@@ -143,11 +144,21 @@ namespace vk
 		case driver_vendor::HONEYKRISP:
 			// Needs more testing
 			break;
+		case driver_vendor::KOSMICKRISP:
+			 // Needs more testing
+			 break;
 		case driver_vendor::PANVK:
 			// Needs more testing
 			break;
 		case driver_vendor::ARM_MALI:
 			// Needs more testing
+			break;
+		case driver_vendor::QUALCOMM:
+			// Needs more testing
+			break;
+		case driver_vendor::TURNIP:
+			// GPU hangs in some titles due to waiting for a query result
+			g_drv_strict_query_scopes = true;
 			break;
 		default:
 			rsx_log.warning("Unsupported device: %s", gpu_name);
@@ -238,6 +249,11 @@ namespace vk
 		return g_drv_emulate_cond_render;
 	}
 
+	bool emulate_extended_depth_range()
+	{
+		return !g_render_device->get_unrestricted_depth_range_support() && g_cfg.video.emulate_extended_depth_range;
+	}
+
 	bool use_strict_query_scopes()
 	{
 		return g_drv_strict_query_scopes;
@@ -301,7 +317,7 @@ namespace vk
 
 	void do_query_cleanup(vk::command_buffer& cmd)
 	{
-		auto renderer = dynamic_cast<VKGSRender*>(rsx::get_current_renderer());
+		auto renderer = dynamic_cast<VKGSRender*>(rsx::get_current_render_backend());
 		ensure(renderer);
 
 		renderer->emergency_query_cleanup(&cmd);
@@ -309,9 +325,41 @@ namespace vk
 
 	void on_descriptor_pool_fragmentation(bool is_fatal)
 	{
-		if (auto vkthr = dynamic_cast<VKGSRender*>(rsx::get_current_renderer()))
+		if (auto vkthr = dynamic_cast<VKGSRender*>(rsx::get_current_render_backend()))
 		{
 			vkthr->on_descriptor_pool_fragmentation(is_fatal);
 		}
+	}
+
+	image* copy_image_with_overlays(const render_device& dev, const command_buffer& cmd, std::unique_ptr<image>& dst, image* src, const areai& rect, VkRenderPass pass,
+		const std::function<void(framebuffer_holder* fbo)>& draw_overlays)
+	{
+		if (dst && (dst->format() != src->format() || dst->width() != src->width() || dst->height() != src->height()))
+		{
+			// Dispose correctly
+			vk::remove_framebuffers_with_image(dst.get());
+			vk::get_resource_manager()->dispose(dst);
+		}
+
+		if (!dst)
+		{
+			dst = std::make_unique<vk::image>(dev, dev.get_memory_mapping().device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+				VK_IMAGE_TYPE_2D, src->format(), src->width(), src->height(), 1, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+				VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+				0, VMM_ALLOCATION_POOL_SYSTEM);
+		}
+
+		dst->change_layout(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		src->push_layout(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		vk::copy_image(cmd, src, dst.get(), rect, rect);
+		src->pop_layout(cmd);
+		dst->change_layout(cmd, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+
+		vk::framebuffer_holder* fbo = vk::get_framebuffer(dev, rect.width(), rect.height(), VK_FALSE, pass, { dst.get() });
+		fbo->add_ref();
+		draw_overlays(fbo);
+		fbo->release();
+
+		return dst.get();
 	}
 }

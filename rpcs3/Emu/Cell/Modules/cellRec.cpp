@@ -236,6 +236,7 @@ struct rec_info
 	vm::ptr<CellRecCallback> cb{};
 	vm::ptr<void> cbUserData{};
 	atomic_t<rec_state> state = rec_state::closed;
+	atomic_t<bool> cb_pending = false; // The callback of a successful cellRecOpen/cellRecClose has not run yet
 	rec_param param{};
 
 	// These buffers are used by the game to inject one frame into the recording.
@@ -912,13 +913,13 @@ bool create_path(std::string& out, std::string dir_name, const std::string& file
 
 u32 cellRecQueryMemSize(vm::cptr<CellRecParam> pParam); // Forward declaration
 
-error_code cellRecOpen(vm::cptr<char> pDirName, vm::cptr<char> pFileName, vm::cptr<CellRecParam> pParam, u32 container, vm::ptr<CellRecCallback> cb, vm::ptr<void> cbUserData)
+error_code cellRecOpen(ppu_thread& ppu, vm::cptr<char> pDirName, vm::cptr<char> pFileName, vm::cptr<CellRecParam> pParam, u32 container, vm::ptr<CellRecCallback> cb, vm::ptr<void> cbUserData)
 {
 	cellRec.todo("cellRecOpen(pDirName=%s, pFileName=%s, pParam=*0x%x, container=0x%x, cb=*0x%x, cbUserData=*0x%x)", pDirName, pFileName, pParam, container, cb, cbUserData);
 
 	auto& rec = g_fxo->get<rec_info>();
 
-	if (rec.state != rec_state::closed)
+	if (rec.state != rec_state::closed || rec.cb_pending)
 	{
 		return CELL_REC_ERROR_INVALID_STATE;
 	}
@@ -940,24 +941,9 @@ error_code cellRecOpen(vm::cptr<char> pDirName, vm::cptr<char> pFileName, vm::cp
 
 	const u32 mem_size = cellRecQueryMemSize(pParam);
 
-	if (container == SYS_MEMORY_CONTAINER_ID_INVALID)
+	if (container == SYS_MEMORY_CONTAINER_ID_INVALID && mem_size != 0)
 	{
-		if (mem_size != 0)
-		{
-			return CELL_REC_ERROR_INVALID_VALUE;
-		}
-	}
-	else
-	{
-		// NOTE: Most likely tries to allocate a complete container. But we use g_fxo instead.
-		// TODO: how much data do we actually need ?
-		rec.video_input_buffer = vm::cast(vm::alloc(mem_size, vm::main));
-		rec.audio_input_buffer = vm::cast(vm::alloc(mem_size, vm::main));
-
-		if (!rec.video_input_buffer || !rec.audio_input_buffer)
-		{
-			return CELL_REC_ERROR_OUT_OF_MEMORY;
-		}
+		return CELL_REC_ERROR_INVALID_VALUE;
 	}
 
 	switch (pParam->videoFmt)
@@ -1246,6 +1232,29 @@ error_code cellRecOpen(vm::cptr<char> pDirName, vm::cptr<char> pFileName, vm::cp
 		return CELL_REC_ERROR_INVALID_VALUE;
 	}
 
+	if (container != SYS_MEMORY_CONTAINER_ID_INVALID)
+	{
+		// NOTE: Most likely tries to allocate a complete container. But we use g_fxo instead.
+		// TODO: how much data do we actually need ?
+		ppu.state += cpu_flag::wait;
+
+		rec.video_input_buffer = vm::cast(vm::alloc(mem_size, vm::main));
+		rec.audio_input_buffer = vm::cast(rec.video_input_buffer ? vm::alloc(mem_size, vm::main) : 0);
+
+		if (!rec.audio_input_buffer && rec.video_input_buffer)
+		{
+			vm::dealloc(rec.video_input_buffer.addr(), vm::main);
+			rec.video_input_buffer = vm::null;
+		}
+
+		ppu.check_state();
+
+		if (!rec.audio_input_buffer)
+		{
+			return CELL_REC_ERROR_OUT_OF_MEMORY;
+		}
+	}
+
 	cellRec.notice("cellRecOpen: Using parameters: %s", rec.param.to_string());
 
 	rec.cb = cb;
@@ -1290,16 +1299,19 @@ error_code cellRecOpen(vm::cptr<char> pDirName, vm::cptr<char> pFileName, vm::cp
 	rec.encoder->set_path(vfs::get(rec.param.filename));
 	rec.encoder->set_framerate(rec.fps);
 	rec.encoder->set_video_bitrate(rec.video_bps);
-	rec.encoder->set_video_codec(rec.video_codec_id);
+	rec.encoder->set_video_codec(rec.video_codec_id, "");
 	rec.encoder->set_sample_rate(rec.sample_rate);
 	rec.encoder->set_audio_channels(rec.channels);
 	rec.encoder->set_audio_bitrate(rec.audio_bps);
-	rec.encoder->set_audio_codec(rec.audio_codec_id);
+	rec.encoder->set_audio_codec(rec.audio_codec_id, "");
 	rec.encoder->set_output_format(rec.output_format);
+
+	rec.cb_pending = true;
 
 	sysutil_register_cb([&rec](ppu_thread& ppu) -> s32
 	{
 		rec.state = rec_state::stopped;
+		rec.cb_pending = false;
 		rec.cb(ppu, CELL_REC_STATUS_OPEN, CELL_OK, rec.cbUserData);
 		return CELL_OK;
 	});
@@ -1313,10 +1325,12 @@ error_code cellRecClose(s32 isDiscard)
 
 	auto& rec = g_fxo->get<rec_info>();
 
-	if (rec.state == rec_state::closed)
+	if (rec.state == rec_state::closed || rec.cb_pending)
 	{
 		return CELL_REC_ERROR_INVALID_STATE;
 	}
+
+	rec.cb_pending = true;
 
 	sysutil_register_cb([=, &rec](ppu_thread& ppu) -> s32
 	{
@@ -1333,13 +1347,13 @@ error_code cellRecClose(s32 isDiscard)
 				rec.sink->stop(true);
 			}
 
-			if (fs::is_file(rec.param.filename))
+			if (const std::string local_path = vfs::get(rec.param.filename); fs::is_file(local_path))
 			{
 				cellRec.warning("cellRecClose: removing discarded recording '%s'", rec.param.filename);
 
-				if (!fs::remove_file(rec.param.filename))
+				if (!fs::remove_file(local_path))
 				{
-					cellRec.error("cellRecClose: failed to remove recording '%s'", rec.param.filename);
+					cellRec.error("cellRecClose: failed to remove recording '%s' (%s)", rec.param.filename, fs::g_tls_error);
 				}
 			}
 		}
@@ -1362,8 +1376,15 @@ error_code cellRecClose(s32 isDiscard)
 			is_valid_range = start_pts >= 0 && end_pts <= last_pts;
 		}
 
+		ppu.state += cpu_flag::wait;
+
 		vm::dealloc(rec.video_input_buffer.addr(), vm::main);
 		vm::dealloc(rec.audio_input_buffer.addr(), vm::main);
+
+		ppu.check_state();
+
+		rec.video_input_buffer = vm::null;
+		rec.audio_input_buffer = vm::null;
 
 		// Release the video sink if it was used
 		if (rec.param.use_internal_video() || rec.param.use_internal_audio())
@@ -1389,6 +1410,7 @@ error_code cellRecClose(s32 isDiscard)
 		rec.audio_ringbuffer.clear();
 		rec.video_ringbuffer.clear();
 		rec.state = rec_state::closed;
+		rec.cb_pending = false;
 
 		if (is_valid_range)
 		{

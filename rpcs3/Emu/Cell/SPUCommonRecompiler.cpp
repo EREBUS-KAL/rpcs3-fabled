@@ -378,13 +378,9 @@ DECLARE(spu_runtime::tr_all) = []
 			// Load g_dispatcher
 			c.mov(a64::x4, Imm(reinterpret_cast<u64>(g_dispatcher)));
 			// Update block hash
-			c.mov(a64::x5, Imm(0));
-			c.str(a64::x5, arm::Mem(a64::x19, ::offset32(&spu_thread::block_hash))); // REG_Base + offset(spu_thread::block_hash)
+			c.str(a64::xzr, arm::Mem(a64::x19, ::offset32(&spu_thread::block_hash))); // REG_Base + offset(spu_thread::block_hash)
 			// Jump to [g_dispatcher + idx * 8]
-			c.mov(a64::x6, Imm(8));
-			c.mul(a64::x6, a64::x3, a64::x6);
-			c.add(a64::x4, a64::x4, a64::x6);
-			c.ldr(a64::x4, arm::Mem(a64::x4));
+			c.ldr(a64::x4, arm::Mem(a64::x4, a64::x3, arm::lsl(3)));
 			c.br(a64::x4);
 			// Unreachable guard
 			c.brk(0x42);
@@ -514,7 +510,7 @@ DECLARE(spu_runtime::g_gateway) = build_function_asm<spu_function_t>("spu_gatewa
 	c.mov(a64::x22, args[3]);
 
 	// Inject stack frame for scratchpad. Alternatively use per-function frames but that adds some overhead
-	c.sub(a64::sp, a64::sp, Imm(8192));
+	c.sub(a64::sp, a64::sp, Imm(g_gateway_scratch_size));
 
 	c.mov(a64::x0, Imm(reinterpret_cast<u64>(spu_runtime::tr_all)));
 	c.blr(a64::x0);
@@ -523,7 +519,7 @@ DECLARE(spu_runtime::g_gateway) = build_function_asm<spu_function_t>("spu_gatewa
 	c.bind(epilogue_addr);
 
 	// Cleanup scratchpad (not needed, we'll reload sp shortly)
-	// c.add(a64::sp, a64::sp, Imm(8192));
+	// c.add(a64::sp, a64::sp, Imm(g_gateway_scratch_size));
 
 	// Restore thread context
 	c.mov(a64::x14, Imm(hv_regs_base));
@@ -610,14 +606,14 @@ DECLARE(spu_runtime::g_tail_escape) = build_function_asm<void(*)(spu_thread*, sp
 	c.str(args[0], arm::Mem(a64::sp));
 
 	// Allocate scratchpad. Not needed if using per-function frames, or if we just don't care about returning to C++ (jump to gw exit instead)
-	c.sub(a64::sp, a64::sp, Imm(8192));
+	c.sub(a64::sp, a64::sp, Imm(g_gateway_scratch_size));
 
 	// Make the far jump
 	c.mov(a64::x15, args[1]);
 	c.blr(a64::x15);
 
 	// Clear scratch allocation
-	c.add(a64::sp, a64::sp, Imm(8192));
+	c.add(a64::sp, a64::sp, Imm(g_gateway_scratch_size));
 
 	// Restore context. Escape point expects the current thread pointer at x19
 	c.ldr(a64::x19, arm::Mem(a64::sp));
@@ -880,6 +876,14 @@ void spu_cache::initialize(bool build_existing_cache)
 
 	// Read cache
 	auto func_list = cache.get();
+
+	// Remove duplicates (the runtime treats equal programs as the same function anyway)
+	std::sort(func_list.begin(), func_list.end());
+	func_list.erase(std::unique(func_list.begin(), func_list.end()), func_list.end());
+
+	// Build the biggest programs first, so that they don't end up running alone at the end
+	std::stable_sort(func_list.begin(), func_list.end(), FN(x.data.size() > y.data.size()));
+
 	atomic_t<usz> fnext{};
 	atomic_t<u8> fail_flag{0};
 
@@ -1043,28 +1047,6 @@ void spu_cache::initialize(bool build_existing_cache)
 			const u32 start = func.lower_bound;
 			const u32 size0 = ::size32(func.data);
 
-			be_t<u64> hash_start;
-			{
-				sha1_context ctx;
-				u8 output[20];
-
-				sha1_starts(&ctx);
-				sha1_update(&ctx, reinterpret_cast<const u8*>(func.data.data()), func.data.size() * 4);
-				sha1_finish(&ctx, output);
-				std::memcpy(&hash_start, output, sizeof(hash_start));
-			}
-
-			// Check hash against allowed bounds
-			const bool inverse_bounds = g_cfg.core.spu_llvm_lower_bound > g_cfg.core.spu_llvm_upper_bound;
-
-			if ((!inverse_bounds && (hash_start < g_cfg.core.spu_llvm_lower_bound || hash_start > g_cfg.core.spu_llvm_upper_bound)) ||
-				(inverse_bounds && (hash_start < g_cfg.core.spu_llvm_lower_bound && hash_start > g_cfg.core.spu_llvm_upper_bound)))
-			{
-				spu_log.error("[Debug] Skipped function %s", fmt::base57(hash_start));
-				result++;
-				continue;
-			}
-
 			// Initialize LS with function data only
 			for (u32 i = 0, pos = start; i < size0; i++, pos += 4)
 			{
@@ -1132,10 +1114,12 @@ void spu_cache::initialize(bool build_existing_cache)
 				if (func_i < passed_count + sec.funcs.size())
 				{
 					const usz func_idx = func_i - passed_count;
+					const usz next_idx = func_idx + 1;
 					sec_addr = sec.vaddr;
 					func_addr = ::at32(sec.funcs, func_idx);
 					inst_data = { sec.inst_data.data(), sec.inst_data.size() };
-					next_func = sec.funcs.size() >= func_idx ? ::narrow<u32>(sec_addr + inst_data.size() * 4) : sec.funcs[func_idx];
+					const u32 sec_end = ::narrow<u32>(sec_addr + inst_data.size() * 4);
+					next_func = next_idx >= sec.funcs.size() ? sec_end : std::min<u32>(sec.funcs[next_idx], sec_end);
 					break;
 				}
 
@@ -1257,7 +1241,7 @@ void spu_cache::initialize(bool build_existing_cache)
 				{
 					new_entry = start_new;
 
-					while (new_entry < next_func && (ls[start_new / 4] < 0x3fffc || !spu_thread::is_exec_code(new_entry, { reinterpret_cast<const u8*>(ls.data()), SPU_LS_SIZE }, 0, true)))
+					while (new_entry < next_func && (ls[new_entry / 4] < 0x3fffc || !spu_thread::is_exec_code(new_entry, { reinterpret_cast<const u8*>(ls.data()), SPU_LS_SIZE }, 0, true)))
 					{
 						new_entry += 4;
 					}
@@ -2444,12 +2428,12 @@ std::vector<u32> spu_thread::discover_functions(u32 base_addr, std::span<const u
 
 		const u32 func = op_branch_targets(addr, op)[0];
 
-		if (func == umax || addr + 4 == func || func == addr || std::count(addrs.begin(), addrs.end(), func))
+		if (func == umax || addr + 4 == func || func == addr || std::ranges::contains(addrs, func))
 		{
 			continue;
 		}
 
-		if (std::count(calls.begin(), calls.end(), func))
+		if (std::ranges::contains(calls, func))
 		{
 			// Cannot call another call instruction (link is overwritten)
 			continue;
@@ -2478,9 +2462,9 @@ std::vector<u32> spu_thread::discover_functions(u32 base_addr, std::span<const u
 				continue;
 			}
 
-			const u32 target = op_branch_targets(next, op)[0];
+			const u32 target = op_branch_targets(next, test_op)[0];
 
-			if (target == umax || addr + 4 == target || target == addr || std::count(addrs.begin(), addrs.end(), target))
+			if (target == umax || addr + 4 == target || target == addr || std::ranges::contains(addrs, target))
 			{
 				break;
 			}
@@ -2548,7 +2532,7 @@ std::vector<u32> spu_thread::discover_functions(u32 base_addr, std::span<const u
 
 			addr = SPU_LS_SIZE + 4; // Terminate the next condition, no further checks needed
 
-			if (std::count(addrs.begin(), addrs.end(), func))
+			if (std::ranges::contains(addrs, func))
 			{
 				break;
 			}
@@ -2599,7 +2583,7 @@ std::vector<u32> spu_thread::discover_functions(u32 base_addr, std::span<const u
 				continue;
 			}
 
-			if (std::count(addrs.begin(), addrs.end(), func))
+			if (std::ranges::contains(addrs, func))
 			{
 				break;
 			}
@@ -8827,6 +8811,11 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 		{
 			stats.single++;
 
+			if (true)
+			{
+				continue;
+			}
+
 			add_pattern(inst_attr::reduced_loop, loop_pc - result.entry_point, 0, std::make_shared<reduced_loop_t>(pattern));
 
 			std::string regs = "{";
@@ -9703,15 +9692,7 @@ struct spu_fast : public spu_recompiler_base
 		// Install pointer carefully
 		const bool added = !add_loc->compiled && add_loc->compiled.compare_and_swap_test(nullptr, fn);
 
-		// Check hash against allowed bounds
-		const bool inverse_bounds = g_cfg.core.spu_llvm_lower_bound > g_cfg.core.spu_llvm_upper_bound;
-
-		if ((!inverse_bounds && (m_hash_start < g_cfg.core.spu_llvm_lower_bound || m_hash_start > g_cfg.core.spu_llvm_upper_bound)) ||
-			(inverse_bounds && (m_hash_start < g_cfg.core.spu_llvm_lower_bound && m_hash_start > g_cfg.core.spu_llvm_upper_bound)))
-		{
-			spu_log.error("[Debug] Skipped function %s", fmt::base57(be_t<u64>{m_hash_start}));
-		}
-		else if (added)
+		if (added)
 		{
 			// Send work to LLVM compiler thread
 			g_fxo->get<spu_llvm_thread>().registered.push(m_hash_start, add_loc);
@@ -9987,6 +9968,11 @@ std::array<reg_state_t, s_reg_max>& block_reg_info::evaluate_start_state(const s
 
 void spu_recompiler_base::add_pattern(inst_attr attr, u32 start, u64 info, std::shared_ptr<void> info_ptr)
 {
+	if (m_inst_attrs[start / 4] != inst_attr::none)
+	{
+		fmt::throw_exception("SPU Pattern is occupied! (start=0x%x)", start);
+	}
+
 	m_patterns[start] = pattern_info{info, info_ptr};
 	m_inst_attrs[start / 4] = attr;
 }

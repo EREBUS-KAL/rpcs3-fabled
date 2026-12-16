@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "Emu/localized_string.h"
+#include "Emu/emu_callbacks.h"
 #include "Emu/System.h"
 #include "Emu/system_utils.hpp"
 #include "Emu/VFS.h"
@@ -18,6 +19,7 @@
 #include "Utilities/StrUtil.h"
 #include "util/init_mutex.hpp"
 #include "util/asm.hpp"
+#include "util/cctype.hpp"
 #include "Crypto/utils.h"
 
 #include <span>
@@ -186,6 +188,18 @@ struct content_permission final
 	}
 };
 
+// Content directory of the last cellGameDataCheckCreate2() call, measured by cellGameDataGetSizeKB()
+// A game may check several different directories: Rock Band 2 checks its own game data and then Rock Band's
+// in order to import its songs, so the size always refers to the dirName of the check which asked for it
+struct game_data_check final
+{
+	shared_mutex mutex; // Checks may be issued from more than one thread of the game
+	std::string dir; // "/dev_hdd0/game/" + dirName, empty until the first check
+
+	void set_dir(std::string_view path) { std::lock_guard lock(mutex); dir = path; }
+	std::string get_dir() { reader_lock lock(mutex); return dir; }
+};
+
 template<>
 void fmt_class_string<content_permission::check_mode>::format(std::string& out, u64 arg)
 {
@@ -228,26 +242,26 @@ static bool check_system_ver(vm::cptr<char> systemVersion)
 	return (
 		systemVersion &&
 		std::strlen(systemVersion.get_ptr()) == 7 &&
-		std::isdigit(systemVersion[0]) &&
-		std::isdigit(systemVersion[1]) &&
+		utils::isdigit(systemVersion[0]) &&
+		utils::isdigit(systemVersion[1]) &&
 		systemVersion[2] == '.' &&
-		std::isdigit(systemVersion[3]) &&
-		std::isdigit(systemVersion[4]) &&
-		std::isdigit(systemVersion[5]) &&
-		std::isdigit(systemVersion[6])
+		utils::isdigit(systemVersion[3]) &&
+		utils::isdigit(systemVersion[4]) &&
+		utils::isdigit(systemVersion[5]) &&
+		utils::isdigit(systemVersion[6])
 	);
 }
 
 disc_change_manager::disc_change_manager()
 {
-	Emu.GetCallbacks().enable_disc_eject(false);
-	Emu.GetCallbacks().enable_disc_insert(false);
+	g_emu_callbacks.enable_disc_eject(false);
+	g_emu_callbacks.enable_disc_insert(false);
 }
 
 disc_change_manager::~disc_change_manager()
 {
-	Emu.GetCallbacks().enable_disc_eject(false);
-	Emu.GetCallbacks().enable_disc_insert(false);
+	g_emu_callbacks.enable_disc_eject(false);
+	g_emu_callbacks.enable_disc_insert(false);
 }
 
 error_code disc_change_manager::register_callbacks(vm::ptr<CellGameDiscEjectCallback> func_eject, vm::ptr<CellGameDiscInsertCallback> func_insert)
@@ -264,8 +278,8 @@ error_code disc_change_manager::register_callbacks(vm::ptr<CellGameDiscEjectCall
 		state = is_disc_mounted ? eject_state::inserted : eject_state::ejected;
 	}
 
-	Emu.GetCallbacks().enable_disc_eject(!!func_eject && is_disc_mounted);
-	Emu.GetCallbacks().enable_disc_insert(!!func_insert && !is_disc_mounted);
+	g_emu_callbacks.enable_disc_eject(!!func_eject && is_disc_mounted);
+	g_emu_callbacks.enable_disc_insert(!!func_insert && !is_disc_mounted);
 
 	return CELL_OK;
 }
@@ -277,8 +291,8 @@ error_code disc_change_manager::unregister_callbacks()
 		eject_callback = vm::null;
 		insert_callback = vm::null;
 
-		Emu.GetCallbacks().enable_disc_eject(false);
-		Emu.GetCallbacks().enable_disc_insert(false);
+		g_emu_callbacks.enable_disc_eject(false);
+		g_emu_callbacks.enable_disc_insert(false);
 	};
 
 	if (is_inserting)
@@ -309,7 +323,7 @@ void disc_change_manager::eject_disc()
 	}
 
 	state = eject_state::busy;
-	Emu.GetCallbacks().enable_disc_eject(false);
+	g_emu_callbacks.enable_disc_eject(false);
 
 	ensure(eject_callback);
 
@@ -326,7 +340,7 @@ void disc_change_manager::eject_disc()
 		dcm.state = eject_state::ejected;
 
 		// Re-enable disc insertion only if the callback is still registered
-		Emu.GetCallbacks().enable_disc_insert(!!dcm.insert_callback);
+		g_emu_callbacks.enable_disc_insert(!!dcm.insert_callback);
 
 		return CELL_OK;
 	});
@@ -345,7 +359,7 @@ void disc_change_manager::insert_disc(u32 disc_type, std::string title_id)
 	}
 
 	state = eject_state::busy;
-	Emu.GetCallbacks().enable_disc_insert(false);
+	g_emu_callbacks.enable_disc_insert(false);
 
 	ensure(insert_callback);
 
@@ -371,7 +385,7 @@ void disc_change_manager::insert_disc(u32 disc_type, std::string title_id)
 		dcm.state = eject_state::inserted;
 
 		// Re-enable disc ejection only if the callback is still registered
-		Emu.GetCallbacks().enable_disc_eject(!!dcm.eject_callback);
+		g_emu_callbacks.enable_disc_eject(!!dcm.eject_callback);
 
 		dcm.is_inserting = false;
 
@@ -428,7 +442,10 @@ error_code cellHddGameCheck(ppu_thread& ppu, u32 version, vm::cptr<char> dirName
 		const auto cat = psf::get_string(sfo, "CATEGORY", "");
 		if (!psf::is_cat_hdd(cat))
 		{
-			return { CELL_GAMEDATA_ERROR_BROKEN, "CATEGORY='%s'", cat };
+			// Same delay as the regular path, see cellGameDataCheckCreate2
+			lv2_sleep(5000, &ppu);
+
+			return { CELL_HDDGAME_ERROR_BROKEN, "CATEGORY='%s'", cat };
 		}
 	}
 
@@ -449,7 +466,7 @@ error_code cellHddGameCheck(ppu_thread& ppu, u32 version, vm::cptr<char> dirName
 	// after said overflow, the number would still be high enough to contain the game's data.
 	get->hddFreeSizeKB = 40 * 1024 * 1024 - 256;
 	get->isNewData = CELL_HDDGAME_ISNEWDATA_EXIST;
-	get->sysSizeKB = 0; // TODO
+	get->sysSizeKB = 4;
 	get->st_atime_ = 0; // TODO
 	get->st_ctime_ = 0; // TODO
 	get->st_mtime_ = 0; // TODO
@@ -463,6 +480,7 @@ error_code cellHddGameCheck(ppu_thread& ppu, u32 version, vm::cptr<char> dirName
 	if (!fs::is_dir(local_dir))
 	{
 		get->isNewData = CELL_HDDGAME_ISNEWDATA_NODIR;
+		get->sizeKB = 0;
 		get->getParam = {};
 
 		cellGame.warning("cellHddGameCheck(): New data.");
@@ -691,11 +709,14 @@ error_code cellGameDataGetSizeKB(ppu_thread& ppu, vm::ptr<u32> size)
 		return CELL_GAMEDATA_ERROR_PARAM;
 	}
 
+	const std::string content_dir = g_fxo->get<game_data_check>().get_dir();
+
 	lv2_obj::sleep(ppu);
 
 	const u64 start_sleep = ppu.start_time;
 
-	const std::string local_dir = vfs::get(Emu.GetDir());
+	// Until the first check there is no dirName to go by: the booted directory is the game data itself for an HDD game
+	const std::string local_dir = vfs::get(content_dir.empty() ? Emu.GetDir() : content_dir);
 
 	const auto dirsz = fs::get_dir_size(local_dir, 1024);
 
@@ -707,11 +728,15 @@ error_code cellGameDataGetSizeKB(ppu_thread& ppu, vm::ptr<u32> size)
 	{
 		const auto error = fs::g_tls_error;
 
-		if (fs::exists(local_dir))
+		if (!fs::exists(local_dir))
 		{
-			cellGame.error("cellGameDataGetSizeKB(): Unknown failure on calculating directory '%s' size (%s)", local_dir, error);
+			// The content directory is only created once the status callback has returned
+			ppu.check_state();
+			*size = 0;
+			return CELL_OK;
 		}
 
+		cellGame.error("cellGameDataGetSizeKB(): Unknown failure on calculating directory '%s' size (%s)", local_dir, error);
 		return CELL_GAMEDATA_ERROR_FAILURE;
 	}
 
@@ -1068,6 +1093,10 @@ error_code cellGameDataCheckCreate2(ppu_thread& ppu, u32 version, vm::cptr<char>
 		const auto cat = psf::get_string(sfo, "CATEGORY", "");
 		if (cat != "GD" && cat != "DG")
 		{
+			// Same delay as the regular path: a caller running on a helper thread may publish its
+			// completion right after this returns, which must not happen before its creator resumes
+			lv2_sleep(5000, &ppu);
+
 			return CELL_GAMEDATA_ERROR_BROKEN;
 		}
 	}
@@ -1075,8 +1104,10 @@ error_code cellGameDataCheckCreate2(ppu_thread& ppu, u32 version, vm::cptr<char>
 	const std::string usrdir = dir + "/USRDIR";
 
 	auto& cbResult = g_cb_result;
-	auto& cbGet = g_stat_get;
-	auto& cbSet = g_stat_set;
+
+	// Shares the buffers of cellHddGameCheck, whose layout is the larger one
+	const auto cbGet = vm::unsafe_ptr_cast<CellGameDataStatGet>(g_stat_get);
+	const auto cbSet = vm::unsafe_ptr_cast<CellGameDataStatSet>(g_stat_set);
 
 	std::memset(cbGet.get_ptr(), 0, sizeof(*cbGet));
 	std::memset(cbSet.get_ptr(), 0, sizeof(*cbSet));
@@ -1096,8 +1127,8 @@ error_code cellGameDataCheckCreate2(ppu_thread& ppu, u32 version, vm::cptr<char>
 	cbGet->st_mtime_ = 0;
 
 	// TODO: calculate data size, if necessary
-	cbGet->sizeKB = CELL_GAMEDATA_SIZEKB_NOTCALC;
-	cbGet->sysSizeKB = 0; // TODO
+	cbGet->sizeKB = new_data ? 0 : CELL_GAMEDATA_SIZEKB_NOTCALC;
+	cbGet->sysSizeKB = 3;
 
 	cbGet->getParam.attribute = CELL_GAMEDATA_ATTR_NORMAL;
 	cbGet->getParam.parentalLevel = psf::get_integer(sfo, "PARENTAL_LEVEL", 0);
@@ -1108,6 +1139,9 @@ error_code cellGameDataCheckCreate2(ppu_thread& ppu, u32 version, vm::cptr<char>
 	{
 		strcpy_trunc(cbGet->getParam.titleLang[i], psf::get_string(sfo, fmt::format("TITLE_%02d", i)));
 	}
+
+	// The status callback may ask for the size of this directory through cellGameDataGetSizeKB()
+	g_fxo->get<game_data_check>().set_dir(dir);
 
 	lv2_sleep(5000, &ppu);
 
@@ -1313,7 +1347,7 @@ error_code cellGameDeleteGameData(vm::cptr<char> dirName)
 {
 	cellGame.warning("cellGameDeleteGameData(dirName=%s)", dirName);
 
-	if (!dirName)
+	if (!dirName || sysutil_check_name_string(dirName.get_ptr(), 1, CELL_GAME_DIRNAME_SIZE) != 0)
 	{
 		return CELL_GAME_ERROR_PARAM;
 	}
@@ -1325,7 +1359,9 @@ error_code cellGameDeleteGameData(vm::cptr<char> dirName)
 
 	auto remove_gd = [&]() -> error_code
 	{
-		if (Emu.GetCat() == "GD" && Emu.GetDir().substr(Emu.GetDir().find_last_of('/') + 1) == vfs::escape(name))
+		const std::string_view boot_dir = fmt::trim_back_sv(Emu.GetDir(), fs::delim);
+
+		if (Emu.GetCat() == "GD" && boot_dir.substr(boot_dir.find_last_of(fs::delim) + 1) == vfs::escape(name))
 		{
 			// Boot patch cannot delete its own directory
 			return CELL_GAME_ERROR_NOTSUPPORTED;
@@ -1960,8 +1996,135 @@ void cellSysutil_GameData_init()
 	REG_FUNC(cellSysutil, cellGameUnregisterDiscChangeCallback);
 }
 
+error_code cellGame_130BF824()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGame_23EC78CE()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGame_47DB7335()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGame_50771F25()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGame_5A067101()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGame_78C7CBB5()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGame_8DBD9594()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGame_9C79F4F1()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGame_D7724C0A()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGame_E2256137()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGameStorageWritePerfExt()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGameStorage_23EC78CE()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGameStorage_50771F25()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGameStorage_5ACD77EA()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGameStorage_8DBD9594()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGameStorage_A9201831()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGameStorage_D7724C0A()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGameStorage_DD713774()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
+error_code cellGameStorage_E90726AF()
+{
+	UNIMPLEMENTED_FUNC(cellGame);
+	return CELL_OK;
+}
+
 DECLARE(ppu_module_manager::cellGame)("cellGame", []()
 {
+	static ppu_static_module cellGameStorage("cellGameStorage", []()
+	{
+		REG_FUNC(cellGameStorage, cellGameStorageWritePerfExt);
+		REG_FNID(cellGameStorage, 0x23EC78CE, cellGameStorage_23EC78CE);
+		REG_FNID(cellGameStorage, 0x50771F25, cellGameStorage_50771F25);
+		REG_FNID(cellGameStorage, 0x5ACD77EA, cellGameStorage_5ACD77EA);
+		REG_FNID(cellGameStorage, 0x8DBD9594, cellGameStorage_8DBD9594);
+		REG_FNID(cellGameStorage, 0xA9201831, cellGameStorage_A9201831);
+		REG_FNID(cellGameStorage, 0xD7724C0A, cellGameStorage_D7724C0A);
+		REG_FNID(cellGameStorage, 0xDD713774, cellGameStorage_DD713774);
+		REG_FNID(cellGameStorage, 0xE90726AF, cellGameStorage_E90726AF);
+	});
+
 	REG_FUNC(cellGame, cellGameBootCheck);
 	REG_FUNC(cellGame, cellGamePatchCheck);
 	REG_FUNC(cellGame, cellGameDataCheck);
@@ -1981,6 +2144,16 @@ DECLARE(ppu_module_manager::cellGame)("cellGame", []()
 
 	REG_FUNC(cellGame, cellGameThemeInstall);
 	REG_FUNC(cellGame, cellGameThemeInstallFromBuffer);
+	REG_FNID(cellGame, 0x130BF824, cellGame_130BF824);
+	REG_FNID(cellGame, 0x23EC78CE, cellGame_23EC78CE);
+	REG_FNID(cellGame, 0x47DB7335, cellGame_47DB7335);
+	REG_FNID(cellGame, 0x50771F25, cellGame_50771F25);
+	REG_FNID(cellGame, 0x5A067101, cellGame_5A067101);
+	REG_FNID(cellGame, 0x78C7CBB5, cellGame_78C7CBB5);
+	REG_FNID(cellGame, 0x8DBD9594, cellGame_8DBD9594);
+	REG_FNID(cellGame, 0x9C79F4F1, cellGame_9C79F4F1);
+	REG_FNID(cellGame, 0xD7724C0A, cellGame_D7724C0A);
+	REG_FNID(cellGame, 0xE2256137, cellGame_E2256137);
 
 	REG_VAR(cellGame, g_stat_get).flag(MFF_HIDDEN);
 	REG_VAR(cellGame, g_stat_set).flag(MFF_HIDDEN);

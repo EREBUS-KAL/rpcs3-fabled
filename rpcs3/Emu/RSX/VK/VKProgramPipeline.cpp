@@ -60,6 +60,8 @@ namespace vk
 				return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 			case input_type_storage_texture:
 				return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+			case input_type_attachment:
+				return VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
 			default:
 				fmt::throw_exception("Unexpected program input type %d", static_cast<int>(type));
 			}
@@ -101,6 +103,15 @@ namespace vk
 			m_source = source;
 		}
 
+		void shader::create(::glsl::program_domain domain, const std::string& source, std::string hash_tag)
+		{
+			create(domain, source);
+
+			// Some GLSL compilers reject sources that do not open with #version, so the tag goes last
+			m_hash_tag = std::move(hash_tag);
+			fmt::append(m_source, "\n// %s\n", m_hash_tag);
+		}
+
 		VkShaderModule shader::compile()
 		{
 			ensure(m_handle == VK_NULL_HANDLE);
@@ -109,6 +120,11 @@ namespace vk
 			{
 				rsx_log.notice("%s", m_source);
 				fmt::throw_exception("Failed to compile %s shader", to_string(type));
+			}
+
+			if (!m_hash_tag.empty())
+			{
+				spirv::embed_debug_info(m_compiled, m_hash_tag);
 			}
 
 			VkShaderModuleCreateInfo vs_info;
@@ -126,6 +142,7 @@ namespace vk
 		void shader::destroy()
 		{
 			m_source.clear();
+			m_hash_tag.clear();
 			m_compiled.clear();
 
 			if (m_handle)
@@ -201,7 +218,7 @@ namespace vk
 			return *this;
 		}
 
-		program& program::link(bool separate_objects)
+		program& program::link(VkPipelineCache pipeline_cache, bool separate_objects)
 		{
 			auto p_graphics_info = std::get_if<VkGraphicsPipelineCreateInfo>(&m_info);
 			auto p_compute_info = !p_graphics_info ? std::get_if<VkComputePipelineCreateInfo>(&m_info) : nullptr;
@@ -269,13 +286,13 @@ namespace vk
 			{
 				VkGraphicsPipelineCreateInfo create_info = *p_graphics_info;
 				create_info.layout = m_pipeline_layout;
-				CHECK_RESULT(vkCreateGraphicsPipelines(m_device, nullptr, 1, &create_info, nullptr, &m_pipeline));
+				CHECK_RESULT(vkCreateGraphicsPipelines(m_device, pipeline_cache, 1, &create_info, nullptr, &m_pipeline));
 			}
 			else
 			{
 				VkComputePipelineCreateInfo create_info = *p_compute_info;
 				create_info.layout = m_pipeline_layout;
-				CHECK_RESULT(vkCreateComputePipelines(m_device, nullptr, 1, &create_info, nullptr, &m_pipeline));
+				CHECK_RESULT(vkCreateComputePipelines(m_device, pipeline_cache, 1, &create_info, nullptr, &m_pipeline));
 			}
 
 			m_linked = true;

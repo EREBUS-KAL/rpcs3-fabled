@@ -54,6 +54,7 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
 #include <llvm/Transforms/Scalar/LICM.h>
 #include <llvm/Transforms/Scalar/LoopPassManager.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Transforms/InstCombine/InstCombine.h>
 #ifdef _MSC_VER
 #pragma warning(pop)
 #else
@@ -66,6 +67,21 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
 namespace
 {
 	thread_local spu_llvm_compile_context* g_spu_llvm_compile_context = nullptr;
+
+	// Calculate the expected SHA state with the same instruction emitted by the JIT
+	// Keep native SHA code in a feature-targeted function for baseline ARM builds
+#if defined(__clang__)
+	__attribute__((target("sha3")))
+#elif defined(__GNUC__)
+	__attribute__((target("+sha3")))
+#endif
+	void update_sha512_checksum(u32* state, const u32* input0, const u32* input1)
+	{
+		const auto old = vreinterpretq_u64_u32(vld1q_u32(state));
+		const auto x = vreinterpretq_u64_u32(vld1q_u32(input0));
+		const auto y = vreinterpretq_u64_u32(vld1q_u32(input1));
+		vst1q_u32(state, vreinterpretq_u32_u64(vsha512su1q_u64(old, x, y)));
+	}
 }
 
 void spu_llvm_set_compile_context(spu_llvm_compile_context* context) noexcept
@@ -210,7 +226,7 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 	function_info* m_finfo = nullptr;
 
 	// Reduced Loop Pattern information (if available)
-	reduced_loop_t* m_reduced_loop_info = nullptr;
+	std::shared_ptr<reduced_loop_t> m_reduced_loop_info;
 
 	// All blocks in the current function chunk
 	std::unordered_map<u32, block_info, value_hash<u32, 2>> m_blocks;
@@ -480,7 +496,7 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 				// Tail call to the real function
 				call_function(pfinfo->fn, true);
 
-				if (!result->getTerminator())
+				if (!llvm_has_terminator(result))
 					ret_function();
 			}
 			else
@@ -567,6 +583,10 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 		return _ptr(m_thread, ::offset32(offset_args...));
 	}
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnonnull"
+#endif
 	template <typename T>
 	T* spu_mem_attr(T* inst)
 	{
@@ -600,6 +620,9 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 
 		return inst;
 	}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 	// Return default register type
 	llvm::Type* get_reg_type(u32 index)
@@ -709,6 +732,19 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 		ensure(val && val->getType() == get_type<u32[4]>());
 
 		const auto x = m_ir->CreateZExt(val, get_type<u64[4]>());
+
+#ifdef ARCH_X64
+		// Use integer operations here so LLVM can fold the masks into VPTERNLOG
+		if (m_use_avx512)
+		{
+			const auto s = m_ir->CreateAnd(m_ir->CreateShl(x, 32), 0x8000000000000000);
+			const auto m = m_ir->CreateAnd(m_ir->CreateShl(x, 29), 0x0fffffffe0000000);
+			const auto f = m_ir->CreateAdd(m_ir->CreateOr(s, m), splat<u64[4]>(0x3800000000000000).eval(m_ir));
+			const auto e = m_ir->CreateAnd(val, 0x7f800000);
+			return uint64_as_double(m_ir->CreateSelect(m_ir->CreateIsNotNull(e), f, s));
+		}
+#endif
+
 		const auto s = m_ir->CreateShl(m_ir->CreateAnd(x, 0x80000000), 32);
 		const auto a = m_ir->CreateAnd(x, 0x7fffffff);
 		const auto m = m_ir->CreateShl(m_ir->CreateAdd(a, splat<u64[4]>(0x1c0000000).eval(m_ir)), 29);
@@ -721,6 +757,21 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 	llvm::Value* xfloat_in_double(llvm::Value* val)
 	{
 		ensure(val && val->getType() == get_type<f64[4]>());
+
+#ifdef ARCH_X64
+		// Use integer operations here so LLVM can fold the masks into VPTERNLOG
+		if (m_use_avx512)
+		{
+			const auto d = double_as_uint64(val);
+			const auto smax = splat<u64[4]>(0x47ffffffe0000000).eval(m_ir);
+			const auto smin = splat<u64[4]>(0x3810000000000000).eval(m_ir);
+			const auto a = m_ir->CreateAnd(d, 0x7fffffffe0000000);
+			const auto n = m_ir->CreateICmpUGE(a, smin);
+			const auto c = m_ir->CreateSelect(m_ir->CreateICmpULT(a, smax), a, smax);
+			const auto r = m_ir->CreateOr(c, m_ir->CreateAnd(d, 0x8000000000000000));
+			return uint64_as_double(m_ir->CreateSelect(n, r, splat<u64[4]>(0).eval(m_ir)));
+		}
+#endif
 
 		const auto smax = uint64_as_double(splat<u64[4]>(0x47ffffffe0000000).eval(m_ir));
 		const auto smin = uint64_as_double(splat<u64[4]>(0x3810000000000000).eval(m_ir));
@@ -1137,7 +1188,7 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 			spu_context_attr(m_ir->CreateStore(m_ir->getInt8(1), spu_ptr(&spu_thread::unsavable)))->setVolatile(true);
 		}
 
-		m_ir->CreateCall(m_test_state, {m_thread});
+		m_ir->CreateCall(m_test_state, {m_thread})->setCallingConv(m_test_state->getCallingConv());
 
 		if (may_be_unsafe_for_savestate)
 		{
@@ -1631,7 +1682,8 @@ public:
 			return compile_interpreter();
 		}
 
-		const u32 start0 = _func.entry_point;
+		reset_transforms();
+
 		const usz func_size = _func.data.size();
 
 		const auto add_loc = m_spurt->add_empty(std::move(_func));
@@ -1643,22 +1695,46 @@ public:
 
 		const spu_program& func = add_loc->data;
 
-		if (func.entry_point != start0)
+		// Avoid building the same program more than once
+		for (auto state = add_loc->llvm_state.compare_and_swap(spu_item::llvm_build_state::pending, spu_item::llvm_build_state::building);
+			state != spu_item::llvm_build_state::pending;
+			state = add_loc->llvm_state.compare_and_swap(spu_item::llvm_build_state::pending, spu_item::llvm_build_state::building))
 		{
-			// Wait for the duplicate
-			while (!add_loc->compiled)
+			if (state == spu_item::llvm_build_state::built)
 			{
-				add_loc->compiled.wait(nullptr);
+				return add_loc->compiled;
 			}
 
-			return add_loc->compiled;
+			// Wait for another thread to finish building it
+			add_loc->llvm_state.wait(spu_item::llvm_build_state::building);
 		}
+
+		// Make sure to reset the state if the build failed (state is still building at the end of scope)
+		struct llvm_build_guard_t
+		{
+			atomic_t<spu_item::llvm_build_state>& state;
+
+			~llvm_build_guard_t()
+			{
+				if (state.compare_and_swap_test(spu_item::llvm_build_state::building, spu_item::llvm_build_state::pending))
+				{
+					state.notify_all();
+				}
+			}
+		} llvm_build_guard{add_loc->llvm_state};
 
 		bool add_to_file = false;
 
 		if (auto& cache = g_fxo->get<spu_cache>(); cache && g_cfg.core.spu_cache && !add_loc->cached.exchange(1))
 		{
 			add_to_file = true;
+
+			if (g_cfg.core.spu_debug)
+			{
+				add_to_file = false;
+				cache.add(func);
+				spu_log.success("New SPU block detected (size=%u)", func_size);
+			}
 		}
 
 		{
@@ -1698,26 +1774,30 @@ public:
 
 		std::string function_log;
 
-		this->dump(func, function_log);
 		bool to_log_func = false;
+
+		for (u32 data : func.data)
+		{
+			const spu_opcode_t op{std::bit_cast<be_t<u32>>(data)};
+
+			if (op.ra == SPU_RdDec && g_spu_itype.decode(op.opcode) == spu_itype::RDCH)
+			{
+				to_log_func = true;
+				break;
+			}
+		}
+
+		// The disassembly is expensive, only create it if it's going to be logged
+		if (g_cfg.core.spu_debug || to_log_func)
+		{
+			this->dump(func, function_log);
+		}
 
 		if (g_cfg.core.spu_debug && !add_loc->logged.exchange(1))
 		{
 			if (!fs::write_file(m_spurt->get_cache_path() + "spu.log", fs::write + fs::append, function_log))
 			{
 				// Fallback: write to main log
-				to_log_func = true;
-			}
-		}
-
-		for (u32 data : func.data)
-		{
-			const spu_opcode_t op{std::bit_cast<be_t<u32>>(data)};
-
-			const auto itype = g_spu_itype.decode(op.opcode);
-
-			if (itype == spu_itype::RDCH && op.ra == SPU_RdDec)
-			{
 				to_log_func = true;
 			}
 		}
@@ -1733,11 +1813,7 @@ public:
 
 		// Create LLVM module
 		std::unique_ptr<Module> _module = std::make_unique<Module>(m_hash + ".obj", m_context);
-#if LLVM_VERSION_MAJOR >= 21 && (LLVM_VERSION_MINOR >= 1 || LLVM_VERSION_MAJOR >= 22)
 		_module->setTargetTriple(Triple(jit_compiler::triple2()));
-#else
-		_module->setTargetTriple(jit_compiler::triple2());
-#endif
 		_module->setDataLayout(m_jit.get_engine().getTargetMachine()->createDataLayout());
 		m_module = _module.get();
 
@@ -1769,6 +1845,45 @@ public:
 		// Emit code check
 		u32 check_iterations = 0;
 		m_ir->SetInsertPoint(label_test);
+
+		if (g_cfg.core.mfc_transfers_shuffling)
+		{
+			const auto spu_work = [](spu_thread* _this)
+			{
+				bool work_left = _this->do_mfc();
+
+				if (_this->interrupts_enabled)
+				{
+					_this->get_events(SPU_EVENT_TM);
+					work_left = true;
+				}
+
+				if (work_left)
+				{
+					_this->mfc_queued_ops_timeout = g_cfg.core.mfc_shuffling_instructions;
+				}
+
+				if (_this->check_mfc_interrupts(_this->pc))
+				{
+					spu_runtime::g_escape(_this);
+				}
+			};
+
+			const auto mfc_ops = spu_ptr(&spu_thread::mfc_queued_ops_timeout);
+			const auto label_next = BasicBlock::Create(m_context, "ShuffleNext", m_function);
+			const auto label_mfc_check = BasicBlock::Create(m_context, "MfcCheck", m_function);
+			const auto label_mfc_ops = BasicBlock::Create(m_context, "MfcOps", m_function);
+			const auto old_mfc_timeout = spu_context_attr(m_ir->CreateLoad(get_type<u64>(), mfc_ops));
+			m_ir->CreateCondBr(m_ir->CreateIsNull(old_mfc_timeout), label_next, label_mfc_check);
+			m_ir->SetInsertPoint(label_mfc_check);
+			const auto store_timeout = m_ir->CreateSub(old_mfc_timeout, m_ir->getInt64(1));
+			m_ir->CreateStore(store_timeout, mfc_ops);
+			m_ir->CreateCondBr(m_ir->CreateIsNull(store_timeout), label_mfc_ops, label_next);
+			m_ir->SetInsertPoint(label_mfc_ops);
+			call("spu_work", +spu_work, m_thread);
+			m_ir->CreateBr(label_next);
+			m_ir->SetInsertPoint(label_next);
+		}
 
 		// Set block hash for profiling (if enabled)
 		if ((g_cfg.core.spu_prof || g_cfg.core.spu_debug) && g_cfg.core.spu_verification)
@@ -1809,9 +1924,10 @@ public:
 			}
 
 			u32 stride;
-			u32 elements;
-			u32 dwords;
+			[[maybe_unused]] u32 elements;
+			[[maybe_unused]] u32 dwords;
 
+#ifdef ARCH_X64
 			if (m_use_avx512)
 			{
 				stride = 64;
@@ -1825,6 +1941,7 @@ public:
 				dwords = 4;
 			}
 			else
+#endif
 			{
 				stride = 16;
 				elements = 4;
@@ -1847,337 +1964,465 @@ public:
 			if ((end - starta) >= 192 && !g_cfg.core.precise_spu_verification)
 			{
 #ifdef ARCH_ARM64
-				// Loop if there is at least 288 bytes of data to checksum on ARM.
-				// Each ARM checksum block consumes 6 NEON vectors: 2 direct adds and 2 UABD accumulates.
-				constexpr u32 checksum_block_size = 96;
+				// Each 96-byte step consumes six 16-byte NEON vectors and maintains four states:
+				// ADD, EOR3, ADD and SHA512SU1 use ADD for all states without SHA3/SHA512
+				// EOR3 and SHA512SU1 can both consume 2 loads per instr
+				const bool use_crypto = utils::has_sha512() && utils::has_sha3();
+				constexpr u32 lanes = 4;
+				constexpr u32 states = 4;
+				constexpr u32 inputs = 6;
+				constexpr u32 loop_blocks = 3;
+				constexpr u32 counter_bytes = 96;
 #else
-				// Loop if there is atleast (16 * stride) bytes of data to checksum to save some instruction cache
-				constexpr u32 checksum_block_size = 64;
+				// Each step consumes four 512-bit vectors, split between two XOR states
+				// A pair containing a protected instruction uses ADD instead
+				constexpr u32 lanes = 16;
+				constexpr u32 states = 2;
+				constexpr u32 inputs = 4;
+				constexpr u32 loop_blocks = 4;
+				constexpr u32 counter_bytes = 64;
 #endif
-				constexpr u32 checksum_loop_vectors = 16;
-				const u32 checksum_vectors_per_block = checksum_block_size / stride;
-				const u32 checksum_loop_blocks = (checksum_loop_vectors + checksum_vectors_per_block - 1) / checksum_vectors_per_block;
-				const u32 checksum_loop_size = checksum_block_size * checksum_loop_blocks;
-				const u32 checksum_loop_end = starta + ((end - starta) / checksum_loop_size) * checksum_loop_size;
+				const u32 width = lanes * 4;
+				const u32 block_bytes = inputs * width;
 
-				bool use_checksum_loop = (checksum_loop_end - starta) >= checksum_loop_size * 2;
+				// Roll three ARM steps (288 bytes) or four x86 steps (1024 bytes)
+				// into one loop body to limit instruction-cache use for large blocks
+				const u32 loop_bytes = block_bytes * loop_blocks;
+				const u32 loop_end = starta + (end - starta) / loop_bytes * loop_bytes;
+				const auto type = FixedVectorType::get(m_ir->getInt32Ty(), lanes);
+				const auto zero = ConstantAggregateZero::get(type);
 
-				for (u32 j = starta; use_checksum_loop && j < checksum_loop_end; j += 4)
+				std::array<llvm::Value*, states> accumulators;
+				accumulators.fill(zero);
+
+				using words_t = std::array<std::array<u32, 16>, inputs>;
+				std::array<std::array<u32, 16>, states> expected{};
+
+				// We are operating under the assumption that addition based "checksumming"
+				// is only required in retail games when dealing with relative branch operations
+				// so use a cursed combination of xorsum/checksum/sha operations in loop
+				// lanes that feature relative branch operations. Nuke me if this doesn't work!
+				const auto protected_word = [](u32 word)
 				{
-					if (!func.data[(j - start) / 4])
+					switch (g_spu_itype.decode(std::bit_cast<be_t<u32>>(word)))
 					{
-						use_checksum_loop = false;
-						break;
-					}
-				}
-
-#ifndef ARCH_ARM64
-				if (use_checksum_loop)
-				{
-					const auto acc_init = ConstantAggregateZero::get(get_type<u32[16]>());
-					const auto loop_block = BasicBlock::Create(m_context, "spu_checksum_loop", m_function);
-					const auto loop_next = BasicBlock::Create(m_context, "spu_checksum_next", m_function);
-					const auto loop_preheader = m_ir->GetInsertBlock();
-					m_ir->CreateBr(loop_block);
-
-					m_ir->SetInsertPoint(loop_block);
-					const auto offset = m_ir->CreatePHI(get_type<u32>(), 2);
-					const auto acc0_phi = m_ir->CreatePHI(get_type<u32[16]>(), 2);
-					const auto acc1_phi = m_ir->CreatePHI(get_type<u32[16]>(), 2);
-
-					offset->addIncoming(m_ir->getInt32(0), loop_preheader);
-					acc0_phi->addIncoming(acc_init, loop_preheader);
-					acc1_phi->addIncoming(acc_init, loop_preheader);
-
-					const auto offset64 = m_ir->CreateZExt(offset, get_type<u64>());
-					llvm::Value* next_acc0 = acc0_phi;
-					llvm::Value* next_acc1 = acc1_phi;
-
-					for (u32 block = 0; block < checksum_loop_blocks; block++)
-					{
-						const auto vls = m_ir->CreateAlignedLoad(get_type<u32[16]>(), _ptr(data_addr, m_ir->CreateAdd(offset64, m_ir->getInt64(block * checksum_block_size))), llvm::MaybeAlign{4});
-
-						if (block & 1)
-						{
-							next_acc1 = m_ir->CreateAdd(next_acc1, vls);
-						}
-						else
-						{
-							next_acc0 = m_ir->CreateAdd(next_acc0, vls);
-						}
-					}
-
-					const auto next_offset = m_ir->CreateAdd(offset, m_ir->getInt32(checksum_loop_size));
-					const auto loop_again = m_ir->CreateICmpULT(next_offset, m_ir->getInt32(checksum_loop_end - starta));
-					m_ir->CreateCondBr(loop_again, loop_block, loop_next);
-
-					offset->addIncoming(next_offset, loop_block);
-					acc0_phi->addIncoming(next_acc0, loop_block);
-					acc1_phi->addIncoming(next_acc1, loop_block);
-					acc0 = next_acc0;
-					acc1 = next_acc1;
-
-					check_iterations += (checksum_loop_end - starta) / checksum_block_size;
-
-					m_ir->SetInsertPoint(loop_next);
-				}
-
-				for (u32 j = use_checksum_loop ? checksum_loop_end : starta; j < end; j += checksum_block_size)
-				{
-					int indices[16];
-					bool holes = false;
-					bool data = false;
-
-					for (u32 i = 0; i < 16; i++)
-					{
-						const u32 k = j + i * 4;
-
-						if (k < start || k >= end || !func.data[(k - start) / 4])
-						{
-							indices[i] = 16;
-							holes      = true;
-						}
-						else
-						{
-							indices[i] = i;
-							data       = true;
-						}
-					}
-
-					if (!data)
-					{
-						// Skip full-sized holes
-						continue;
-					}
-
-					llvm::Value* vls = nullptr;
-
-					// Load unaligned code block from LS
-					vls = m_ir->CreateAlignedLoad(get_type<u32[16]>(), _ptr(data_addr, j - starta), llvm::MaybeAlign{4});
-
-					// Mask if necessary
-					if (holes)
-					{
-						vls = m_ir->CreateShuffleVector(vls, ConstantAggregateZero::get(vls->getType()), llvm::ArrayRef(indices, 16));
-					}
-
-					// Interleave accumulators for more performance
-					if (toggle)
-					{
-						acc0 = acc0 ? m_ir->CreateAdd(acc0, vls) : vls;
-					}
-					else
-					{
-						acc1 = acc1 ? m_ir->CreateAdd(acc1, vls) : vls;
-					}
-					toggle = !toggle;
-					check_iterations++;
-				}
-
-				llvm::Value* acc = (acc0 && acc1) ? m_ir->CreateAdd(acc0, acc1): (acc0 ? acc0 : acc1);
-
-				// Create the checksum
-				u32 checksum[16] = {0};
-
-				for (u32 j = 0; j < func.data.size(); j += 16) // Process 16 elements per iteration
-				{
-					for (u32 i = 0; i < 16; i++)
-					{
-						if (j + i < func.data.size())
-						{
-							checksum[i] += func.data[j + i];
-						}
-					}
-				}
-
-				auto* const_vector = ConstantDataVector::get(m_context, llvm::ArrayRef(checksum, 16));
-				acc = m_ir->CreateXor(acc, const_vector);
-
-				// Pattern for PTEST
-				acc = m_ir->CreateBitCast(acc, get_type<u64[8]>());
-
-				llvm::Value* elem = m_ir->CreateExtractElement(acc, u64{0});
-
-				for (u32 i = 1; i < 8; i++)
-				{
-					elem = m_ir->CreateOr(elem, m_ir->CreateExtractElement(acc, i));
-				}
-
-				// Compare result with zero
-				const auto cond = m_ir->CreateICmpNE(elem, m_ir->getInt64(0));
-				m_ir->CreateCondBr(cond, label_diff, label_body, m_md_unlikely);
-#else
-				// Very cursed "checksumming" code
-				// 96 bytes per ARM checksum step
-				//vls[0] -> add
-				//vls[1], vls[2] -> uaba
-				//vls[3] -> add
-				//vls[4], vls[5] -> uaba
-				//This allows us to save on some ALU ops relative to load instructions
-				const auto acc_init = ConstantAggregateZero::get(get_type<u32[4]>());
-				llvm::Value* checksum_parts[4] = {acc_init, acc_init, acc_init, acc_init};
-				u32 checksum[16] = {0};
-
-				const auto update_checksum = [&](const u32* words)
-				{
-					for (u32 i = 0; i < 4; i++)
-					{
-						checksum[i] += words[i];
-						checksum[4 + i] += words[4 + i] > words[8 + i] ? words[4 + i] - words[8 + i] : words[8 + i] - words[4 + i];
-						checksum[8 + i] += words[12 + i];
-						checksum[12 + i] += words[16 + i] > words[20 + i] ? words[16 + i] - words[20 + i] : words[20 + i] - words[16 + i];
+					case spu_itype::BR:
+					case spu_itype::BRSL:
+					case spu_itype::BRZ:
+					case spu_itype::BRNZ:
+					case spu_itype::BRHZ:
+					case spu_itype::BRHNZ:
+					case spu_itype::HBRR:
+					case spu_itype::HBRA:
+					case spu_itype::HBR:
+						return true;
+					default:
+						return false;
 					}
 				};
 
-				if (use_checksum_loop)
+				const auto get_words = [&](u32 address)
 				{
-					for (u32 j = starta; j < checksum_loop_end; j += checksum_block_size)
-					{
-						u32 words[24];
+					words_t words{};
 
-						for (u32 i = 0; i < 24; i++)
+					for (u32 part = 0; part < inputs; part++)
+					{
+						for (u32 lane = 0; lane < lanes; lane++)
 						{
-							words[i] = func.data[(j + i * 4 - start) / 4];
-						}
-
-						update_checksum(words);
-					}
-
-					const auto loop_block = BasicBlock::Create(m_context, "spu_checksum_loop", m_function);
-					const auto loop_next = BasicBlock::Create(m_context, "spu_checksum_next", m_function);
-					const auto loop_preheader = m_ir->GetInsertBlock();
-					m_ir->CreateBr(loop_block);
-
-					m_ir->SetInsertPoint(loop_block);
-					const auto offset = m_ir->CreatePHI(get_type<u32>(), 2);
-					llvm::PHINode* acc_phi[4];
-					llvm::Value* next_acc[4];
-
-					for (u32 part = 0; part < 4; part++)
-					{
-						acc_phi[part] = m_ir->CreatePHI(get_type<u32[4]>(), 2);
-						acc_phi[part]->addIncoming(checksum_parts[part], loop_preheader);
-						next_acc[part] = acc_phi[part];
-					}
-
-					offset->addIncoming(m_ir->getInt32(0), loop_preheader);
-
-					const auto offset64 = m_ir->CreateZExt(offset, get_type<u64>());
-
-					for (u32 block = 0; block < checksum_loop_blocks; block++)
-					{
-						llvm::Value* vls[6];
-
-						for (u32 part = 0; part < 6; part++)
-						{
-							vls[part] = m_ir->CreateAlignedLoad(get_type<u32[4]>(), _ptr(data_addr, m_ir->CreateAdd(offset64, m_ir->getInt64(block * checksum_block_size + part * 16))), llvm::MaybeAlign{4});
-						}
-
-						next_acc[0] = m_ir->CreateAdd(next_acc[0], vls[0]);
-						next_acc[1] = m_ir->CreateAdd(next_acc[1], m_ir->CreateCall(get_intrinsic<u32[4]>(llvm::Intrinsic::aarch64_neon_uabd), {vls[1], vls[2]}));
-						next_acc[2] = m_ir->CreateAdd(next_acc[2], vls[3]);
-						next_acc[3] = m_ir->CreateAdd(next_acc[3], m_ir->CreateCall(get_intrinsic<u32[4]>(llvm::Intrinsic::aarch64_neon_uabd), {vls[4], vls[5]}));
-					}
-
-					const auto next_offset = m_ir->CreateAdd(offset, m_ir->getInt32(checksum_loop_size));
-					const auto loop_again = m_ir->CreateICmpULT(next_offset, m_ir->getInt32(checksum_loop_end - starta));
-					m_ir->CreateCondBr(loop_again, loop_block, loop_next);
-
-					offset->addIncoming(next_offset, loop_block);
-
-					for (u32 part = 0; part < 4; part++)
-					{
-						acc_phi[part]->addIncoming(next_acc[part], loop_block);
-						checksum_parts[part] = next_acc[part];
-					}
-
-					check_iterations += (checksum_loop_end - starta) / checksum_block_size;
-
-					m_ir->SetInsertPoint(loop_next);
-				}
-
-				for (u32 j = use_checksum_loop ? checksum_loop_end : starta; j < end; j += checksum_block_size)
-				{
-					llvm::Value* vls[6] = {};
-					u32 words[24] = {};
-					bool any_data = false;
-
-					for (u32 part = 0; part < 6; part++)
-					{
-						int indices[4];
-						bool holes = false;
-						bool data = false;
-
-						for (u32 i = 0; i < 4; i++)
-						{
-							const u32 k = j + (part * 4 + i) * 4;
-
-							if (k < start || k >= end || !func.data[(k - start) / 4])
+							if (const u32 pc = address + part * width + lane * 4; pc < end)
 							{
-								indices[i] = 4;
-								holes      = true;
+								words[part][lane] = func.data[(pc - start) / 4];
+							}
+						}
+					}
+
+					return words;
+				};
+
+				// Mark windows containing relative branch instructions or relative branch hints
+				const auto protection = [&](const words_t& words)
+				{
+					std::array<bool, inputs> result{};
+
+					for (u32 part = 0; part < inputs; part++)
+					{
+						for (u32 lane = 0; lane < lanes; lane++)
+						{
+							result[part] = result[part] || protected_word(words[part][lane]);
+						}
+					}
+
+					return result;
+				};
+
+				// Map fixed operation slots to original input windows
+				// Protection flags move with the windows when their assignments change
+				struct checksum_plan
+				{
+					std::array<u32, inputs> order{};
+					std::array<bool, inputs> protect{};
+				};
+
+				// Choose the input permutation at compile time rather than emitting a runtime shuffle
+				// Use the same assignment for the expected checksum and generated verifier
+				const auto make_plan = [&](const bool* protect)
+				{
+					checksum_plan plan;
+					for (u32 part = 0; part < inputs; part++)
+					{
+						plan.order[part] = part;
+						plan.protect[part] = protect[part];
+					}
+
+#ifdef ARCH_ARM64
+					// With crypto, ARM slots 0/3 use ADD, 1/2 use EOR3, and 4/5 use SHA512SU1
+					constexpr std::array<u32, 2> xor_inputs{1, 2};
+					// Prefer individual SHA inputs before displacing an ADD input
+					constexpr std::array<u32, 4> replacements{4, 5, 0, 3};
+					if (!use_crypto)
+					{
+						return plan;
+					}
+
+					// Exchange the pairs when possible, keeping inputs 0/3 on ADD
+					// Preserve the two ADD, one EOR3 and one SHA512SU1 updates
+					if ((plan.protect[1] || plan.protect[2]) && !plan.protect[4] && !plan.protect[5])
+					{
+						std::swap(plan.order[1], plan.order[4]);
+						std::swap(plan.order[2], plan.order[5]);
+						std::swap(plan.protect[1], plan.protect[4]);
+						std::swap(plan.protect[2], plan.protect[5]);
+						return plan;
+					}
+#else
+					// With up to two protected inputs, collect them in the first pair for ADD
+					// Leave the second pair eligible for XOR, using 512-bit banks on every x86 target
+					constexpr std::array<u32, 2> xor_inputs{2, 3};
+					constexpr std::array<u32, 2> replacements{0, 1};
+#endif
+					// Without an eligible pair, retain the original order
+					// ARM uses four ADDs plus SHA512SU1, x86 uses two ADD pairs
+					if (std::count(plan.protect.begin(), plan.protect.end(), false) < 2)
+					{
+						return plan;
+					}
+
+					for (const u32 slot : xor_inputs)
+					{
+						if (!plan.protect[slot])
+						{
+							continue;
+						}
+
+						for (const u32 replacement : replacements)
+						{
+							if (plan.protect[replacement])
+							{
+								continue;
+							}
+
+							std::swap(plan.order[slot], plan.order[replacement]);
+							std::swap(plan.protect[slot], plan.protect[replacement]);
+							break;
+						}
+					}
+
+					return plan;
+				};
+
+				// Calculate the expected checksum from the original program
+				// Keep these operations in sync with the generated code in update()
+				const auto update_expected = [&](const words_t& words, const checksum_plan& plan)
+				{
+					const auto& order = plan.order;
+					const auto& protect = plan.protect;
+#ifdef ARCH_ARM64
+					for (u32 lane = 0; lane < lanes; lane++)
+					{
+						if (use_crypto)
+						{
+							expected[0][lane] += words[order[0]][lane];
+							expected[2][lane] += words[order[3]][lane];
+
+							if (protect[1] || protect[2])
+							{
+								expected[1][lane] += words[order[1]][lane] + words[order[2]][lane];
 							}
 							else
 							{
-								indices[i] = i;
-								data       = true;
-								words[part * 4 + i] = func.data[(k - start) / 4];
+								expected[1][lane] ^= words[order[1]][lane] ^ words[order[2]][lane];
 							}
+						}
+						else
+						{
+							expected[0][lane] += words[0][lane] + (protect[1] ? words[1][lane] : 0);
+							expected[2][lane] += words[3][lane] + (protect[2] ? words[2][lane] : 0);
+							expected[1][lane] += (protect[1] ? 0 : words[1][lane]) + (protect[2] ? 0 : words[2][lane]);
+							expected[3][lane] += words[4][lane] + words[5][lane];
+						}
+					}
+					if (use_crypto)
+					{
+						update_sha512_checksum(expected[3].data(), words[order[4]].data(), words[order[5]].data());
+					}
+#else
+					for (u32 lane = 0; lane < lanes; lane++)
+					{
+						for (u32 bank = 0; bank < states; bank++)
+						{
+							if (protect[bank * 2] || protect[bank * 2 + 1])
+							{
+								expected[bank][lane] += words[order[bank * 2]][lane] + words[order[bank * 2 + 1]][lane];
+							}
+							else
+							{
+								expected[bank][lane] ^= words[order[bank * 2]][lane] ^ words[order[bank * 2 + 1]][lane];
+							}
+						}
+					}
+#endif
+				};
+
+				// Generate the runtime checksum using the same operations and protected windows
+				const auto update = [&](auto& acc, const auto& value, const checksum_plan& plan)
+				{
+					const auto& order = plan.order;
+					const auto& protect = plan.protect;
+#ifdef ARCH_ARM64
+					acc[0] = m_ir->CreateAdd(acc[0], value[order[0]]);
+					acc[2] = m_ir->CreateAdd(acc[2], value[order[3]]);
+
+					if (use_crypto)
+					{
+						const auto x = value[order[1]];
+						const auto y = value[order[2]];
+						if (protect[1] || protect[2])
+						{
+							acc[1] = m_ir->CreateAdd(acc[1], m_ir->CreateAdd(x, y));
+						}
+						else if (x != zero || y != zero)
+						{
+							acc[1] = m_ir->CreateCall(get_intrinsic<u32[4]>(llvm::Intrinsic::aarch64_crypto_eor3u), {acc[1], x, y});
+						}
+
+						if (value[order[4]] != zero || value[order[5]] != zero)
+						{
+							acc[3] = m_ir->CreateBitCast(m_ir->CreateCall(get_intrinsic(llvm::Intrinsic::aarch64_crypto_sha512su1),
+								{m_ir->CreateBitCast(acc[3], get_type<u64[2]>()),
+									m_ir->CreateBitCast(value[order[4]], get_type<u64[2]>()),
+									m_ir->CreateBitCast(value[order[5]], get_type<u64[2]>())}), type);
+						}
+					}
+					else
+					{
+						if (protect[1])
+						{
+							acc[0] = m_ir->CreateAdd(acc[0], value[1]);
+						}
+
+						if (protect[2])
+						{
+							acc[2] = m_ir->CreateAdd(acc[2], value[2]);
+						}
+
+						const auto x = protect[1] ? zero : value[1];
+						const auto y = protect[2] ? zero : value[2];
+						acc[1] = m_ir->CreateAdd(acc[1], m_ir->CreateAdd(x, y));
+						acc[3] = m_ir->CreateAdd(acc[3], m_ir->CreateAdd(value[4], value[5]));
+					}
+#else
+					for (u32 bank = 0; bank < states; bank++)
+					{
+						if (protect[bank * 2] || protect[bank * 2 + 1])
+						{
+							acc[bank] = m_ir->CreateAdd(acc[bank], m_ir->CreateAdd(value[order[bank * 2]], value[order[bank * 2 + 1]]));
+						}
+						else
+						{
+							acc[bank] = m_ir->CreateXor(acc[bank], m_ir->CreateXor(value[order[bank * 2]], value[order[bank * 2 + 1]]));
+						}
+					}
+#endif
+				};
+
+				// Count nonempty 96-byte ARM / 64-byte x86 chunks as before
+				for (u32 j = starta; j < end; j += counter_bytes)
+				{
+					for (u32 k = j; k < std::min(end, j + counter_bytes); k += 4)
+					{
+						if (func.data[(k - start) / 4])
+						{
+							check_iterations++;
+							break;
+						}
+					}
+				}
+
+				// Keep short spans unrolled and only loop over complete, hole-free bodies
+				bool use_loop = loop_end - starta >= loop_bytes * 2;
+
+				for (u32 j = starta; use_loop && j < loop_end; j += 4)
+				{
+					if (!func.data[(j - start) / 4])
+					{
+						use_loop = false;
+					}
+				}
+
+				std::array<bool, inputs * loop_blocks> loop_protection{};
+				std::array<checksum_plan, loop_blocks> loop_plans{};
+				if (use_loop)
+				{
+					// Find protected window positions across all iterations before calculating
+					// the expected checksum
+					// Each position uses the same operation in every iteration
+					for (u32 j = starta; j < loop_end; j += block_bytes)
+					{
+						const auto flags = protection(get_words(j));
+						const u32 slot = ((j - starta) / block_bytes % loop_blocks) * inputs;
+						for (u32 part = 0; part < inputs; part++)
+						{
+							loop_protection[slot + part] |= flags[part];
+						}
+					}
+
+					// Build shared plans only after every iteration has contributed its flags
+					for (u32 block = 0; block < loop_blocks; block++)
+					{
+						loop_plans[block] = make_plan(loop_protection.data() + block * inputs);
+					}
+
+					for (u32 j = starta; j < loop_end; j += block_bytes)
+					{
+						update_expected(get_words(j), loop_plans[(j - starta) / block_bytes % loop_blocks]);
+					}
+				}
+
+
+				if (use_loop)
+				{
+					const auto preheader = m_ir->GetInsertBlock();
+					const auto body = BasicBlock::Create(m_context, "spu_checksum_loop", m_function);
+					const auto next = BasicBlock::Create(m_context, "spu_checksum_next", m_function);
+					m_ir->CreateBr(body);
+					m_ir->SetInsertPoint(body);
+					const auto offset = m_ir->CreatePHI(m_ir->getInt32Ty(), 2);
+					offset->addIncoming(m_ir->getInt32(0), preheader);
+					std::array<llvm::PHINode*, states> phis;
+					for (u32 bank = 0; bank < states; bank++)
+					{
+						phis[bank] = m_ir->CreatePHI(type, 2);
+						phis[bank]->addIncoming(accumulators[bank], preheader);
+						accumulators[bank] = phis[bank];
+					}
+					const auto offset64 = m_ir->CreateZExt(offset, m_ir->getInt64Ty());
+					for (u32 block = 0; block < loop_blocks; block++)
+					{
+						std::array<llvm::Value*, inputs> value;
+
+						for (u32 part = 0; part < inputs; part++)
+						{
+							value[part] = m_ir->CreateAlignedLoad(type, _ptr(data_addr, m_ir->CreateAdd(offset64, m_ir->getInt64(block * block_bytes + part * width))), llvm::MaybeAlign{4});
+						}
+
+						update(accumulators, value, loop_plans[block]);
+					}
+					const auto next_offset = m_ir->CreateAdd(offset, m_ir->getInt32(loop_bytes));
+					m_ir->CreateCondBr(m_ir->CreateICmpULT(next_offset, m_ir->getInt32(loop_end - starta)), body, next);
+					offset->addIncoming(next_offset, body);
+					for (u32 bank = 0; bank < states; bank++)
+					{
+						phis[bank]->addIncoming(accumulators[bank], body);
+					}
+					m_ir->SetInsertPoint(next);
+				}
+
+				for (u32 j = use_loop ? loop_end : starta; j < end; j += block_bytes)
+				{
+					const auto words = get_words(j);
+					const auto flags = protection(words);
+					const auto plan = make_plan(flags.data());
+					std::array<llvm::Value*, inputs> value;
+					value.fill(zero);
+					bool any_data = false;
+
+					for (u32 part = 0; part < inputs; part++)
+					{
+						int indices[16];
+						bool data = false;
+						bool holes = false;
+
+						for (u32 lane = 0; lane < lanes; lane++)
+						{
+							const bool active = words[part][lane] != 0;
+							indices[lane] = active ? lane : lanes;
+							data |= active;
+							holes |= !active;
 						}
 
 						if (!data)
 						{
-							vls[part] = acc_init;
 							continue;
 						}
 
 						any_data = true;
+						const u32 address = j + part * width;
 
-						// Load unaligned code block from LS
-						vls[part] = m_ir->CreateAlignedLoad(get_type<u32[4]>(), _ptr(data_addr, j + part * 16 - starta), llvm::MaybeAlign{4});
-
-						// Mask if necessary
-						if (holes)
+						if (address + width <= end)
 						{
-							vls[part] = m_ir->CreateShuffleVector(vls[part], acc_init, llvm::ArrayRef(indices, 4));
+							value[part] = m_ir->CreateAlignedLoad(type, _ptr(data_addr, address - starta), llvm::MaybeAlign{4});
+							if (holes)
+							{
+								value[part] = m_ir->CreateShuffleVector(value[part], zero, llvm::ArrayRef(indices, lanes));
+							}
+						}
+						else
+						{
+							// Do not read past the declared tail for an incomplete vector
+							for (u32 lane = 0; lane < lanes; lane++)
+							{
+								if (words[part][lane])
+								{
+									value[part] = m_ir->CreateInsertElement(value[part], m_ir->CreateAlignedLoad(m_ir->getInt32Ty(), _ptr(data_addr, address + lane * 4 - starta), llvm::MaybeAlign{4}), lane);
+								}
+							}
 						}
 					}
 
-					if (!any_data)
+					if (any_data)
 					{
-						// Skip full-sized holes
-						continue;
+						update(accumulators, value, plan);
+						update_expected(words, plan);
 					}
-
-					checksum_parts[0] = m_ir->CreateAdd(checksum_parts[0], vls[0]);
-					checksum_parts[1] = m_ir->CreateAdd(checksum_parts[1], m_ir->CreateCall(get_intrinsic<u32[4]>(llvm::Intrinsic::aarch64_neon_uabd), {vls[1], vls[2]}));
-					checksum_parts[2] = m_ir->CreateAdd(checksum_parts[2], vls[3]);
-					checksum_parts[3] = m_ir->CreateAdd(checksum_parts[3], m_ir->CreateCall(get_intrinsic<u32[4]>(llvm::Intrinsic::aarch64_neon_uabd), {vls[4], vls[5]}));
-
-					update_checksum(words);
-
-					check_iterations++;
 				}
 
-				llvm::Value* elem = nullptr;
+#ifdef ARCH_ARM64
+				constexpr u32 checksum_states = states;
+#else
+				accumulators[0] = m_ir->CreateAdd(accumulators[0], accumulators[1]);
 
-				for (u32 part = 0; part < 4; part++)
+				for (u32 lane = 0; lane < lanes; lane++)
 				{
-					auto* const_vector = ConstantDataVector::get(m_context, llvm::ArrayRef(checksum + part * 4, 4));
-					llvm::Value* acc = m_ir->CreateXor(checksum_parts[part], const_vector);
-					acc = m_ir->CreateBitCast(acc, get_type<u64[2]>());
+					expected[0][lane] += expected[1][lane];
+				}
 
-					for (u32 i = 0; i < 2; i++)
+				constexpr u32 checksum_states = 1;
+#endif
+				llvm::Value* difference = nullptr;
+
+				for (u32 bank = 0; bank < checksum_states; bank++)
+				{
+					const auto constant = ConstantDataVector::get(m_context, llvm::ArrayRef(expected[bank].data(), lanes));
+					const auto halves = m_ir->CreateBitCast(m_ir->CreateXor(accumulators[bank], constant), FixedVectorType::get(m_ir->getInt64Ty(), lanes / 2));
+					for (u32 lane = 0; lane < lanes / 2; lane++)
 					{
-						const auto lane = m_ir->CreateExtractElement(acc, i);
-						elem = elem ? m_ir->CreateOr(elem, lane) : lane;
+						const auto item = m_ir->CreateExtractElement(halves, lane);
+						difference = difference ? m_ir->CreateOr(difference, item) : item;
 					}
 				}
 
 				// Compare result with zero
-				const auto cond = m_ir->CreateICmpNE(elem, m_ir->getInt64(0));
-				m_ir->CreateCondBr(cond, label_diff, label_body, m_md_unlikely);
-#endif
+				m_ir->CreateCondBr(m_ir->CreateICmpNE(difference, m_ir->getInt64(0)), label_diff, label_body, m_md_unlikely);
 			}
 #ifdef ARCH_ARM64
 			else
@@ -2624,7 +2869,7 @@ public:
 
 										m_ir->SetInsertPoint(cblock);
 
-										ensure(bfound->second.block_end->getTerminator());
+										ensure(llvm_has_terminator(bfound->second.block_end));
 									}
 
 									_phi->addIncoming(value, bfound->second.block_end);
@@ -2686,10 +2931,88 @@ public:
 				if (need_check || (bi == 0 && g_cfg.core.spu_block_size != spu_block_size_type::safe))
 				{
 					check_state(baddr);
+
+					// Improve MFC command shuffling for specific short loops
+					bool is_self_jump = false;
+
+					for (u32 pred : bb.preds)
+					{
+						if (pred == baddr)
+						{
+							// If this block is a target of a backward branch (possibly loop), emit a check
+							is_self_jump = true;
+							break;
+						}
+					}
+
+					// They must contain a load, but not a astore
+					bool contains_store = false;
+					bool contains_load = false;
+					bool contains_floating = false;
+
+					if (is_self_jump && m_bbs.at(baddr).size < 16)
+					{
+						for (u32 iaddr = baddr, counter = 0; counter < m_bbs.at(baddr).size; iaddr += 4, counter++)
+						{
+							const u32 op = std::bit_cast<be_t<u32>>(func.data[(iaddr - start) / 4]);
+							const auto itype = g_spu_itype.decode(op);
+
+							if (itype & spu_itype::memory)
+							{
+								if (itype & spu_itype::zregmod)
+								{
+									contains_store = true;
+								}
+								else
+								{
+									contains_load = true;
+								}
+							}
+							else if (itype & spu_itype::floating)
+							{
+								contains_floating = true;
+							}
+						}
+					}
+
+					if (is_self_jump && !contains_store && !contains_floating && contains_load && m_bbs.at(baddr).size < 12 && g_cfg.core.mfc_transfers_shuffling)
+					{
+						const auto spu_work_limted = [](spu_thread* _this)
+						{
+							if (_this->interrupts_enabled)
+							{
+								// Undo changes
+								_this->mfc_queued_ops_timeout++;
+								return;
+							}
+
+							const bool work_left = _this->do_mfc();
+
+							if (work_left)
+							{
+								_this->mfc_queued_ops_timeout = g_cfg.core.mfc_shuffling_instructions;
+							}
+						};
+
+						const auto mfc_ops = spu_ptr(&spu_thread::mfc_queued_ops_timeout);
+						const auto label_next = BasicBlock::Create(m_context, "ShuffleNext2", m_function);
+						const auto label_mfc_check = BasicBlock::Create(m_context, "MfcCheck2", m_function);
+						const auto label_mfc_ops = BasicBlock::Create(m_context, "MfcOps2", m_function);
+						const auto old_mfc_timeout = spu_context_attr(m_ir->CreateLoad(get_type<u64>(), mfc_ops));
+						m_ir->CreateCondBr(m_ir->CreateIsNull(old_mfc_timeout), label_next, label_mfc_check);
+						m_ir->SetInsertPoint(label_mfc_check);
+						const auto store_timeout = m_ir->CreateSub(old_mfc_timeout, m_ir->getInt64(1));
+						m_ir->CreateStore(store_timeout, mfc_ops);
+						m_ir->CreateCondBr(m_ir->CreateIsNull(store_timeout), label_mfc_ops, label_next);
+						m_ir->SetInsertPoint(label_mfc_ops);
+						call("spu_work_limited", +spu_work_limted, m_thread);
+						m_ir->CreateBr(label_next);
+						m_ir->SetInsertPoint(label_next);
+					}
 				}
 
 				const bool is_reduced_loop = m_inst_attrs[(baddr - start) / 4] == inst_attr::reduced_loop;
-				m_reduced_loop_info = is_reduced_loop ? std::static_pointer_cast<reduced_loop_t>(ensure(m_patterns.at(baddr - start).info_ptr)).get() : nullptr;
+				m_reduced_loop_info = is_reduced_loop ? std::static_pointer_cast<reduced_loop_t>(ensure(m_patterns.at(baddr - start).info_ptr)) : nullptr;
 
 				BasicBlock* block_optimization_phi_parent =  nullptr;
 				const auto block_optimization_inner = is_reduced_loop ? BasicBlock::Create(m_context, fmt::format("b-loop-it-0x%x", m_pos), m_function) : nullptr;
@@ -2981,6 +3304,11 @@ public:
 							condition = m_ir->CreateAnd(cond_verify, condition);
 						}
 					}
+					else
+					{
+						// Check spu_thread::state
+						condition = m_ir->CreateAnd(m_ir->CreateICmpEQ(spu_context_attr(m_ir->CreateLoad(get_type<u32>(), spu_ptr(&spu_thread::state), true)), m_ir->getInt32(0)), condition);
+					}
 
 					m_ir->CreateCondBr(condition, optimization_block, block_optimization_next);
 				};
@@ -3055,7 +3383,7 @@ public:
 						fmt::throw_exception("LLVM: Reduced Loop Pattern: Exit(2) too early at 0x%x", m_pos);
 					}
 
-					if (m_ir->GetInsertBlock()->getTerminator())
+					if (llvm_has_terminator(m_ir->GetInsertBlock()))
 					{
 						fmt::throw_exception("LLVM: Reduced Loop Pattern: Exit(3) too early at 0x%x", m_pos);
 					}
@@ -3208,7 +3536,7 @@ public:
 				m_reduced_loop_info = nullptr;
 
 				// Emit instructions
-				for (m_pos = baddr; m_pos >= start && m_pos < end && !m_ir->GetInsertBlock()->getTerminator(); m_pos += 4)
+				for (m_pos = baddr; m_pos >= start && m_pos < end && !llvm_has_terminator(m_ir->GetInsertBlock()); m_pos += 4)
 				{
 					if (m_pos != baddr && m_block_info[m_pos / 4])
 					{
@@ -3254,7 +3582,7 @@ public:
 				}
 
 				// Finalize block with fallthrough if necessary
-				if (!m_ir->GetInsertBlock()->getTerminator())
+				if (!llvm_has_terminator(m_ir->GetInsertBlock()))
 				{
 					const u32 target = m_pos == baddr ? baddr : m_pos & 0x3fffc;
 
@@ -3658,11 +3986,7 @@ public:
 						{
 							if (b2 != bqbi)
 							{
-#if LLVM_VERSION_MAJOR >= 21 || (LLVM_VERSION_MAJOR == 20 && LLVM_VERSION_MINOR >= 1)
 								auto ins = &*b2->block->getFirstNonPHIIt();
-#else
-								auto ins = b2->block->getFirstNonPHI();
-#endif
 
 								if (b2->bb->preds.size() == 1)
 								{
@@ -3689,7 +4013,7 @@ public:
 										}
 									}
 
-									spu_log.trace("Postponed r%u store from block 0x%x (single)", i, block_q[bi].first);
+									spu_log.warning("Postponed r%u store from block 0x%x (single)", i, block_q[bi].first);
 								}
 								else
 								{
@@ -3730,7 +4054,7 @@ public:
 										pdt.recalculate(*m_function);
 										dt.recalculate(*m_function);
 
-										spu_log.trace("Postponed r%u store from block 0x%x (multiple)", i, block_q[bi].first);
+										spu_log.warning("Postponed r%u store from block 0x%x (multiple)", i, block_q[bi].first);
 									}
 
 									ins = edge->getTerminator();
@@ -3819,6 +4143,7 @@ public:
 		// Basic optimizations
 		fpm.addPass(EarlyCSEPass(true));
 		fpm.addPass(SimplifyCFGPass());
+		fpm.addPass(InstCombinePass());
 		fpm.addPass(DSEPass());
 		fpm.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
 		fpm.addPass(ADCEPass());
@@ -3834,6 +4159,18 @@ public:
 			fpm.run(*f, fam);
 		}
 
+		if (m_test_state->use_empty())
+		{
+			m_test_state->eraseFromParent();
+			m_test_state = nullptr;
+		}
+
+		if (m_dispatch->use_empty())
+		{
+			m_dispatch->eraseFromParent();
+			m_dispatch = nullptr;
+		}
+
 		// Clear context (TODO)
 		m_blocks.clear();
 		m_block_queue.clear();
@@ -3845,12 +4182,26 @@ public:
 		std::string& llvm_log = function_log;
 		raw_string_ostream out(llvm_log);
 
-		fmt::append(llvm_log, "LLVM IR at 0x%x:\n", func.entry_point);
-		out << *_module; // print IR
-		out << "\n\n";
-
-		if (verifyModule(*_module, &out))
+		// Printing the IR is expensive, only do it when it's needed (verification failure or debug log)
+		const auto print_ir = [&]()
 		{
+			fmt::append(llvm_log, "LLVM IR at 0x%x:\n", func.entry_point);
+			out << *_module; // print IR
+			out << "\n\n";
+		};
+
+		std::string verify_log;
+		raw_string_ostream verify_out(verify_log);
+
+		if (verifyModule(*_module, &verify_out))
+		{
+			if (function_log.empty())
+			{
+				this->dump(func, function_log);
+			}
+
+			print_ir();
+			out << verify_out.str();
 			out.flush();
 			spu_log.error("LLVM: Verification failed at 0x%x:\n%s", func.entry_point, llvm_log);
 
@@ -3868,6 +4219,11 @@ public:
 			}
 
 			fmt::throw_exception("Compilation failed");
+		}
+
+		if (g_cfg.core.spu_debug)
+		{
+			print_ir();
 		}
 
 #if defined(__APPLE__)
@@ -3949,6 +4305,9 @@ public:
 
 		// Install unconditionally, possibly replacing existing one from spu_fast
 		add_loc->compiled = fn;
+
+		add_loc->llvm_state = spu_item::llvm_build_state::built;
+		add_loc->llvm_state.notify_all();
 
 		// Rebuild trampoline if necessary
 		if (!m_spurt->rebuild_ubertrampoline(func.data[0]))
@@ -4034,11 +4393,7 @@ public:
 
 		// Create LLVM module
 		std::unique_ptr<Module> _module = std::make_unique<Module>("spu_interpreter.obj", m_context);
-#if LLVM_VERSION_MAJOR >= 21 && (LLVM_VERSION_MINOR >= 1 || LLVM_VERSION_MAJOR >= 22)
 		_module->setTargetTriple(Triple(jit_compiler::triple2()));
-#else
-		_module->setTargetTriple(jit_compiler::triple2());
-#endif
 		_module->setDataLayout(m_jit.get_engine().getTargetMachine()->createDataLayout());
 		m_module = _module.get();
 
@@ -4225,7 +4580,7 @@ public:
 						}
 					}
 
-					if (!m_ir->GetInsertBlock()->getTerminator())
+					if (!llvm_has_terminator(m_ir->GetInsertBlock()))
 					{
 						if (check)
 						{
@@ -4249,7 +4604,7 @@ public:
 							// Normal instruction.
 							(this->*decode(op))({op});
 
-							if (check && !m_ir->GetInsertBlock()->getTerminator())
+							if (check && !llvm_has_terminator(m_ir->GetInsertBlock()))
 							{
 								call("spu_interp_check", &interp_check, m_thread, m_ir->getTrue());
 							}
@@ -4317,7 +4672,7 @@ public:
 							m_ir->CreateRetVoid();
 						}
 
-						if (!m_ir->GetInsertBlock()->getTerminator())
+						if (!llvm_has_terminator(m_ir->GetInsertBlock()))
 						{
 							// Call next instruction.
 							const auto _stop = BasicBlock::Create(m_context, "", f);
@@ -4629,6 +4984,30 @@ public:
 		}
 		case MFC_RdTagStat:
 		{
+			if (g_cfg.core.mfc_transfers_shuffling)
+			{
+				// Execute shuffled MFC commands before reading (see spu_thread::get_ch_value)
+				const auto next = llvm::BasicBlock::Create(m_context, "", m_function);
+				const auto fall_rdch = llvm::BasicBlock::Create(m_context, "", m_function);;
+				const auto llvm_rdch = llvm::BasicBlock::Create(m_context, "", m_function);;
+				m_ir->CreateCondBr(m_ir->CreateIsNotNull(m_ir->CreateLoad(get_type<u32>(), spu_ptr(&spu_thread::mfc_size))), fall_rdch, llvm_rdch, m_md_unlikely);
+				m_ir->SetInsertPoint(llvm_rdch);
+				const auto get_rdch_val = get_rdch(op, ::offset32(&spu_thread::ch_tag_stat), false);
+				const auto after_block = m_ir->GetInsertBlock();
+				m_ir->CreateBr(next);
+				m_ir->SetInsertPoint(fall_rdch);
+				ensure_gpr_stores();
+				update_pc();
+				const auto fall_val = call("spu_read_channel", &exec_rdch, m_thread, m_ir->getInt32(MFC_RdTagStat));
+				m_ir->CreateBr(next);
+				m_ir->SetInsertPoint(next);
+				const auto phi_ch_val = m_ir->CreatePHI(get_type<u32>(), 2);
+				phi_ch_val->addIncoming(get_rdch_val, after_block);
+				phi_ch_val->addIncoming(fall_val, fall_rdch);
+				res.value = phi_ch_val;
+				break;
+			}
+
 			res.value = get_rdch(op, ::offset32(&spu_thread::ch_tag_stat), false);
 			break;
 		}
@@ -5137,7 +5516,7 @@ public:
 					break;
 				}
 
-				bool must_use_cpp_functions = !!g_cfg.core.spu_accurate_dma;
+				bool must_use_cpp_functions = !!g_cfg.core.spu_accurate_dma || !!g_cfg.core.mfc_transfers_shuffling;
 
 				if (u64 cmdh = ci->getZExtValue() & ~(MFC_BARRIER_MASK | MFC_FENCE_MASK | MFC_RESULT_MASK); g_cfg.core.rsx_fifo_accuracy || g_cfg.video.strict_rendering_mode || /*!g_use_rtm*/ true)
 				{
@@ -5306,6 +5685,9 @@ public:
 					}
 					}
 
+					u32 stride = 16;
+
+#ifdef ARCH_X64
 					// Check if the LS address is constant and 256 bit aligned
 					u64 clsa = umax;
 
@@ -5314,13 +5696,12 @@ public:
 						clsa = ci->getZExtValue();
 					}
 
-					u32 stride = 16;
-
 					if (m_use_avx && csize >= 32 && !(clsa % 32))
 					{
 						vtype = get_type<u8[32]>();
 						stride = 32;
 					}
+#endif
 
 					if (csize > 0 && csize <= 16)
 					{
@@ -5385,11 +5766,40 @@ public:
 				m_ir->SetInsertPoint(fail);
 
 				// Get MFC slot, redirect to invalid memory address
-				const auto slot = m_ir->CreateLoad(get_type<u32>(), spu_ptr(&spu_thread::mfc_size));
+				llvm::Value* slot = m_ir->CreateLoad(get_type<u32>(), spu_ptr(&spu_thread::mfc_size));
 				const auto off0 = m_ir->CreateAdd(m_ir->CreateMul(slot, m_ir->getInt32(sizeof(spu_mfc_cmd))), m_ir->getInt32(::offset32(&spu_thread::mfc_queue)));
-				const auto ptr0 = _ptr(m_thread, m_ir->CreateZExt(off0, get_type<u64>()));
+				auto ptr0 = _ptr(m_thread, m_ir->CreateZExt(off0, get_type<u64>()));
 				const auto ptr1 = _ptr(m_memptr, 0xffdeadf0);
-				const auto pmfc = m_ir->CreateSelect(m_ir->CreateICmpULT(slot, m_ir->getInt32(16)), ptr0, ptr1);
+				auto mfc_not_full = m_ir->CreateICmpULT(slot, m_ir->getInt32(g_cfg.core.mfc_transfers_shuffling != 0 ? std::min<u32>(+g_cfg.core.mfc_transfers_shuffling + 1, 16) : 16));
+
+				if (g_cfg.core.mfc_transfers_shuffling)
+				{
+					auto exec_mfc = [](spu_thread* _this)
+					{
+						_this->do_mfc(false);
+					};
+
+					const auto mfc_next = llvm::BasicBlock::Create(m_context, "MfcQueueNext", m_function);
+					const auto mfc_work = llvm::BasicBlock::Create(m_context, "MfcQueueWork", m_function);
+
+					m_ir->CreateCondBr(mfc_not_full, mfc_next, mfc_work);
+					m_ir->SetInsertPoint(mfc_work);
+					call("spu_mfc", +exec_mfc, m_thread);
+					const auto updated_slot = m_ir->CreateLoad(get_type<u32>(), spu_ptr(&spu_thread::mfc_size));
+					const auto old_slot = slot;
+					m_ir->CreateBr(mfc_next);
+					m_ir->SetInsertPoint(mfc_next);
+					const auto slot_phi = m_ir->CreatePHI(get_type<u32>(), 2);
+					slot_phi->addIncoming(updated_slot, mfc_work);
+					slot_phi->addIncoming(old_slot, fail);
+					slot = slot_phi;
+					mfc_not_full = m_ir->CreateICmpULT(slot, m_ir->getInt32(16));
+
+					const auto off2 = m_ir->CreateAdd(m_ir->CreateMul(slot, m_ir->getInt32(sizeof(spu_mfc_cmd))), m_ir->getInt32(::offset32(&spu_thread::mfc_queue)));
+					ptr0 = _ptr(m_thread, m_ir->CreateZExt(off2, get_type<u64>()));
+				}
+
+				const auto pmfc = m_ir->CreateSelect(mfc_not_full, ptr0, ptr1);
 				m_ir->CreateStore(ci, _ptr(pmfc, &spu_mfc_cmd::cmd));
 
 				switch (u64 cmd = ci->getZExtValue())
@@ -5598,7 +6008,23 @@ public:
 
 	void ABSDB(spu_opcode_t op)
 	{
+		const auto matches_compare = [&](auto val, auto MP)
+		{
+			using VT = typename decltype(MP)::type;
+			auto [ok, x] = match_expr(val, sext<VT>(match<bool[std::extent_v<VT>]>()));
+			return ok;
+		};
+
 		const auto [a, b] = get_vrs<u8[16]>(op.ra, op.rb);
+
+		if (match_vr<s8[16], s16[8], s32[4], s64[2]>(op.ra, matches_compare) ||
+			match_vr<s8[16], s16[8], s32[4], s64[2]>(op.rb, matches_compare))
+		{
+			// 0xff - x = ~x
+			set_vr(op.rt, a ^ b);
+			return;
+		}
+
 		set_vr(op.rt, absd(a, b));
 	}
 
@@ -6169,7 +6595,17 @@ public:
 	template <typename TA>
 	static auto byteswap(TA&& a)
 	{
+#ifdef ARCH_ARM64
+// The byteswap shufflevector is usually transformed into a sequence of rev64 and ext
+// This is nice for saving on constants, but llvm refuses to turn the byteswap into tbl,
+// even when it's being called dozens of times in a loop, where the extra constant needed could easily be justified
+// The easy workaround is to just use tbl ourselves until upstream llvm fixes this issue
+// https://github.com/llvm/llvm-project/issues/223597 - Whatcookie
+		const auto indices = build<u8[16]>(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+		return llvm_calli<u8[16], TA, decltype(indices)>{"llvm.aarch64.neon.tbl1.v16i8", {std::forward<TA>(a), indices}};
+#else
 		return zshuffle(std::forward<TA>(a), 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+#endif
 	}
 
 	static auto rotqby_reverse_base()
@@ -6230,20 +6666,24 @@ public:
 				const auto sc = rotqby_reverse_base();
 				const auto sh = sc + (splat_scalar(b) >> 3);
 
+#ifdef ARCH_X64
 				if (m_use_avx512_icl)
 				{
 					return eval(vpermb(as, sh));
 				}
+#endif
 
 				return eval(pshufb_for_x86_and_tbl_for_aarch64(as, (sh & 0xf)));
 			}
 			const auto sc = rotqby_forward_base();
 			const auto sh = sc - (splat_scalar(b) >> 3);
 
+#ifdef ARCH_X64
 			if (m_use_avx512_icl)
 			{
 				return eval(vpermb(a, sh));
 			}
+#endif
 
 			return eval(pshufb_for_x86_and_tbl_for_aarch64(a, (sh & 0xf)));
 		});
@@ -6457,11 +6897,13 @@ public:
 			const auto sc = rotqby_reverse_base();
 			const auto sh = eval(sc + splat_scalar(b));
 
+#ifdef ARCH_X64
 			if (m_use_avx512_icl)
 			{
 				set_vr(op.rt, vpermb(as, sh));
 				return;
 			}
+#endif
 
 			set_vr(op.rt, pshufb_for_x86_and_tbl_for_aarch64(as, (sh & 0xf)));
 			return;
@@ -6470,11 +6912,13 @@ public:
 		const auto sc = rotqby_forward_base();
 		const auto sh = eval(sc - splat_scalar(b));
 
+#ifdef ARCH_X64
 		if (m_use_avx512_icl)
 		{
 			set_vr(op.rt, vpermb(a, sh));
 			return;
 		}
+#endif
 
 		set_vr(op.rt, pshufb_for_x86_and_tbl_for_aarch64(a, (sh & 0xf)));
 	}
@@ -6669,6 +7113,7 @@ public:
 
 	void SUMB(spu_opcode_t op)
 	{
+#ifdef ARCH_X64
 		if (m_use_avx512)
 		{
 			const auto [a, b] = get_vrs<u8[16]>(op.ra, op.rb);
@@ -6685,6 +7130,7 @@ public:
 			set_vr(op.rt, shuffle2(ax, bx, 0, 9, 2, 11, 4, 13, 6, 15));
 			return;
 		}
+#endif
 
 #ifdef ARCH_ARM64
 		if (m_use_dotprod)
@@ -7241,7 +7687,7 @@ public:
 
 				if (auto [a, b] = match_vrs<f64[4]>(op.ra, op.rb); a || b)
 				{
-					set_vr(op.rt4, select(sel_bool, get_vr<f64[4]>(op.rb), get_vr<f64[4]>(op.ra)));
+					set_vr(op.rt4, select(sel_bool, get_vr<f64[4]>(op.rb), get_vr<f64[4]>(op.ra)), nullptr, !(a && b));
 					return true;
 				}
 
@@ -7299,7 +7745,7 @@ public:
 			{
 				if (const auto [a_f64, b_f64] = match_vrs<f64[4]>(op.ra, op.rb); a_f64 || b_f64)
 				{
-					set_vr(op.rt4, select(noncast<s32[4]>(c) != 0, get_vr<f64[4]>(op.rb), get_vr<f64[4]>(op.ra)));
+					set_vr(op.rt4, select(noncast<s32[4]>(c) != 0, get_vr<f64[4]>(op.rb), get_vr<f64[4]>(op.ra)), nullptr, !(a_f64 && b_f64));
 					return;
 				}
 
@@ -7313,6 +7759,40 @@ public:
 			case 2:
 			case 1:
 			{
+				// Match 8-bit addition/subtraction idioms
+				const bool lhs_to_lo = mask == v128::from16p(0xff00);
+				if (lhs_to_lo || mask == v128::from16p(0x00ff))
+				{
+					const auto lhs = get_vr<u16[8]>(op.ra);
+					const auto rhs = get_vr<u16[8]>(op.rb);
+
+					const auto lo_op = lhs_to_lo ? lhs : rhs;
+					const auto hi_op = lhs_to_lo ? rhs : lhs;
+
+					// Fold: selb(add16(a, b & 0xff00), add16(a, b), low16_mask) => add8(a, b)
+					if (const auto [lo_match, add_a, add_b] = match_expr(lo_op, match<u16[8]>() + match<u16[8]>()); lo_match)
+					{
+						const auto [ab_hi_match] = match_expr(hi_op, add_a + (add_b & 0xff00));
+						const auto [ba_hi_match] = match_expr(hi_op, add_b + (add_a & 0xff00));
+
+						if (ab_hi_match || ba_hi_match)
+						{
+							set_vr(op.rt4, bitcast<u8[16]>(add_a) + bitcast<u8[16]>(add_b));
+							return;
+						}
+					}
+
+					// Fold: selb(sub16(a, b & 0xff00), sub16(a, b), low16_mask) => sub8(a, b)
+					if (const auto [lo_match, sub_a, sub_b] = match_expr(lo_op, match<u16[8]>() - match<u16[8]>()); lo_match)
+					{
+						if (const auto [hi_match] = match_expr(hi_op, sub_a - (sub_b & 0xff00)); hi_match)
+						{
+							set_vr(op.rt4, bitcast<u8[16]>(sub_a) - bitcast<u8[16]>(sub_b));
+							return;
+						}
+					}
+				}
+
 				set_vr(op.rt4, select(bitcast<s8[16]>(c) != 0, get_vr<u8[16]>(op.rb), get_vr<u8[16]>(op.ra)));
 				return;
 			}
@@ -7348,6 +7828,24 @@ public:
 			if (auto [ok, i] = match_expr(c, spu_get_insertion_shuffle_mask<VT>(match<u32>())); ok)
 			{
 				set_vr(op.rt4, insert(get_vr<VT>(op.rb), i, get_scalar(get_vr<VT>(op.ra))));
+				return true;
+			}
+
+			return false;
+		}))
+		{
+			return;
+		}
+		
+		if (match_vr<s8[16], s16[8], s32[4], s64[2]>(op.rc, [&](auto c, auto MP)
+		{
+			using VT = typename decltype(MP)::type;
+
+			// Indexes come from a compare
+			if (auto [ok, i] = match_expr(c, sext<VT>(match<bool[std::extent_v<VT>]>())); ok)
+			{
+				const auto a_splat = zshuffle(get_vr<u8[16]>(op.ra), 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15);
+				set_vr(op.rt4, select(bitcast<s8[16]>(c) != 0, splat<u8[16]>(0x80), a_splat));
 				return true;
 			}
 
@@ -7403,7 +7901,7 @@ public:
 					{ 0x1011121314151617, 0x000102031c1d1e1f, &cpu_translator::get_type<u32[4]>, 3, 1 },
 					{ 0x1011121314151617, 0x18191a1b00010203, &cpu_translator::get_type<u32[4]>, 3, 0 },
 					{ 0x0001020304050607, 0x18191a1b1c1d1e1f, &cpu_translator::get_type<u64[2]>, 1, 1 },
-					{ 0x1011121303151617, 0x0001020304050607, &cpu_translator::get_type<u64[2]>, 1, 0 },
+					{ 0x1011121314151617, 0x0001020304050607, &cpu_translator::get_type<u64[2]>, 1, 0 },
 				};
 
 				// Check important constants from CWD-like constant generation instructions
@@ -7460,6 +7958,9 @@ public:
 		const auto known_idx = get_known_bits(c);
 		const bool perm_only = known_idx.Zero[7];
 		const bool perm_or_zero_only = known_idx.Zero[6];
+		const bool consts_only = known_idx.One[7];
+		const bool consts_never_msb = known_idx.Zero[5];
+		[[maybe_unused]] const bool consts_never_allones = known_idx.One[5];
 		const bool idx_selects_single = known_idx.extractBits(1, 4).isConstant();
 
 		const auto a = get_vr<u8[16]>(op.ra);
@@ -7522,7 +8023,11 @@ public:
 		// NOTE: LLVM doesn't emit BCAX	(llvm-project/issues/200699)
 		//		 Verify if `(x ^ 0x0F) & 0x?F` is reassociated when upstreamed
 
-		if (single_src)
+		if (consts_only)
+		{
+			// NOP to avoid doing any shuffles
+		}
+		else if (single_src)
 		{
 			const auto only_src = single_src.value();
 
@@ -7534,8 +8039,7 @@ public:
 
 			if (only_src_is_splat)
 			{
-				const auto lut = build<u8[16]>(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0x80, 0x80, 0x80);
-				set_vr(op.rt4, tbx(only_src, lut, (c >> 3) ^ 0x10));
+				set_vr(op.rt4, tbl(splat_lut, (c >> 4)));
 				return;
 			}
 
@@ -7545,15 +8049,8 @@ public:
 				set_vr(op.rt4, tbl(only_src, cm));
 				return;
 			}
-
-			const auto x = tbl(build<u8[16]>(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x80, 0x80), (c >> 4));
-			const auto xv = perm_or_zero_only ? eval(splat<u8[16]>(0)) : x;
-			const auto cm = eval(cv & 0x8f);
-			set_vr(op.rt4, tbx(xv, only_src, cm));
-			return;
 		}
-
-		if (a_is_splat && b_is_splat)
+		else if (a_is_splat && b_is_splat)
 		{
 			if (perm_only)
 			{
@@ -7572,19 +8069,53 @@ public:
 			return;
 		}
 
-		const auto x = tbl(build<u8[16]>(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x80, 0x80), (c >> 4));
-		const auto xv = perm_or_zero_only ? eval(splat<u8[16]>(0)) : x;
+		// Calculate special index constants
+
+		value_t<u8[16]> idx_consts;
+		if (perm_or_zero_only)
+		{
+			idx_consts = eval(splat<u8[16]>(0));
+		}
+		else if (consts_never_msb)
+		{
+			idx_consts = eval(noncast<u8[16]>(sext<s8[16]>(c >= 0xc0)));
+		}
+		else
+		{
+			idx_consts = tbl(build<u8[16]>(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x80, 0x80), (c >> 4));
+		}
+
+		if (consts_only)
+		{
+			set_vr(op.rt4, idx_consts);
+			return;
+		}
+
+		// Combine shuffle and special index constants
+
+		if (single_src)
+		{
+			const auto cm = eval(cv & 0x8f);
+			set_vr(op.rt4, tbx(idx_consts, single_src.value(), cm));
+			return;
+		}
+
 		const auto cm = eval(cv & 0x9f);
-		set_vr(op.rt4, tbx2(xv, av, bv, cm));
+		set_vr(op.rt4, tbx2(idx_consts, av, bv, cm));
 		return;
 #else
 
 		// Calculate shuffle
 
-		bool shuf_zero_when_msb = false;
+		bool or_combine_safe = false;
 
 		value_t<u8[16]> ab_shuf;
-		if (single_src)
+		if (consts_only)
+		{
+			// NOP to avoid doing any shuffles
+			ab_shuf = value_t<u8[16]>();
+		}
+		else if (single_src)
 		{
 			if (only_src_is_splat)
 			{
@@ -7593,7 +8124,7 @@ public:
 			else
 			{
 				ab_shuf = eval(pshufb(single_src.value(), cv));
-				shuf_zero_when_msb = true;
+				or_combine_safe = true;
 			}
 		}
 		else if (a_is_splat && b_is_splat)
@@ -7623,7 +8154,7 @@ public:
 			ab_shuf = eval(select_by_bit4(c, a_shuf, b_shuf));
 
 			// pshufb zeros when the MSB is set
-			shuf_zero_when_msb = !(a_is_splat || b_is_splat);
+			or_combine_safe = !(a_is_splat || b_is_splat);
 		}
 
 		if (perm_only)
@@ -7639,10 +8170,26 @@ public:
 		{
 			idx_consts = eval(splat<u8[16]>(0));
 		}
-		else if (m_use_avx512_icl)
+		else if (consts_never_msb)
 		{
+			// Saves on a constant + prevents pessimation where kmask implementation has worse latency than GFNI
+			if (or_combine_safe)
+				idx_consts = eval(bitcast<u8[16]>(sext<s8[16]>(c >= 0xc0)));
+			else
+				idx_consts = eval(bitcast<u8[16]>(noncast<s8[16]>(c + c) >> 7));
+		}
+		else if (consts_never_allones)
+		{
+			idx_consts = eval(sub_sat(c, splat<u8[16]>(0x60)) & 0x80);
+		}
+		else if (m_use_gfni && !(or_combine_safe && !m_use_avx512))
+		{
+			// Keep OR combine due to slow blend on later Intel (AVX512 uses faster kmask method)
 			const auto gfni = gf2p8affineqb(c, build<u8[16]>(0x40, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x40, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20), 0x7f);
 			idx_consts = eval(select(noncast<s8[16]>(gfni) >= 0, splat<u8[16]>(0), gfni));
+			
+			// Logic assumes that the MSB is always set
+			or_combine_safe = false;
 		}
 		else
 		{
@@ -7650,9 +8197,15 @@ public:
 			idx_consts = eval(pshufb(pshufb_lut, (c >> 4)));
 		}
 
+		if (consts_only)
+		{
+			set_vr(op.rt4, idx_consts);
+			return;
+		}
+
 		// Combine shuffle and special index constants
 
-		if (shuf_zero_when_msb)
+		if (or_combine_safe)
 			set_vr(op.rt4, ab_shuf | idx_consts);
 		else
 			set_vr(op.rt4, select(noncast<s8[16]>(c) >= 0, ab_shuf, idx_consts));
@@ -7767,74 +8320,57 @@ public:
 		else
 			set_vr(op.rt, -(a * b + c));
 	}
-
-	bool is_input_positive(value_t<f32[4]> a)
-	{
-		if (auto [ok, v0, v1] = match_expr(a, match<f32[4]>() * match<f32[4]>()); ok && v0.eq(v1))
-		{
-			return true;
-		}
-
-		return false;
-	}
+	
+	static constexpr auto spu_zero_fp_classes = llvm::FPClassTest::fcSubnormal | llvm::FPClassTest::fcZero;
 
 	// clamping helpers
-	value_t<f32[4]> clamp_positive_smax(value_t<f32[4]> v)
+	value_t<f32[4]> clamp_positive_smax(value_t<f32[4]> v, std::optional<llvm::KnownFPClass> known_opt = std::nullopt)
 	{
-		return eval(bitcast<f32[4]>(min(bitcast<s32[4]>(v),splat<s32[4]>(0x7f7fffff))));
+		constexpr auto overflow_classes = llvm::FPClassTest::fcNan | llvm::FPClassTest::fcPosInf;
+		const auto known = known_opt.value_or(get_known_fp_class<3>(v, overflow_classes));
+		
+		if (known.isKnownNever(overflow_classes))
+			return v;
+
+		return eval(bitcast<f32[4]>(min(bitcast<s32[4]>(v), splat<s32[4]>(0x7f7fffff))));
 	}
 
-	value_t<f32[4]> clamp_negative_smax(value_t<f32[4]> v)
+	value_t<f32[4]> clamp_negative_smax(value_t<f32[4]> v, std::optional<llvm::KnownFPClass> known_opt = std::nullopt)
 	{
-		if (is_input_positive(v))
-		{
-			return v;
-		}
+		constexpr auto overflow_classes = llvm::FPClassTest::fcNan | llvm::FPClassTest::fcNegInf;
+		const auto known = known_opt.value_or(get_known_fp_class<3>(v, overflow_classes));
 
-		return eval(bitcast<f32[4]>(min(bitcast<u32[4]>(v),splat<u32[4]>(0xff7fffff))));
+		if (known.isKnownNever(overflow_classes))
+			return v;
+
+		return eval(bitcast<f32[4]>(min(bitcast<u32[4]>(v), splat<u32[4]>(0xff7fffff))));
 	}
 
-	value_t<f32[4]> clamp_smax(value_t<f32[4]> v, u32 gpr = s_reg_max)
+	value_t<f32[4]> clamp_smax(value_t<f32[4]> v, std::optional<llvm::KnownFPClass> known_opt = std::nullopt)
 	{
-		if (m_reduced_loop_info && gpr < s_reg_max && m_reduced_loop_info->is_gpr_not_NaN_hint(gpr))
+		const auto known = known_opt.value_or(get_known_fp_class<3>(v, llvm::FPClassTest::fcNan | llvm::FPClassTest::fcInf));
+
+#ifdef ARCH_X64
+		// Avoid pessimation when full clamping isn't needed
+		if (m_use_avx512 && !(known.isKnownNeverNaN() && (known.isKnownNeverPosInfinity() || known.isKnownNeverNegInfinity())))
 		{
-			return v;
-		}
-
-		if (m_use_avx512)
-		{
-			if (is_input_positive(v))
-			{
-				return eval(clamp_positive_smax(v));
-			}
-
-			if (auto [ok, data] = get_const_vector(v.value, m_pos); ok)
-			{
-				// Avoid pessimation when input is constant
-				return eval(clamp_positive_smax(clamp_negative_smax(v)));
-			}
-
+			// Fails to clamp SNaN
+			// Normally doesn't cause issues as SNaN frequently gets quieted beforehand
 			return eval(vrangeps(v, fsplat<f32[4]>(std::bit_cast<f32, u32>(0x7f7fffff)), 0x2, 0xff));
 		}
+#endif
 
-		return eval(clamp_positive_smax(clamp_negative_smax(v)));
+		return eval(clamp_positive_smax(clamp_negative_smax(v, known), known));
 	}
 
-	// Checks for postive and negative zero, or Denormal (treated as zero)
-	// If sign is +-1 check equality againts all sign bits
-	bool is_spu_float_zero(v128 a, int sign = 0)
+	value_t<f32[4]> clamp_smax(value_t<f32[4]> v, u32 gpr)
 	{
-		for (u32 i = 0; i < 4; i++)
+		if (gpr < s_reg_max && m_reduced_loop_info && m_reduced_loop_info->is_gpr_not_NaN_hint(gpr))
 		{
-			const u32 exponent = a._u32[i] & 0x7f800000u;
-
-			if (exponent || (sign && (sign >= 0) != (a._s32[i] >= 0)))
-			{
-				// Normalized number
-				return false;
-			}
+			return v;
 		}
-		return true;
+
+		return clamp_smax(v);
 	}
 
 	template <typename T>
@@ -7856,6 +8392,7 @@ public:
 			const auto a_sign = (a & splat<u32[4]>(0x80000000));
 			value_t<u32[4]> final_result = eval(splat<u32[4]>(0));
 
+#ifdef ARCH_X64
 			if (m_use_avx512)
 			{
 				value_t<u32[16]> lo_lut;
@@ -7866,6 +8403,7 @@ public:
 				final_result = vperm2d128From512(lo_lut, a_fraction, hi_lut);
 			}
 			else
+#endif
 			{
 				for (u32 i = 0; i < 4; i++)
 				{
@@ -8141,8 +8679,12 @@ public:
 		{
 			const auto a = value<f32[4]>(ci->getOperand(0));
 			const auto b = value<f32[4]>(ci->getOperand(1));
-			const bool a_notnan = llvm::cast<llvm::ConstantInt>(ci->getOperand(2))->getZExtValue() != 0;
-			const bool b_notnan = llvm::cast<llvm::ConstantInt>(ci->getOperand(3))->getZExtValue() != 0;
+
+			const auto a_known = get_known_fp_class<2>(a, llvm::FPClassTest::fcNan);
+			const auto b_known = get_known_fp_class<2>(b, llvm::FPClassTest::fcNan);
+
+			const bool a_notnan = a_known.isKnownNeverNaN() || llvm::cast<llvm::ConstantInt>(ci->getOperand(2))->getZExtValue() != 0;
+			const bool b_notnan = b_known.isKnownNeverNaN() || llvm::cast<llvm::ConstantInt>(ci->getOperand(3))->getZExtValue() != 0;
 
 			if (g_cfg.core.spu_xfloat_accuracy == xfloat_accuracy::approximate)
 			{
@@ -8300,44 +8842,19 @@ public:
 			const auto a = value<f32[4]>(ci->getOperand(0));
 			const auto b = value<f32[4]>(ci->getOperand(1));
 
-			const value_t<f32[4]> ab[2]{a, b};
+			constexpr auto interested_classes = llvm::FPClassTest::fcNan | spu_zero_fp_classes;
+			const auto a_known = get_known_fp_class<2>(a, interested_classes);
+			const auto b_known = get_known_fp_class<2>(b, interested_classes);
 
-			bit_set<2> safe_float_compare(0);
-			bit_set<2> safe_int_compare(0);
+			const bool safe_float_compare = a_known.isKnownNeverNaN() && b_known.isKnownNeverNaN();
+			const bool safe_int_compare = a_known.isKnownNever(spu_zero_fp_classes) && b_known.isKnownNever(spu_zero_fp_classes);
 
-			for (u32 i = 0; i < 2; i++)
-			{
-				if (auto [ok, data] = get_const_vector(ab[i].value, m_pos, __LINE__ + i); ok)
-				{
-					safe_float_compare.set_unsafe(i);
-					safe_int_compare.set_unsafe(i);
-
-					for (u32 j = 0; j < 4; j++)
-					{
-						const u32 value = data._u32[j];
-						const u8 exponent = static_cast<u8>(value >> 23);
-
-						// unsafe if nan
-						if (exponent == 255)
-						{
-							safe_float_compare.reset_unsafe(i);
-						}
-
-						// unsafe if denormal or 0
-						if (!exponent)
-						{
-							safe_int_compare.reset_unsafe(i);
-						}
-					}
-				}
-			}
-
-			if (safe_float_compare.any())
+			if (safe_float_compare)
 			{
 				return eval(sext<s32[4]>(fcmp_ord(a == b)));
 			}
 
-			if (safe_int_compare.any())
+			if (safe_int_compare)
 			{
 				return eval(sext<s32[4]>(bitcast<s32[4]>(a) == bitcast<s32[4]>(b)));
 			}
@@ -8374,47 +8891,22 @@ public:
 			const auto a = value<f32[4]>(ci->getOperand(0));
 			const auto b = value<f32[4]>(ci->getOperand(1));
 
-			const value_t<f32[4]> ab[2]{a, b};
+			constexpr auto interested_classes = llvm::FPClassTest::fcNan | spu_zero_fp_classes;
+			const auto a_known = get_known_fp_class<2>(a, interested_classes);
+			const auto b_known = get_known_fp_class<2>(b, interested_classes);
 
-			bit_set<2> safe_float_compare(0);
-			bit_set<2> safe_int_compare(0);
-
-			for (u32 i = 0; i < 2; i++)
-			{
-				if (auto [ok, data] = get_const_vector(ab[i].value, m_pos, __LINE__ + i); ok)
-				{
-					safe_float_compare.set_unsafe(i);
-					safe_int_compare.set_unsafe(i);
-
-					for (u32 j = 0; j < 4; j++)
-					{
-						const u32 value = data._u32[j];
-						const u8 exponent = static_cast<u8>(value >> 23);
-
-						// unsafe if nan
-						if (exponent == 255)
-						{
-							safe_float_compare.reset_unsafe(i);
-						}
-
-						// unsafe if denormal or 0
-						if (!exponent)
-						{
-							safe_int_compare.reset_unsafe(i);
-						}
-					}
-				}
-			}
+			const bool safe_float_compare = a_known.isKnownNeverNaN() && b_known.isKnownNeverNaN();
+			const bool safe_int_compare = a_known.isKnownNever(spu_zero_fp_classes) && b_known.isKnownNever(spu_zero_fp_classes);
 
 			const auto fa = eval(fabs(a));
 			const auto fb = eval(fabs(b));
 
-			if (safe_float_compare.any())
+			if (safe_float_compare)
 			{
 				return eval(sext<s32[4]>(fcmp_ord(fa == fb)));
 			}
 
-			if (safe_int_compare.any())
+			if (safe_int_compare)
 			{
 				return eval(sext<s32[4]>(bitcast<s32[4]>(fa) == bitcast<s32[4]>(fb)));
 			}
@@ -8434,36 +8926,24 @@ public:
 
 	value_t<f32[4]> fma32x4(value_t<f32[4]> a, value_t<f32[4]> b, value_t<f32[4]> c)
 	{
+		const auto a_known = get_known_fp_class<2>(a, spu_zero_fp_classes);
+		const auto b_known = get_known_fp_class<2>(b, spu_zero_fp_classes);
+
+		return fma32x4(a, b, c, a_known, b_known);
+	}
+
+	value_t<f32[4]> fma32x4(value_t<f32[4]> a, value_t<f32[4]> b, value_t<f32[4]> c, llvm::KnownFPClass a_known, llvm::KnownFPClass b_known)
+	{
+		const auto c_known = get_known_fp_class<2>(c, spu_zero_fp_classes);
+
 		// Optimization: Emit only a floating multiply if the addend is zero
 		// This is odd since SPU code could just use the FM instruction, but it seems common enough
-		if (auto [ok, data] = get_const_vector(c.value, m_pos); ok)
+		if (c_known.isKnownAlways(spu_zero_fp_classes))
 		{
-			if (is_spu_float_zero(data, 0))
-			{
-				return eval(a * b);
-			}
+			return eval(a * b);
 		}
 
-		if ([&]()
-		{
-			if (auto [ok, data] = get_const_vector(a.value, m_pos); ok)
-			{
-				if (is_spu_float_zero(data, 0))
-				{
-					return true;
-				}
-			}
-
-			if (auto [ok, data] = get_const_vector(b.value, m_pos); ok)
-			{
-				if (is_spu_float_zero(data, 0))
-				{
-					return true;
-				}
-			}
-
-			return false;
-		}())
+		if (a_known.isKnownAlways(spu_zero_fp_classes) || b_known.isKnownAlways(spu_zero_fp_classes))
 		{
 			// Just return the added value if either a or b are +-0
 			return c;
@@ -8504,7 +8984,15 @@ public:
 			const auto b = value<f32[4]>(ci->getOperand(1));
 			const auto c = value<f32[4]>(ci->getOperand(2));
 
-			return fma32x4(eval(-clamp_smax(a)), clamp_smax(b), c);
+			constexpr auto interested_classes = llvm::FPClassTest::fcNan | llvm::FPClassTest::fcInf | spu_zero_fp_classes;
+			auto a_known = get_known_fp_class<4>(a, interested_classes);
+			auto b_known = get_known_fp_class<4>(b, interested_classes);
+
+			const auto a_clamp = clamp_smax(a, a_known);
+			const auto b_clamp = clamp_smax(b, b_known);
+			
+			a_known.fneg();
+			return fma32x4(eval(-a_clamp), b_clamp, c, a_known, b_known);
 		});
 
 		set_vr(op.rt4, fnms(get_vr<f32[4]>(op.ra), get_vr<f32[4]>(op.rb), get_vr<f32[4]>(op.rc)));
@@ -8538,41 +9026,57 @@ public:
 			const auto a = value<f32[4]>(ci->getOperand(0));
 			const auto b = value<f32[4]>(ci->getOperand(1));
 			const auto c = value<f32[4]>(ci->getOperand(2));
-			const bool a_notnan = llvm::cast<llvm::ConstantInt>(ci->getOperand(3))->getZExtValue() != 0;
-			const bool b_notnan = llvm::cast<llvm::ConstantInt>(ci->getOperand(4))->getZExtValue() != 0;
-			
+
+			constexpr auto interested_classes = llvm::FPClassTest::fcNan | spu_zero_fp_classes;
+
+			// The "mask away with zero multiplier" case is already optimized for in fma32x4
+			const auto a_known = get_known_fp_class<2>(a, interested_classes);
+			const auto b_known = get_known_fp_class<2>(b, interested_classes);
+
+			const bool a_notnan = a_known.isKnownNeverNaN() || llvm::cast<llvm::ConstantInt>(ci->getOperand(3))->getZExtValue() != 0;
+			const bool b_notnan = b_known.isKnownNeverNaN() || llvm::cast<llvm::ConstantInt>(ci->getOperand(4))->getZExtValue() != 0;
+
 			if (g_cfg.core.spu_xfloat_accuracy == xfloat_accuracy::approximate)
 			{
 				if (a.value == b.value || (a_notnan && b_notnan))
 				{
-					return fma32x4(a, b, c);
+					return fma32x4(a, b, c, a_known, b_known);
 				}
 
 				if (a_notnan)
 				{
-					const auto ma = sext<s32[4]>(fcmp_uno(a != fsplat<f32[4]>(0.)));
-					const auto cb = bitcast<f32[4]>(bitcast<s32[4]>(b) & ma);
-					return fma32x4(a, eval(cb), c);
+					const auto normal_fma = fma32x4(a, b, c, a_known, b_known);
+					return eval(select(fcmp_uno(a != fsplat<f32[4]>(0.)), normal_fma, c));
 				}
 				else if (b_notnan)
 				{
-					const auto mb = sext<s32[4]>(fcmp_uno(b != fsplat<f32[4]>(0.)));
-					const auto ca = bitcast<f32[4]>(bitcast<s32[4]>(a) & mb);
-					return fma32x4(eval(ca), b, c);
+					const auto normal_fma = fma32x4(a, b, c, a_known, b_known);
+					return eval(select(fcmp_uno(b != fsplat<f32[4]>(0.)), normal_fma, c));
 				}
 
-				const auto ma = sext<s32[4]>(fcmp_uno(a != fsplat<f32[4]>(0.)));
-				const auto mb = sext<s32[4]>(fcmp_uno(b != fsplat<f32[4]>(0.)));
-				const auto ca = bitcast<f32[4]>(bitcast<s32[4]>(a) & mb);
-				const auto cb = bitcast<f32[4]>(bitcast<s32[4]>(b) & ma);
-				return fma32x4(eval(ca), eval(cb), c);
+#ifdef ARCH_X64
+				// Same number of operations well preventing a serial predicate chain pessimization
+				if (m_use_avx512)
+				{
+					// 0/denormals -> +0, else 1st operand
+					const auto ca = vfixupimmps(a, b, splat<u32[4]>(0x00000800u), 0, 0xff);
+					const auto cb = vfixupimmps(b, a, splat<u32[4]>(0x00000800u), 0, 0xff);
+					return fma32x4(ca, cb, c, a_known, b_known);
+				}
+#endif
+
+				const auto normal_fma = fma32x4(a, b, c, a_known, b_known);
+				const auto a_cmp = fcmp_uno(a != fsplat<f32[4]>(0.));
+				const auto b_cmp = fcmp_uno(b != fsplat<f32[4]>(0.));
+				return eval(select(a_cmp & b_cmp, normal_fma, c));
 			}
 			else
 			{
-				return fma32x4(a, b, c);
+				return fma32x4(a, b, c, a_known, b_known);
 			}
 		});
 
+#ifdef ARCH_X64
 		if (m_use_avx512)
 		{
 			register_intrinsic("spu_re_acc", [&](llvm::CallInst* ci)
@@ -8586,6 +9090,7 @@ public:
 			});
 		}
 		else
+#endif
 		{
 			register_intrinsic("spu_re_acc", [&](llvm::CallInst* ci)
 			{
@@ -8849,7 +9354,14 @@ public:
 				}
 #endif
 
-				return fma32x4(clamp_smax(a), clamp_smax(b), eval(-c));
+				constexpr auto interested_classes = llvm::FPClassTest::fcNan | llvm::FPClassTest::fcInf | spu_zero_fp_classes;
+				const auto a_known = get_known_fp_class<4>(a, interested_classes);
+				const auto b_known = get_known_fp_class<4>(b, interested_classes);
+
+				const auto a_clamp = clamp_smax(a, a_known);
+				const auto b_clamp = clamp_smax(b, b_known);
+
+				return fma32x4(a_clamp, b_clamp, eval(-c), a_known, b_known);
 			}
 			else
 			{
@@ -8893,13 +9405,17 @@ public:
 			const auto a = bitcast<u32[4]>(value<f32[4]>(ci->getOperand(0)));
 			const auto b = bitcast<u32[4]>(value<f32[4]>(ci->getOperand(1)));
 
+			// The AVX512 path in `clamp_smax` doesn't properly clamp SNaN
+			// Normally this is fine, but it can cause issues if we generate them from normalized inputs
+
 			const auto base = (b & 0x007ffc00u) << 9; // Base fraction
 			const auto ymul = (b & 0x3ff) * (a & 0x7ffff); // Step fraction * Y fraction (fixed point at 2^-32)
-			const auto comparison = (ymul > base); // Should exponent be adjusted?
-			const auto bnew = (base - ymul) >> (zext<u32[4]>(comparison) ^ 9); // Shift one less bit if exponent is adjusted
-			const auto base_result = (b & 0xff800000u) | (bnew & ~0xff800000u); // Inject old sign and exponent
-			const auto adjustment = bitcast<u32[4]>(sext<s32[4]>(comparison)) & (1 << 23); // exponent adjustement for negative bnew
-			return clamp_smax(eval(bitcast<f32[4]>(base_result - adjustment)));
+			const auto comparison = bitcast<u32[4]>(sext<s32[4]>(ymul > base)); // Should exponent be adjusted?
+			const auto bnew = (base - ymul) >> (comparison + 9); // Shift one less bit if exponent is adjusted
+			const auto adjustment = comparison & (1 << 23); // exponent adjustement for negative bnew
+			const auto adjust_expo = (b & 0xff800000u) - adjustment;
+			const auto result_expo = clamp_smax(eval(bitcast<f32[4]>(adjust_expo)));
+			return bitcast<f32[4]>(bitcast<u32[4]>(result_expo) | (bnew & 0x007fffffu)); // clamped overwrites mantissa
 		});
 
 		const auto [a, b] = get_vrs<f32[4]>(op.ra, op.rb);
@@ -8919,6 +9435,7 @@ public:
 				const auto a_sign = (a & splat<u32[4]>(0x80000000));
 				value_t<u32[4]> b = eval(splat<u32[4]>(0));
 
+#ifdef ARCH_X64
 				if (m_use_avx512)
 				{
 					value_t<u32[16]> lo_lut;
@@ -8929,6 +9446,7 @@ public:
 					b = vperm2d128From512(lo_lut, a_fraction, hi_lut);
 				}
 				else
+#endif
 				{
 					for (u32 i = 0; i < 4; i++)
 					{
@@ -8938,15 +9456,13 @@ public:
 					}
 				}
 
-				b = eval(b | fix_exponent | a_sign);
-
 				const auto base = (b & 0x007ffc00u) << 9; // Base fraction
 				const auto ymul = (b & 0x3ff) * (a & 0x7ffff); // Step fraction * Y fraction (fixed point at 2^-32)
-				const auto comparison = (ymul > base); // Should exponent be adjusted?
-				const auto bnew = (base - ymul) >> (zext<u32[4]>(comparison) ^ 9); // Shift one less bit if exponent is adjusted
-				const auto base_result = (b & 0xff800000u) | (bnew & ~0xff800000u); // Inject old sign and exponent
-				const auto adjustment = bitcast<u32[4]>(sext<s32[4]>(comparison)) & (1 << 23); // exponent adjustement for negative bnew
-				return clamp_smax(eval(bitcast<f32[4]>(base_result - adjustment)));
+				const auto comparison = bitcast<u32[4]>(sext<s32[4]>(ymul > base)); // Should exponent be adjusted?
+				const auto bnew = (base - ymul) >> (comparison + 9); // Shift one less bit if exponent is adjusted
+				const auto adjust_expo = (fix_exponent | a_sign) - (comparison & (1 << 23)); // exponent adjustement for negative bnew
+				const auto result_expo = clamp_smax(eval(bitcast<f32[4]>(adjust_expo)));
+				return bitcast<f32[4]>(bitcast<u32[4]>(result_expo) | (bnew & 0x007fffffu)); // clamped overwrites mantissa
 			});
 
 			register_intrinsic("spu_rsqrte", [&](llvm::CallInst* ci)
@@ -8969,15 +9485,15 @@ public:
 					final_fraction = eval(insert(final_fraction, i, r_fraction));
 				}
 
-				const auto b = eval(final_fraction | final_exponent);
+				const auto b = final_fraction;
 
 				const auto base = (b & 0x007ffc00u) << 9; // Base fraction
 				const auto ymul = (b & 0x3ff) * (a & 0x7ffff); // Step fraction * Y fraction (fixed point at 2^-32)
-				const auto comparison = (ymul > base); // Should exponent be adjusted?
-				const auto bnew = (base - ymul) >> (zext<u32[4]>(comparison) ^ 9); // Shift one less bit if exponent is adjusted
-				const auto base_result = (b & 0xff800000u) | (bnew & ~0xff800000u); // Inject old sign and exponent
-				const auto adjustment = bitcast<u32[4]>(sext<s32[4]>(comparison)) & (1 << 23); // exponent adjustement for negative bnew
-				return clamp_smax(eval(bitcast<f32[4]>(base_result - adjustment)));
+				const auto comparison = bitcast<u32[4]>(sext<s32[4]>(ymul > base)); // Should exponent be adjusted?
+				const auto bnew = (base - ymul) >> (comparison + 9); // Shift one less bit if exponent is adjusted
+				const auto adjust_expo = final_exponent - (comparison & (1 << 23)); // exponent adjustement for negative bnew
+				const auto result_expo = clamp_positive_smax(eval(bitcast<f32[4]>(adjust_expo)));
+				return bitcast<f32[4]>(bitcast<u32[4]>(result_expo) | (bnew & 0x007fffffu)); // clamped overwrites mantissa
 			});
 			break;
 		}
@@ -9081,7 +9597,12 @@ public:
 			}
 
 			r.value = m_ir->CreateFPToSI(a.value, get_type<s32[4]>());
+#if defined(ARCH_ARM64)
+			set_vr(op.rt, select(fcmp_ord(a >= fsplat<f64[4]>(std::exp2(31.f))), splat<s32[4]>(0x7fffffff),
+				select(fcmp_ord(a < fsplat<f64[4]>(-std::exp2(31.f))), splat<s32[4]>(0x80000000), r)));
+#else
 			set_vr(op.rt, r ^ sext<s32[4]>(fcmp_ord(a >= fsplat<f64[4]>(std::exp2(31.f)))));
+#endif
 		}
 		else
 		{
@@ -9096,7 +9617,12 @@ public:
 
 			value_t<s32[4]> r;
 			r.value = m_ir->CreateFPToSI(a.value, get_type<s32[4]>());
+#if defined(ARCH_ARM64)
+			const auto sat_hi = bitcast<s32[4]>(a) > splat<s32[4]>(((31 + 127) << 23) - 1);
+			set_vr(op.rt, select(sat_hi, splat<s32[4]>(0x7fffffff), select(fcmp_uno(a != a), splat<s32[4]>(0x80000000), r)));
+#else
 			set_vr(op.rt, r ^ sext<s32[4]>(bitcast<s32[4]>(a) > splat<s32[4]>(((31 + 127) << 23) - 1)));
+#endif
 		}
 	}
 
@@ -9170,6 +9696,7 @@ public:
 
 			value_t<s32[4]> r;
 
+#ifdef ARCH_X64
 			if (m_use_avx512)
 			{
 				const auto sc = eval(bitcast<f32[4]>(max(bitcast<s32[4]>(a),splat<s32[4]>(0x0))));
@@ -9177,6 +9704,7 @@ public:
 				set_vr(op.rt, r);
 				return;
 			}
+#endif
 
 			r.value = m_ir->CreateFPToUI(a.value, get_type<s32[4]>());
 			set_vr(op.rt, select(bitcast<s32[4]>(a) > splat<s32[4]>(((32 + 127) << 23) - 1), splat<s32[4]>(-1), r & ~(bitcast<s32[4]>(a) >> 31)));
@@ -9276,6 +9804,11 @@ public:
 		return byteswap(data);
 	}
 
+	static constexpr u64 make_negative_LS_offset(u32 original)
+	{
+		return original | ~u64{SPU_LS_SIZE - 1};
+	}
+
 	void STQX(spu_opcode_t op)
 	{
 		const auto a = get_vr(op.ra);
@@ -9285,17 +9818,14 @@ public:
 		{
 			if (auto [ok, data] = get_const_vector(pair.first.value, m_pos); ok)
 			{
-				data._u32[3] %= SPU_LS_SIZE;
+				// "sign extend" offset addend
+				// Discourage the use of multiple addresses to refer to the same block of memory (due to memory mirrors use)
+				// Which may confuse LLVM's optimization
+				const u64 addend = (data._u32[3] >= SPU_LS_SIZE) ? make_negative_LS_offset(data._u32[3]) : data._u32[3];
 
 				if (const u32 remainder = data._u32[3] % 0x10; remainder == 0)
 				{
-					value_t<u64> addr = eval(splat<u64>(data._u32[3]) + zext<u64>(extract(pair.second, 3) & 0x3fff0));
-					make_store_ls(addr, get_vr<u8[16]>(op.rt));
-					return;
-				}
-				else
-				{
-					value_t<u64> addr = eval(splat<u64>(data._u32[3] - remainder) + zext<u64>((extract(pair.second, 3) + remainder) & 0x3fff0));
+					value_t<u64> addr = eval(splat<u64>(addend) + zext<u64>(extract(pair.second, 3) & 0x3fff0));
 					make_store_ls(addr, get_vr<u8[16]>(op.rt));
 					return;
 				}
@@ -9315,17 +9845,14 @@ public:
 		{
 			if (auto [ok, data] = get_const_vector(pair.first.value, m_pos); ok)
 			{
-				data._u32[3] %= SPU_LS_SIZE;
+				// "sign extend" offset addend
+				// Discourage the use of multiple addresses to refer to the same block of memory
+				// Which may confuse LLVM's optimization
+				const u64 addend = (data._u32[3] >= SPU_LS_SIZE) ? make_negative_LS_offset(data._u32[3]) : data._u32[3];
 
 				if (const u32 remainder = data._u32[3] % 0x10; remainder == 0)
 				{
-					value_t<u64> addr = eval(splat<u64>(data._u32[3]) + zext<u64>(extract(pair.second, 3) & 0x3fff0));
-					set_vr(op.rt, make_load_ls(addr));
-					return;
-				}
-				else
-				{
-					value_t<u64> addr = eval(splat<u64>(data._u32[3] - remainder) + zext<u64>((extract(pair.second, 3) + remainder) & 0x3fff0));
+					value_t<u64> addr = eval(splat<u64>(addend) + zext<u64>(extract(pair.second, 3) & 0x3fff0));
 					set_vr(op.rt, make_load_ls(addr));
 					return;
 				}
@@ -9384,20 +9911,24 @@ public:
 
 		const auto a = get_vr(op.ra);
 
-		if (auto [ok, x, y] = match_expr(a, match<u32[4]>() + match<u32[4]>()); ok)
+		if (auto [ok, x, y] = match_expr(a, match<u32[4]>() + match<u32[4]>()); ok && false)
 		{
-			if (auto [ok1, data] = get_const_vector(x.value, m_pos + 1); ok1 && data._u32[3] % 16 == 0)
+			for (auto pair : std::initializer_list<std::pair<llvm_match_t<u32[4]>, llvm_match_t<u32[4]>>>{{x, y}, {y, x}})
 			{
-				value_t<u64> addr = eval(zext<u64>(extract(y, 3) & 0x3fff0) + ((get_imm<u64>(op.si10) << 4) + splat<u64>(data._u32[3] & 0x3fff0)));
-				make_store_ls(addr, get_vr<u8[16]>(op.rt));
-				return;
-			}
+				if (auto [ok, data] = get_const_vector(pair.first.value, m_pos); ok)
+				{
+					// "sign extend" offset addend
+					// Discourage the use of multiple addresses to refer to the same block of memory
+					// Which may confuse LLVM's optimization
+					const u64 addend = (data._u32[3] >= SPU_LS_SIZE) ? make_negative_LS_offset(data._u32[3]) : data._u32[3];
 
-			if (auto [ok2, data] = get_const_vector(y.value, m_pos + 2); ok2 && data._u32[3] % 16 == 0)
-			{
-				value_t<u64> addr = eval(zext<u64>(extract(x, 3) & 0x3fff0) + ((get_imm<u64>(op.si10) << 4) + splat<u64>(data._u32[3] & 0x3fff0)));
-				make_store_ls(addr, get_vr<u8[16]>(op.rt));
-				return;
+					if (const u32 remainder = data._u32[3] % 0x10; remainder == 0)
+					{
+						value_t<u64> addr = eval(zext<u64>(extract(pair.second, 3) & 0x3fff0) + ((get_imm<u64>(op.si10) << 4) + splat<u64>(addend)));
+						make_store_ls(addr, get_vr<u8[16]>(op.rt));
+						return;
+					}
+				}
 			}
 		}
 
@@ -9409,20 +9940,22 @@ public:
 	{
 		const auto a = get_vr(op.ra);
 
-		if (auto [ok, x1, y1] = match_expr(a, match<u32[4]>() + match<u32[4]>()); ok)
+		if (auto [ok, x, y] = match_expr(a, match<u32[4]>() + match<u32[4]>()); ok)
 		{
-			if (auto [ok1, data] = get_const_vector(x1.value, m_pos + 1); ok1 && data._u32[3] % 16 == 0)
+			for (auto pair : std::initializer_list<std::pair<llvm_match_t<u32[4]>, llvm_match_t<u32[4]>>>{{x, y}, {y, x}})
 			{
-				value_t<u64> addr = eval(zext<u64>(extract(y1, 3) & 0x3fff0) + ((get_imm<u64>(op.si10) << 4) + splat<u64>(data._u32[3] & 0x3fff0)));
-				set_vr(op.rt, make_load_ls(addr));
-				return;
-			}
+				if (auto [ok, data] = get_const_vector(pair.first.value, m_pos); ok && false)
+				{
+					// "sign extend" offset addend
+					const u64 addend = (data._u32[3] >= SPU_LS_SIZE) ? data._u32[3] | ~u64{SPU_LS_SIZE - 1} : data._u32[3];
 
-			if (auto [ok2, data] = get_const_vector(y1.value, m_pos + 2); ok2 && data._u32[3] % 16 == 0)
-			{
-				value_t<u64> addr = eval(zext<u64>(extract(x1, 3) & 0x3fff0) + ((get_imm<u64>(op.si10) << 4) + splat<u64>(data._u32[3] & 0x3fff0)));
-				set_vr(op.rt, make_load_ls(addr));
-				return;
+					if (const u32 remainder = data._u32[3] % 0x10; remainder == 0)
+					{
+						value_t<u64> addr = eval(zext<u64>(extract(pair.second, 3) & 0x3fff0) + ((get_imm<u64>(op.si10) << 4) + splat<u64>(addend)));
+						set_vr(op.rt, make_load_ls(addr));
+						return;
+					}
+				}
 			}
 		}
 
@@ -9695,6 +10228,7 @@ public:
 		}
 
 
+#ifdef ARCH_X64
 		// Check sign bit instead (optimization)
 		if (match_vr<s32[4], s64[2]>(op.rt, [&](auto c, auto MP)
 		{
@@ -9716,6 +10250,7 @@ public:
 			return;
 		}
 
+#endif
 		const auto cond = eval(extract(get_vr(op.rt), 3) == 0);
 		const auto addr = eval(extract(get_vr(op.ra), 3) & 0x3fffc);
 		const auto target = add_block_indirect(op, addr);
@@ -9756,6 +10291,7 @@ public:
 		}
 
 
+#ifdef ARCH_X64
 		// Check sign bit instead (optimization)
 		if (match_vr<s32[4], s64[2]>(op.rt, [&](auto c, auto MP)
 		{
@@ -9777,6 +10313,7 @@ public:
 			return;
 		}
 
+#endif
 		const auto cond = eval(extract(get_vr(op.rt), 3) != 0);
 		const auto addr = eval(extract(get_vr(op.ra), 3) & 0x3fffc);
 		const auto target = add_block_indirect(op, addr);
@@ -9787,6 +10324,7 @@ public:
 	{
 		if (m_block) m_block->block_end = m_ir->GetInsertBlock();
 
+#ifdef ARCH_X64
 		// Check sign bits of 2 vector elements (optimization)
 		if (match_vr<s8[16], s16[8], s32[4], s64[2]>(op.rt, [&](auto c, auto MP)
 		{
@@ -9808,6 +10346,7 @@ public:
 			return;
 		}
 
+#endif
 		const auto cond = eval(extract(get_vr<u16[8]>(op.rt), 6) == 0);
 		const auto addr = eval(extract(get_vr(op.ra), 3) & 0x3fffc);
 		const auto target = add_block_indirect(op, addr);
@@ -9818,6 +10357,7 @@ public:
 	{
 		if (m_block) m_block->block_end = m_ir->GetInsertBlock();
 
+#ifdef ARCH_X64
 		// Check sign bits of 2 vector elements (optimization)
 		if (match_vr<s8[16], s16[8], s32[4], s64[2]>(op.rt, [&](auto c, auto MP)
 		{
@@ -9839,6 +10379,7 @@ public:
 			return;
 		}
 
+#endif
 		const auto cond = eval(extract(get_vr<u16[8]>(op.rt), 6) != 0);
 		const auto addr = eval(extract(get_vr(op.ra), 3) & 0x3fffc);
 		const auto target = add_block_indirect(op, addr);
@@ -9928,7 +10469,7 @@ public:
 			{
 				// Can't afford external tail call in true functions
 				m_ir->CreateStore(m_ir->getInt32("BIJT"_u32), _ptr(m_memptr, 0xffdead20));
-				m_ir->CreateCall(m_test_state, {m_thread});
+				m_ir->CreateCall(m_test_state, {m_thread})->setCallingConv(m_test_state->getCallingConv());
 				m_ir->CreateBr(sw->getDefaultDest());
 			}
 			else
@@ -10015,6 +10556,7 @@ public:
 		}
 
 
+#ifdef ARCH_X64
 		// Check sign bit instead (optimization)
 		if (match_vr<s32[4], s64[2]>(op.rt, [&](auto c, auto MP)
 		{
@@ -10038,6 +10580,7 @@ public:
 			return;
 		}
 
+#endif
 		if (target != m_pos + 4)
 		{
 			m_block->block_end = m_ir->GetInsertBlock();
@@ -10090,6 +10633,7 @@ public:
 			}
 		}
 
+#ifdef ARCH_X64
 		// Check sign bit instead (optimization)
 		if (match_vr<s32[4], s64[2]>(op.rt, [&](auto c, auto MP)
 		{
@@ -10113,6 +10657,7 @@ public:
 			return;
 		}
 
+#endif
 		if (target != m_pos + 4)
 		{
 			m_block->block_end = m_ir->GetInsertBlock();
@@ -10134,6 +10679,7 @@ public:
 
 		const u32 target = spu_branch_target(m_pos, op.i16);
 
+#ifdef ARCH_X64
 		// Check sign bits of 2 vector elements (optimization)
 		if (match_vr<s8[16], s16[8], s32[4], s64[2]>(op.rt, [&](auto c, auto MP)
 		{
@@ -10157,6 +10703,7 @@ public:
 			return;
 		}
 
+#endif
 		if (target != m_pos + 4)
 		{
 			m_block->block_end = m_ir->GetInsertBlock();
@@ -10178,6 +10725,7 @@ public:
 
 		const u32 target = spu_branch_target(m_pos, op.i16);
 
+#ifdef ARCH_X64
 		// Check sign bits of 2 vector elements (optimization)
 		if (match_vr<s8[16], s16[8], s32[4], s64[2]>(op.rt, [&](auto c, auto MP)
 		{
@@ -10201,6 +10749,7 @@ public:
 			return;
 		}
 
+#endif
 		if (target != m_pos + 4)
 		{
 			m_block->block_end = m_ir->GetInsertBlock();

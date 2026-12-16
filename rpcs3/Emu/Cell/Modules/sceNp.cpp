@@ -3,7 +3,6 @@
 #include "Emu/system_utils.hpp"
 #include "Emu/Cell/PPUModule.h"
 #include "Emu/Cell/Modules/cellUserInfo.h"
-#include "Emu/Io/interception.h"
 #include "Utilities/StrUtil.h"
 
 #include "sysPrxForUser.h"
@@ -18,6 +17,7 @@
 #include "Emu/Cell/lv2/sys_time.h"
 #include "Emu/Cell/lv2/sys_fs.h"
 #include "Emu/Cell/lv2/sys_sync.h"
+#include "Emu/NP/np_avatar.h"
 #include "Emu/NP/np_handler.h"
 #include "Emu/NP/np_contexts.h"
 #include "Emu/NP/np_helpers.h"
@@ -699,7 +699,7 @@ error_code npDrmIsAvailable(vm::cptr<u8> k_licensee_addr, vm::cptr<char> drm_pat
 			}
 			else
 			{
-				const std::string rap_file = rpcs3::utils::get_rap_file_path(npd.content_id);
+				const std::string rap_file = rpcs3::utils::get_rap_file_path(npd.get_content_id());
 
 				if (fs::file rap_fd{rap_file})
 				{
@@ -1430,18 +1430,10 @@ error_code sceNpBasicSendMessageGui(ppu_thread& ppu, vm::cptr<SceNpBasicMessageD
 	}
 	else
 	{
-		input::SetIntercepted(true);
-
-		Emu.BlockingCallFromMainThread([=, &result, msg_data = std::move(msg_data), npids = std::move(npids)]() mutable
-		{
-			auto send_dlg = Emu.GetCallbacks().get_sendmessage_dialog();
-			result = send_dlg->Exec(msg_data, npids);
-		});
-
-		input::SetIntercepted(false);
+		sceNp.error("sceNpBasicSendMessageGui: Native UI not available. Cannot show send message dialog (result=%s)", result);
 	}
 
-	s32 callback_result = result == CELL_OK ? 0 : -1;
+	const s32 callback_result = result == CELL_OK ? 0 : -1;
 	s32 event           = 0;
 
 	switch (msg->mainType)
@@ -1614,15 +1606,7 @@ error_code recv_message_gui(ppu_thread& ppu, u16 mainType, u32 recvOptions)
 	}
 	else
 	{
-		input::SetIntercepted(true);
-
-		Emu.BlockingCallFromMainThread([=, &result, &recv_result, &chosen_msg_id]()
-		{
-			auto recv_dlg = Emu.GetCallbacks().get_recvmessage_dialog();
-			result = recv_dlg->Exec(static_cast<SceNpBasicMessageMainType>(mainType), static_cast<SceNpBasicMessageRecvOptions>(recvOptions), recv_result, chosen_msg_id);
-		});
-
-		input::SetIntercepted(false);
+		sceNp.error("recv_message_gui: Native UI not available. Cannot show receive message dialog (result=%s)", result);
 	}
 
 	if (result != CELL_OK)
@@ -3209,6 +3193,24 @@ error_code sceNpFriendlistAbortGui()
 	return CELL_OK;
 }
 
+static error_code complete_lookup_async(s32 transId, error_code result)
+{
+	if (result + 0u == SCE_NP_COMMUNITY_ERROR_INVALID_ID)
+	{
+		return result;
+	}
+
+	if (const auto trans = get_lookup_transaction_context(transId))
+	{
+		std::lock_guard lock(trans->mutex);
+		trans->set_result_and_wake(result);
+		trans->completion_cond.notify_one();
+		return CELL_OK;
+	}
+
+	return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+}
+
 error_code sceNpLookupInit()
 {
 	sceNp.warning("sceNpLookupInit()");
@@ -3267,7 +3269,12 @@ error_code sceNpLookupCreateTitleCtx(vm::cptr<SceNpCommunicationId> communicatio
 		return SCE_NP_COMMUNITY_ERROR_INSUFFICIENT_ARGUMENT;
 	}
 
-	return not_an_error(create_lookup_title_context(communicationId));
+	const s32 id = create_lookup_title_context(communicationId);
+
+	if (id > 0)
+		return not_an_error(id);
+
+	return id;
 }
 
 error_code sceNpLookupDestroyTitleCtx(s32 titleCtxId)
@@ -3303,7 +3310,19 @@ error_code sceNpLookupCreateTransactionCtx(s32 titleCtxId)
 		return SCE_NP_COMMUNITY_ERROR_INVALID_ONLINE_ID;
 	}
 
-	return not_an_error(create_lookup_transaction_context(titleCtxId));
+	auto title_ctx = idm::get_unlocked<lookup_title_ctx>(titleCtxId);
+
+	if (!title_ctx)
+	{
+		return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+	}
+
+	const s32 id = create_lookup_transaction_context(title_ctx);
+
+	if (id > 0)
+		return not_an_error(id);
+
+	return id;
 }
 
 error_code sceNpLookupDestroyTransactionCtx(s32 transId)
@@ -3327,7 +3346,7 @@ error_code sceNpLookupDestroyTransactionCtx(s32 transId)
 
 error_code sceNpLookupSetTimeout(s32 ctxId, usecond_t timeout)
 {
-	sceNp.todo("sceNpLookupSetTimeout(ctxId=%d, timeout=%d)", ctxId, timeout);
+	sceNp.warning("sceNpLookupSetTimeout(ctxId=%d, timeout=%d)", ctxId, timeout);
 
 	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
 
@@ -3336,9 +3355,22 @@ error_code sceNpLookupSetTimeout(s32 ctxId, usecond_t timeout)
 		return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
 	}
 
-	if (timeout < 10000000) // 10 seconds
+	if (timeout < 10'000'000) // 10 seconds
 	{
 		return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
+	}
+
+	if (auto trans = idm::get_unlocked<lookup_transaction_ctx>(ctxId))
+	{
+		trans->timeout = timeout;
+	}
+	else if (auto title_ctx = idm::get_unlocked<lookup_title_ctx>(ctxId))
+	{
+		title_ctx->timeout = timeout;
+	}
+	else
+	{
+		return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
 	}
 
 	return CELL_OK;
@@ -3346,7 +3378,7 @@ error_code sceNpLookupSetTimeout(s32 ctxId, usecond_t timeout)
 
 error_code sceNpLookupAbortTransaction(s32 transId)
 {
-	sceNp.todo("sceNpLookupAbortTransaction(transId=%d)", transId);
+	sceNp.warning("sceNpLookupAbortTransaction(transId=%d)", transId);
 
 	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
 
@@ -3354,13 +3386,21 @@ error_code sceNpLookupAbortTransaction(s32 transId)
 	{
 		return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
 	}
+
+	auto trans = idm::get_unlocked<lookup_transaction_ctx>(transId);
+	if (!trans)
+	{
+		return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+	}
+
+	trans->abort_transaction();
 
 	return CELL_OK;
 }
 
 error_code sceNpLookupWaitAsync(s32 transId, vm::ptr<s32> result)
 {
-	sceNp.todo("sceNpLookupWaitAsync(transId=%d, result=%d)", transId, result);
+	sceNp.warning("sceNpLookupWaitAsync(transId=%d, result=*0x%x)", transId, result);
 
 	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
 
@@ -3368,13 +3408,22 @@ error_code sceNpLookupWaitAsync(s32 transId, vm::ptr<s32> result)
 	{
 		return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
 	}
+
+	const auto trans = get_lookup_transaction_context(transId);
+
+	if (!trans)
+	{
+		return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+	}
+
+	*result = trans->wait_for_completion();
 
 	return CELL_OK;
 }
 
 error_code sceNpLookupPollAsync(s32 transId, vm::ptr<s32> result)
 {
-	sceNp.todo("sceNpLookupPollAsync(transId=%d, result=*0x%x)", transId, result);
+	sceNp.warning("sceNpLookupPollAsync(transId=%d, result=*0x%x)", transId, result);
 
 	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
 
@@ -3383,7 +3432,55 @@ error_code sceNpLookupPollAsync(s32 transId, vm::ptr<s32> result)
 		return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
 	}
 
-	*result = 0;
+	const auto trans = get_lookup_transaction_context(transId);
+
+	if (!trans)
+	{
+		return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+	}
+
+	const auto res = trans->get_transaction_status();
+
+	if (!res)
+	{
+		return not_an_error(1);
+	}
+
+	*result = *res;
+	return CELL_OK;
+}
+
+static error_code lookup_npid(s32 transId, vm::cptr<SceNpOnlineId> onlineId, vm::ptr<SceNpId> npId, vm::ptr<void> /*option*/)
+{
+	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
+
+	if (!nph.is_NP_Lookup_init)
+	{
+		return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
+	}
+
+	if (!onlineId)
+	{
+		return SCE_NP_COMMUNITY_ERROR_INSUFFICIENT_ARGUMENT;
+	}
+
+	const auto trans = get_lookup_transaction_context(transId);
+	if (!trans) // catches 0 value too
+	{
+		return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+	}
+
+	if (nph.get_psn_status() != SCE_NP_MANAGER_STATUS_ONLINE)
+	{
+		return SCE_NP_COMMUNITY_ERROR_INVALID_ONLINE_ID;
+	}
+
+	// Hack - better than nothing for now
+	if (npId)
+	{
+		memset(npId.get_ptr(), 0, sizeof(SceNpId));
+		memcpy(npId->handle.data, onlineId->data, sizeof(npId->handle.data) - 1);
+	}
 
 	return CELL_OK;
 }
@@ -3391,65 +3488,121 @@ error_code sceNpLookupPollAsync(s32 transId, vm::ptr<s32> result)
 error_code sceNpLookupNpId(s32 transId, vm::cptr<SceNpOnlineId> onlineId, vm::ptr<SceNpId> npId, vm::ptr<void> option)
 {
 	sceNp.todo("sceNpLookupNpId(transId=%d, onlineId=*0x%x, npId=*0x%x, option=*0x%x)", transId, onlineId, npId, option);
-
-	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
-
-	if (!nph.is_NP_Lookup_init)
-	{
-		return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
-	}
-
-	if (!onlineId || !npId)
-	{
-		return SCE_NP_COMMUNITY_ERROR_INSUFFICIENT_ARGUMENT;
-	}
-
-	if (option) // option check at least until fw 4.71
-	{
-		return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
-	}
-
-	if (nph.get_psn_status() != SCE_NP_MANAGER_STATUS_ONLINE)
-	{
-		return SCE_NP_COMMUNITY_ERROR_INVALID_ONLINE_ID;
-	}
-
-	// Hack - better than nothing for now
-	memset(npId.get_ptr(), 0, sizeof(SceNpId));
-	memcpy(npId->handle.data, onlineId->data, sizeof(npId->handle.data) - 1);
-
-	return CELL_OK;
+	return lookup_npid(transId, onlineId, npId, option);
 }
 
 error_code sceNpLookupNpIdAsync(s32 transId, vm::cptr<SceNpOnlineId> onlineId, vm::ptr<SceNpId> npId, s32 prio, vm::ptr<void> option)
 {
 	sceNp.todo("sceNpLookupNpIdAsync(transId=%d, onlineId=*0x%x, npId=*0x%x, prio=%d, option=*0x%x)", transId, onlineId, npId, prio, option);
 
+	if (const error_code res = lookup_npid(transId, onlineId, npId, option); res != CELL_OK)
+		return res;
+
+	return complete_lookup_async(transId, CELL_OK);
+}
+
+static error_code lookup_user_profile(s32 transId, s32 avatarSizeType, vm::cptr<SceNpId> npId, vm::ptr<SceNpUserInfo> userInfo, vm::ptr<SceNpAboutMe> aboutMe,
+	vm::ptr<SceNpMyLanguages> languages, vm::ptr<SceNpCountryCode> countryCode, u8* avatar_data, u32 avatar_max_size, be_t<u32>* avatar_size)
+{
 	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
 
-	if (!nph.is_NP_Lookup_init)
+	if (!get_lookup_transaction_context(transId))
 	{
-		return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
+		return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
 	}
 
-	if (!onlineId || !npId)
+	if (!np::avatar::get_dimension(avatarSizeType))
 	{
-		return SCE_NP_COMMUNITY_ERROR_INSUFFICIENT_ARGUMENT;
+		return SCE_NP_COMMUNITY_ERROR_INVALID_TYPE;
 	}
 
-	if (option) // option check at least until fw 4.71
+	const bool is_self = np::is_same_npid(*npId, nph.get_npid());
+
+	if (avatar_data)
 	{
-		return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
+		const std::vector<u8> image = is_self ? np::avatar::get_user_image(Emu.GetUsr(), avatarSizeType) : np::avatar::get_default_image({}, avatarSizeType);
+
+		if (image.empty())
+		{
+			return SCE_NP_COMMUNITY_ERROR_BAD_RESPONSE;
+		}
+
+		if (image.size() > avatar_max_size)
+		{
+			sceNp.error("lookup_user_profile: avatar image does not fit into the buffer (size=%d, max_size=%d)", image.size(), avatar_max_size);
+			return SCE_NP_COMMUNITY_ERROR_INSUFFICIENT_BUFFER;
+		}
+
+		std::memcpy(avatar_data, image.data(), image.size());
+
+		if (avatar_size)
+		{
+			*avatar_size = ::size32(image);
+		}
 	}
 
-	if (nph.get_psn_status() != SCE_NP_MANAGER_STATUS_ONLINE)
+	if (userInfo)
 	{
-		return SCE_NP_COMMUNITY_ERROR_INVALID_ONLINE_ID;
+		std::memset(userInfo.get_ptr(), 0, sizeof(SceNpUserInfo));
+		userInfo->userId = *npId;
+
+		if (is_self)
+		{
+			userInfo->name = nph.get_online_name();
+			userInfo->icon = nph.get_avatar_url();
+		}
+		else
+		{
+			np::string_to_online_name(std::string_view(npId->handle.data, ::strnlen(npId->handle.data, sizeof(npId->handle.data))), userInfo->name);
+			np::string_to_avatar_url("https://rpcs3.net/cdn/netplay/DefaultAvatar.png", userInfo->icon);
+		}
 	}
 
-	// Hack - better than nothing for now
-	memset(npId.get_ptr(), 0, sizeof(SceNpId));
-	memcpy(npId->handle.data, onlineId->data, sizeof(npId->handle.data) - 1);
+	if (aboutMe)
+	{
+		std::memset(aboutMe.get_ptr(), 0, sizeof(SceNpAboutMe));
+	}
+
+	if (languages)
+	{
+		std::memset(languages.get_ptr(), 0, sizeof(SceNpMyLanguages));
+		languages->language1 = g_cfg.sys.language;
+		languages->language2 = g_cfg.sys.language != CELL_SYSUTIL_LANG_ENGLISH_US ? CELL_SYSUTIL_LANG_ENGLISH_US : -1;
+		languages->language3 = -1;
+	}
+
+	if (countryCode)
+	{
+		const std::string ccode = g_cfg.net.country.to_string();
+		std::memset(countryCode.get_ptr(), 0, sizeof(SceNpCountryCode));
+		std::memcpy(countryCode->data, ccode.data(), std::min(ccode.size(), sizeof(SceNpCountryCode::data)));
+	}
+
+	return CELL_OK;
+}
+
+static error_code lookup_avatar_image(s32 transId, vm::ptr<SceNpAvatarUrl> avatarUrl, vm::ptr<SceNpAvatarImage> avatarImage)
+{
+	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
+
+	if (!get_lookup_transaction_context(transId))
+	{
+		return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+	}
+
+	const SceNpAvatarUrl& own_url = nph.get_avatar_url();
+	const bool is_self = own_url.data[0] && std::strncmp(avatarUrl->data, own_url.data, sizeof(own_url.data)) == 0;
+
+	const std::vector<u8> image = is_self ? np::avatar::get_user_image(Emu.GetUsr(), SCE_NP_AVATAR_SIZE_LARGE) : np::avatar::get_default_image({}, SCE_NP_AVATAR_SIZE_LARGE);
+
+	if (image.empty() || image.size() > sizeof(SceNpAvatarImage::data))
+	{
+		return SCE_NP_COMMUNITY_ERROR_BAD_RESPONSE;
+	}
+
+	std::memset(avatarImage.get_ptr(), 0, sizeof(SceNpAvatarImage));
+	std::memcpy(avatarImage->data, image.data(), image.size());
+	avatarImage->size = ::size32(image);
 
 	return CELL_OK;
 }
@@ -3457,7 +3610,7 @@ error_code sceNpLookupNpIdAsync(s32 transId, vm::cptr<SceNpOnlineId> onlineId, v
 error_code sceNpLookupUserProfile(s32 transId, vm::cptr<SceNpId> npId, vm::ptr<SceNpUserInfo> userInfo, vm::ptr<SceNpAboutMe> aboutMe, vm::ptr<SceNpMyLanguages> languages,
     vm::ptr<SceNpCountryCode> countryCode, vm::ptr<SceNpAvatarImage> avatarImage, vm::ptr<void> option)
 {
-	sceNp.todo("sceNpLookupUserProfile(transId=%d, npId=*0x%x, userInfo=*0x%x, aboutMe=*0x%x, languages=*0x%x, countryCode=*0x%x, avatarImage=*0x%x, option=*0x%x)", transId, npId, userInfo, aboutMe,
+	sceNp.warning("sceNpLookupUserProfile(transId=%d, npId=*0x%x, userInfo=*0x%x, aboutMe=*0x%x, languages=*0x%x, countryCode=*0x%x, avatarImage=*0x%x, option=*0x%x)", transId, npId, userInfo, aboutMe,
 	    languages, countryCode, avatarImage, option);
 
 	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
@@ -3482,13 +3635,14 @@ error_code sceNpLookupUserProfile(s32 transId, vm::cptr<SceNpId> npId, vm::ptr<S
 		return SCE_NP_COMMUNITY_ERROR_INVALID_ONLINE_ID;
 	}
 
-	return CELL_OK;
+	return lookup_user_profile(transId, SCE_NP_AVATAR_SIZE_LARGE, npId, userInfo, aboutMe, languages, countryCode,
+		avatarImage ? avatarImage->data : nullptr, sizeof(SceNpAvatarImage::data), avatarImage ? &avatarImage->size : nullptr);
 }
 
 error_code sceNpLookupUserProfileAsync(s32 transId, vm::cptr<SceNpId> npId, vm::ptr<SceNpUserInfo> userInfo, vm::ptr<SceNpAboutMe> aboutMe, vm::ptr<SceNpMyLanguages> languages,
     vm::ptr<SceNpCountryCode> countryCode, vm::ptr<SceNpAvatarImage> avatarImage, s32 prio, vm::ptr<void> option)
 {
-	sceNp.todo("sceNpLookupUserProfileAsync(transId=%d, npId=*0x%x, userInfo=*0x%x, aboutMe=*0x%x, languages=*0x%x, countryCode=*0x%x, avatarImage=*0x%x, prio=%d, option=*0x%x)", transId, npId, userInfo,
+	sceNp.warning("sceNpLookupUserProfileAsync(transId=%d, npId=*0x%x, userInfo=*0x%x, aboutMe=*0x%x, languages=*0x%x, countryCode=*0x%x, avatarImage=*0x%x, prio=%d, option=*0x%x)", transId, npId, userInfo,
 	    aboutMe, languages, countryCode, avatarImage, prio, option);
 
 	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
@@ -3513,13 +3667,14 @@ error_code sceNpLookupUserProfileAsync(s32 transId, vm::cptr<SceNpId> npId, vm::
 		return SCE_NP_COMMUNITY_ERROR_INVALID_ONLINE_ID;
 	}
 
-	return CELL_OK;
+	return complete_lookup_async(transId, lookup_user_profile(transId, SCE_NP_AVATAR_SIZE_LARGE, npId, userInfo, aboutMe, languages, countryCode,
+		avatarImage ? avatarImage->data : nullptr, sizeof(SceNpAvatarImage::data), avatarImage ? &avatarImage->size : nullptr));
 }
 
 error_code sceNpLookupUserProfileWithAvatarSize(s32 transId, s32 avatarSizeType, vm::cptr<SceNpId> npId, vm::ptr<SceNpUserInfo> userInfo, vm::ptr<SceNpAboutMe> aboutMe,
     vm::ptr<SceNpMyLanguages> languages, vm::ptr<SceNpCountryCode> countryCode, vm::ptr<void> avatarImageData, u32 avatarImageDataMaxSize, vm::ptr<u32> avatarImageDataSize, vm::ptr<void> option)
 {
-	sceNp.todo("sceNpLookupUserProfileWithAvatarSize(transId=%d, avatarSizeType=%d, npId=*0x%x, userInfo=*0x%x, aboutMe=*0x%x, languages=*0x%x, countryCode=*0x%x, avatarImageData=*0x%x, "
+	sceNp.warning("sceNpLookupUserProfileWithAvatarSize(transId=%d, avatarSizeType=%d, npId=*0x%x, userInfo=*0x%x, aboutMe=*0x%x, languages=*0x%x, countryCode=*0x%x, avatarImageData=*0x%x, "
 	           "avatarImageDataMaxSize=%d, avatarImageDataSize=*0x%x, option=*0x%x)",
 	    transId, avatarSizeType, npId, userInfo, aboutMe, languages, countryCode, avatarImageData, avatarImageDataMaxSize, avatarImageDataSize, option);
 
@@ -3545,14 +3700,14 @@ error_code sceNpLookupUserProfileWithAvatarSize(s32 transId, s32 avatarSizeType,
 		return SCE_NP_COMMUNITY_ERROR_INVALID_ONLINE_ID;
 	}
 
-	return CELL_OK;
+	return lookup_user_profile(transId, avatarSizeType, npId, userInfo, aboutMe, languages, countryCode, avatarImageData ? static_cast<u8*>(avatarImageData.get_ptr()) : nullptr, avatarImageDataMaxSize, avatarImageDataSize ? avatarImageDataSize.get_ptr() : nullptr);
 }
 
 error_code sceNpLookupUserProfileWithAvatarSizeAsync(s32 transId, s32 avatarSizeType, vm::cptr<SceNpId> npId, vm::ptr<SceNpUserInfo> userInfo, vm::ptr<SceNpAboutMe> aboutMe,
     vm::ptr<SceNpMyLanguages> languages, vm::ptr<SceNpCountryCode> countryCode, vm::ptr<void> avatarImageData, u32 avatarImageDataMaxSize, vm::ptr<u32> avatarImageDataSize, s32 prio,
     vm::ptr<void> option)
 {
-	sceNp.todo("sceNpLookupUserProfileWithAvatarSizeAsync(transId=%d, avatarSizeType=%d, npId=*0x%x, userInfo=*0x%x, aboutMe=*0x%x, languages=*0x%x, countryCode=*0x%x, avatarImageData=*0x%x, "
+	sceNp.warning("sceNpLookupUserProfileWithAvatarSizeAsync(transId=%d, avatarSizeType=%d, npId=*0x%x, userInfo=*0x%x, aboutMe=*0x%x, languages=*0x%x, countryCode=*0x%x, avatarImageData=*0x%x, "
 	           "avatarImageDataMaxSize=%d, avatarImageDataSize=*0x%x, prio=%d, option=*0x%x)",
 	    transId, avatarSizeType, npId, userInfo, aboutMe, languages, countryCode, avatarImageData, avatarImageDataMaxSize, avatarImageDataSize, prio, option);
 
@@ -3578,12 +3733,12 @@ error_code sceNpLookupUserProfileWithAvatarSizeAsync(s32 transId, s32 avatarSize
 		return SCE_NP_COMMUNITY_ERROR_INVALID_ONLINE_ID;
 	}
 
-	return CELL_OK;
+	return complete_lookup_async(transId, lookup_user_profile(transId, avatarSizeType, npId, userInfo, aboutMe, languages, countryCode, avatarImageData ? static_cast<u8*>(avatarImageData.get_ptr()) : nullptr, avatarImageDataMaxSize, avatarImageDataSize ? avatarImageDataSize.get_ptr() : nullptr));
 }
 
 error_code sceNpLookupAvatarImage(s32 transId, vm::ptr<SceNpAvatarUrl> avatarUrl, vm::ptr<SceNpAvatarImage> avatarImage, vm::ptr<void> option)
 {
-	sceNp.todo("sceNpLookupAvatarImage(transId=%d, avatarUrl=*0x%x, avatarImage=*0x%x, option=*0x%x)", transId, avatarUrl, avatarImage, option);
+	sceNp.warning("sceNpLookupAvatarImage(transId=%d, avatarUrl=*0x%x, avatarImage=*0x%x, option=*0x%x)", transId, avatarUrl, avatarImage, option);
 
 	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
 
@@ -3607,12 +3762,12 @@ error_code sceNpLookupAvatarImage(s32 transId, vm::ptr<SceNpAvatarUrl> avatarUrl
 		return SCE_NP_COMMUNITY_ERROR_INVALID_ONLINE_ID;
 	}
 
-	return CELL_OK;
+	return lookup_avatar_image(transId, avatarUrl, avatarImage);
 }
 
 error_code sceNpLookupAvatarImageAsync(s32 transId, vm::ptr<SceNpAvatarUrl> avatarUrl, vm::ptr<SceNpAvatarImage> avatarImage, s32 prio, vm::ptr<void> option)
 {
-	sceNp.todo("sceNpLookupAvatarImageAsync(transId=%d, avatarUrl=*0x%x, avatarImage=*0x%x, prio=%d, option=*0x%x)", transId, avatarUrl, avatarImage, prio, option);
+	sceNp.warning("sceNpLookupAvatarImageAsync(transId=%d, avatarUrl=*0x%x, avatarImage=*0x%x, prio=%d, option=*0x%x)", transId, avatarUrl, avatarImage, prio, option);
 
 	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
 
@@ -3636,7 +3791,7 @@ error_code sceNpLookupAvatarImageAsync(s32 transId, vm::ptr<SceNpAvatarUrl> avat
 		return SCE_NP_COMMUNITY_ERROR_INVALID_ONLINE_ID;
 	}
 
-	return CELL_OK;
+	return complete_lookup_async(transId, lookup_avatar_image(transId, avatarUrl, avatarImage));
 }
 
 error_code sceNpLookupTitleStorage()
@@ -3667,9 +3822,12 @@ error_code sceNpLookupTitleStorageAsync()
 	return CELL_OK;
 }
 
-error_code sceNpLookupTitleSmallStorage(s32 transId, vm::ptr<void> data, u32 maxSize, vm::ptr<u32> contentLength, vm::ptr<void> option)
+error_code scenp_lookup_title_small_storage(s32 transId, vm::ptr<void> data, u32 maxSize, vm::ptr<u32> contentLength, vm::ptr<void> option, bool async)
 {
-	sceNp.todo("sceNpLookupTitleSmallStorage(transId=%d, data=*0x%x, maxSize=%d, contentLength=*0x%x, option=*0x%x)", transId, data, maxSize, contentLength, option);
+	if (maxSize > 0x10000)
+	{
+		return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
+	}
 
 	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
 
@@ -3678,7 +3836,7 @@ error_code sceNpLookupTitleSmallStorage(s32 transId, vm::ptr<void> data, u32 max
 		return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
 	}
 
-	if (!data)
+	if (!data || !contentLength)
 	{
 		return SCE_NP_COMMUNITY_ERROR_INSUFFICIENT_ARGUMENT;
 	}
@@ -3688,55 +3846,33 @@ error_code sceNpLookupTitleSmallStorage(s32 transId, vm::ptr<void> data, u32 max
 		return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
 	}
 
-	//if (something > maxSize)
-	//{
-	//	return SCE_NP_COMMUNITY_ERROR_BODY_TOO_LARGE;
-	//}
-
 	if (nph.get_psn_status() != SCE_NP_MANAGER_STATUS_ONLINE)
 	{
 		return SCE_NP_COMMUNITY_ERROR_INVALID_ONLINE_ID;
 	}
+
+	auto trans_ctx = idm::get_unlocked<lookup_transaction_ctx>(transId);
+
+	if (!trans_ctx)
+	{
+		return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
+	}
+
+	nph.lookup_get_tss(trans_ctx, data, maxSize, contentLength, async);
 
 	return CELL_OK;
 }
 
+error_code sceNpLookupTitleSmallStorage(s32 transId, vm::ptr<void> data, u32 maxSize, vm::ptr<u32> contentLength, vm::ptr<void> option)
+{
+	sceNp.warning("sceNpLookupTitleSmallStorage(transId=%d, data=*0x%x, maxSize=%d, contentLength=*0x%x, option=*0x%x)", transId, data, maxSize, contentLength, option);
+	return scenp_lookup_title_small_storage(transId, data, maxSize, contentLength, option, false);
+}
+
 error_code sceNpLookupTitleSmallStorageAsync(s32 transId, vm::ptr<void> data, u32 maxSize, vm::ptr<u32> contentLength, s32 prio, vm::ptr<void> option)
 {
-	sceNp.todo("sceNpLookupTitleSmallStorageAsync(transId=%d, data=*0x%x, maxSize=%d, contentLength=*0x%x, prio=%d, option=*0x%x)", transId, data, maxSize, contentLength, prio, option);
-
-	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
-
-	if (!nph.is_NP_Lookup_init)
-	{
-		return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
-	}
-
-	if (!data)
-	{
-		return SCE_NP_COMMUNITY_ERROR_INSUFFICIENT_ARGUMENT;
-	}
-
-	if (option) // option check at least until fw 4.71
-	{
-		return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
-	}
-
-	//if (something > maxSize)
-	//{
-	//	return SCE_NP_COMMUNITY_ERROR_BODY_TOO_LARGE;
-	//}
-
-	if (nph.get_psn_status() != SCE_NP_MANAGER_STATUS_ONLINE)
-	{
-		return SCE_NP_COMMUNITY_ERROR_INVALID_ONLINE_ID;
-	}
-
-	// TSS are game specific data we don't have access to, set buf to 0, return size 0
-	std::memset(data.get_ptr(), 0, maxSize);
-	*contentLength = 0;
-
-	return CELL_OK;
+	sceNp.warning("sceNpLookupTitleSmallStorageAsync(transId=%d, data=*0x%x, maxSize=%d, contentLength=*0x%x, prio=%d, option=*0x%x)", transId, data, maxSize, contentLength, prio, option);
+	return scenp_lookup_title_small_storage(transId, data, maxSize, contentLength, option, true);
 }
 
 error_code sceNpManagerRegisterCallback(vm::ptr<SceNpManagerCallback> callback, vm::ptr<void> arg)
@@ -4187,6 +4323,16 @@ error_code sceNpManagerRequestTicket(vm::cptr<SceNpId> npId, vm::cptr<char> serv
 		return SCE_NP_ERROR_INVALID_STATE;
 	}
 
+	// Commerce2: Intercept ticket request to handle entitlement consumption locally.
+	// Actual ticket request must still be sent after if successful.
+	if (entitlementId && consumedCount != 0)
+	{
+		auto ret = nph.consume_entitlement(serviceId.get_ptr(), entitlementId.get_ptr(), consumedCount);
+
+		if (ret != CELL_OK)
+			return ret;
+	}
+
 	nph.req_ticket(0x00020001, npId.get_ptr(), serviceId.get_ptr(), static_cast<const u8*>(cookie.get_ptr()), cookieSize, entitlementId.get_ptr(), consumedCount);
 
 	return CELL_OK;
@@ -4218,6 +4364,16 @@ error_code sceNpManagerRequestTicket2(vm::cptr<SceNpId> npId, vm::cptr<SceNpTick
 	if (nph.get_psn_status() != SCE_NP_MANAGER_STATUS_LOGGING_IN && nph.get_psn_status() != SCE_NP_MANAGER_STATUS_ONLINE)
 	{
 		return SCE_NP_ERROR_INVALID_STATE;
+	}
+
+	// Commerce2: Intercept ticket request to handle entitlement consumption locally.
+	// Actual ticket request must still be sent after if successful.
+	if (entitlementId && consumedCount != 0)
+	{
+		auto ret = nph.consume_entitlement(serviceId.get_ptr(), entitlementId.get_ptr(), consumedCount);
+
+		if (ret != CELL_OK)
+			return ret;
 	}
 
 	nph.req_ticket(0x00020001, npId.get_ptr(), serviceId.get_ptr(), static_cast<const u8*>(cookie.get_ptr()), cookieSize, entitlementId.get_ptr(), consumedCount);
@@ -4289,7 +4445,7 @@ error_code sceNpManagerGetTicketParam(s32 paramId, vm::ptr<SceNpTicketParam> par
 
 error_code sceNpManagerGetEntitlementIdList(vm::ptr<SceNpEntitlementId> entIdList, u32 entIdListNum)
 {
-	sceNp.todo("sceNpManagerGetEntitlementIdList(entIdList=*0x%x, entIdListNum=%d)", entIdList, entIdListNum);
+	sceNp.warning("sceNpManagerGetEntitlementIdList(entIdList=*0x%x, entIdListNum=%d)", entIdList, entIdListNum);
 
 	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
 
@@ -4298,12 +4454,18 @@ error_code sceNpManagerGetEntitlementIdList(vm::ptr<SceNpEntitlementId> entIdLis
 		return SCE_NP_ERROR_NOT_INITIALIZED;
 	}
 
-	return not_an_error(0);
+	// TODO - Do we need to check expiry?
+	if (false)
+	{
+		return SCE_NP_ERROR_EXPIRED_TICKET;
+	}
+
+	return nph.get_entitlement_id_list(entIdList, entIdListNum);
 }
 
 error_code sceNpManagerGetEntitlementById(vm::cptr<char> entId, vm::ptr<SceNpEntitlement> ent)
 {
-	sceNp.todo("sceNpManagerGetEntitlementById(entId=%s, ent=*0x%x)", entId, ent);
+	sceNp.notice("sceNpManagerGetEntitlementById(entId=%s, ent=*0x%x)", entId, ent);
 
 	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
 
@@ -4317,7 +4479,7 @@ error_code sceNpManagerGetEntitlementById(vm::cptr<char> entId, vm::ptr<SceNpEnt
 		return SCE_NP_ERROR_INVALID_ARGUMENT;
 	}
 
-	return SCE_NP_ERROR_ID_NOT_FOUND;
+	return nph.get_entitlement(entId.get_ptr(), ent);
 }
 
 error_code sceNpManagerGetSigninId(vm::ptr<void> signInId)
@@ -6800,6 +6962,11 @@ error_code sceNpSignalingActivateConnection(u32 ctx_id, vm::ptr<SceNpId> npId, v
 		return SCE_NP_SIGNALING_ERROR_NOT_INITIALIZED;
 	}
 
+	if (!get_signaling_context(ctx_id))
+	{
+		return SCE_NP_SIGNALING_ERROR_CTX_NOT_FOUND;
+	}
+
 	if (!npId || !conn_id)
 	{
 		return SCE_NP_SIGNALING_ERROR_INVALID_ARGUMENT;
@@ -7346,8 +7513,154 @@ DECLARE(ppu_module_manager::sceNpBasicLimited)
 	ppu_module_manager::register_static_function<&sceNpBasicLimited_0xEB42E2E6>("sceNpBasicLimited", ppu_select_name("sceNpBasicLimited", "sceNpBasicLimited_0xEB42E2E6"), BIND_FUNC_WITH_BLR(sceNpBasicLimited_0xEB42E2E6, "sceNpBasicLimited"), 0xEB42E2E6);
 });
 
+s32 sceNp_417A40E5()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNp_A41DDED6()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpInstallerExecDownload()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpInstallerExecVideoDownload()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpInstallerGetFacebookParam()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpInstallerGetFacebookParam2()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpInstallerGetGuestSignIn()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpInstallerGetNpEnv()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpInstallerInit()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpInstallerPreOrder()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpInstallerTellFriend()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpInstallerTerm()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpInstaller_00826A2C()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpInstaller_08286290()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpInstaller_0D09EEE5()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpInstaller_5BCAA091()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpInstaller_779A92E8()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpInstaller_C76449A4()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpManagerGetPassword()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
+s32 sceNpManagerSignout()
+{
+	UNIMPLEMENTED_FUNC(sceNp);
+	return CELL_OK;
+}
+
 DECLARE(ppu_module_manager::sceNp)
 ("sceNp", []() {
+	static ppu_static_module sceNpInstaller("sceNpInstaller", []()
+	{
+		REG_FUNC(sceNpInstaller, sceNpInstallerExecDownload);
+		REG_FUNC(sceNpInstaller, sceNpInstallerExecVideoDownload);
+		REG_FUNC(sceNpInstaller, sceNpInstallerGetFacebookParam);
+		REG_FUNC(sceNpInstaller, sceNpInstallerGetFacebookParam2);
+		REG_FUNC(sceNpInstaller, sceNpInstallerGetGuestSignIn);
+		REG_FUNC(sceNpInstaller, sceNpInstallerGetNpEnv);
+		REG_FUNC(sceNpInstaller, sceNpInstallerInit);
+		REG_FUNC(sceNpInstaller, sceNpInstallerPreOrder);
+		REG_FUNC(sceNpInstaller, sceNpInstallerTellFriend);
+		REG_FUNC(sceNpInstaller, sceNpInstallerTerm);
+		REG_FNID(sceNpInstaller, 0x00826A2C, sceNpInstaller_00826A2C);
+		REG_FNID(sceNpInstaller, 0x08286290, sceNpInstaller_08286290);
+		REG_FNID(sceNpInstaller, 0x0D09EEE5, sceNpInstaller_0D09EEE5);
+		REG_FNID(sceNpInstaller, 0x5BCAA091, sceNpInstaller_5BCAA091);
+		REG_FNID(sceNpInstaller, 0x779A92E8, sceNpInstaller_779A92E8);
+		REG_FNID(sceNpInstaller, 0xC76449A4, sceNpInstaller_C76449A4);
+	});
+
+	static ppu_static_module sceNpManagerInt("sceNpManagerInt", []()
+	{
+		REG_FUNC(sceNpManagerInt, sceNpManagerGetPassword);
+		REG_FUNC(sceNpManagerInt, sceNpManagerSignout);
+	});
+
 	REG_FUNC(sceNp, sceNpInit);
 	REG_FUNC(sceNp, sceNpTerm);
 	REG_FUNC(sceNp, sceNpDrmIsAvailable);
@@ -7587,4 +7900,6 @@ DECLARE(ppu_module_manager::sceNp)
 	REG_FUNC(sceNp, _Z31_sce_np_sysutil_send_packet_subiRN4cxml8DocumentE);
 	REG_FUNC(sceNp, _Z37sce_np_matching_set_matching2_runningb);
 	REG_FUNC(sceNp, _Z32_sce_np_sysutil_cxml_prepare_docPN16sysutil_cxmlutil11FixedMemoryERN4cxml8DocumentEPKcRNS2_7ElementES6_i);
+	REG_FNID(sceNp, 0x417A40E5, sceNp_417A40E5);
+	REG_FNID(sceNp, 0xA41DDED6, sceNp_A41DDED6);
 });

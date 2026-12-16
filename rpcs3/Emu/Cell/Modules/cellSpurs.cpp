@@ -1994,6 +1994,8 @@ s32 cellSpursGetInfo(vm::ptr<CellSpurs> spurs, vm::ptr<CellSpursInfo> info)
 	info->traceMode = trace_addr & 3;
 
 	const u8 name_size = spurs->prefixSize;
+	ensure(name_size <= sizeof(spurs->prefix));
+	ensure(name_size < sizeof(info->namePrefix));
 	std::memcpy(&info->namePrefix, spurs->prefix, name_size);
 	info->namePrefix[name_size] = '\0';
 	info->namePrefixLength = name_size;
@@ -2483,6 +2485,9 @@ s32 _spurs::add_workload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32>
 
 	u32 res_wkl;
 	const auto wkl = &spurs->wklInfo(wnum);
+
+	ppu.state += cpu_flag::wait;
+
 	vm::reservation_op(ppu, vm::unsafe_ptr_cast<spurs_wkl_state_op>(spurs.ptr(&CellSpurs::wklState1)), [&](spurs_wkl_state_op& op)
 	{
 		const u32 mask = op.wklMskB & ~(0x80000000u >> wnum);
@@ -2566,6 +2571,8 @@ s32 cellSpursShutdownWorkload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 wid
 
 	if (spurs->exception)
 		return CELL_SPURS_POLICY_MODULE_ERROR_STAT;
+
+	ppu.state += cpu_flag::wait;
 
 	bool send_event;
 	s32 rc, old_state;
@@ -3094,6 +3101,8 @@ s32 _cellSpursWorkloadFlagReceiver(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u3
 
 	s32 res = CELL_OK;
 
+	ppu.state += cpu_flag::wait;
+
 	vm::reservation_op(ppu, vm::unsafe_ptr_cast<wklFlagOp>(spurs), [&](wklFlagOp& val)
 	{
 		if (is_set)
@@ -3342,6 +3351,8 @@ s32 cellSpursEventFlagSet(ppu_thread& ppu, vm::ptr<CellSpursEventFlag> eventFlag
 	u16  pendingRecv;
 	u16  pendingRecvTaskEvents[16];
 
+	ppu.state += cpu_flag::wait;
+
 	vm::reservation_op(ppu, vm::unsafe_ptr_cast<CellSpursEventFlag_x00>(eventFlag), [bits, &send, &ppuWaitSlot, &ppuEvents, &pendingRecv, &pendingRecvTaskEvents](CellSpursEventFlag_x00& eventFlag)
 	{
 		send        = false;
@@ -3406,6 +3417,8 @@ s32 cellSpursEventFlagSet(ppu_thread& ppu, vm::ptr<CellSpursEventFlag> eventFlag
 
 		//eventFlagControl = ((u64)events << 48) | ((u64)spuTaskPendingRecv << 32) | ((u64)ppuWaitMask << 16) | ((u64)ppuWaitSlotAndMode << 8) | (u64)ppuPendingRecv;
 	});
+
+	static_cast<void>(ppu.test_stopped());
 
 	if (send)
 	{
@@ -4257,6 +4270,8 @@ s32 _cellSpursSendSignal(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset, u32
 
 	int signal;
 
+	ppu.state += cpu_flag::wait;
+
 	vm::reservation_op(ppu, vm::unsafe_ptr_cast<spurs_taskset_signal_op>(taskset), [&](spurs_taskset_signal_op& op)
 	{
 		const u32 signalled = op.signalled[taskId / 32];
@@ -4291,6 +4306,8 @@ s32 _cellSpursSendSignal(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset, u32
 	case 1:
 	{
 		auto spurs = +taskset->spurs;
+
+		static_cast<void>(ppu.test_stopped());
 
 		ppu_execute<&cellSpursSendWorkloadSignal>(ppu, spurs, +taskset->wid);
 		auto rc = ppu_execute<&cellSpursWakeUp>(ppu, spurs);
@@ -5146,6 +5163,8 @@ s32 cellSpursJobGuardNotify(ppu_thread& ppu, vm::ptr<CellSpursJobGuard> jobGuard
 	u32 allow_jobchain_run = 0; // Affects cellSpursJobChainRun execution
 	u32 old = 0;
 
+	ppu.state += cpu_flag::wait;
+
 	const bool ok = vm::reservation_op(ppu, vm::unsafe_ptr_cast<CellSpursJobGuard_x00>(jobGuard), [&](CellSpursJobGuard_x00& jg)
 	{
 		allow_jobchain_run = jg.zero;
@@ -5169,6 +5188,8 @@ s32 cellSpursJobGuardNotify(ppu_thread& ppu, vm::ptr<CellSpursJobGuard> jobGuard
 	{
 		return CELL_OK;
 	}
+
+	static_cast<void>(ppu.test_stopped());
 
 	auto jobChain = +jobGuard->jobChain;
 
@@ -5310,6 +5331,8 @@ s32 cellSpursAddUrgentCommand(ppu_thread& ppu, vm::ptr<CellSpursJobChain> jobCha
 
 	s32 result = CELL_OK;
 
+	ppu.state += cpu_flag::wait;
+
 	vm::reservation_op(ppu, vm::unsafe_ptr_cast<CellSpursJobChain_x00>(jobChain), [&](CellSpursJobChain_x00& jch)
 	{
 		for (auto& cmd : jch.urgentCmds)
@@ -5386,6 +5409,54 @@ s32 _cellSpursSemaphoreInitialize()
 }
 
 s32 cellSpursSemaphoreGetTasksetAddress()
+{
+	UNIMPLEMENTED_FUNC(cellSpurs);
+	return CELL_OK;
+}
+
+s32 cellSpurs_5C3A614C()
+{
+	UNIMPLEMENTED_FUNC(cellSpurs);
+	return CELL_OK;
+}
+
+s32 cellSpurs_7025A5EC()
+{
+	UNIMPLEMENTED_FUNC(cellSpurs);
+	return CELL_OK;
+}
+
+s32 cellSpurs_B55782F9()
+{
+	UNIMPLEMENTED_FUNC(cellSpurs);
+	return CELL_OK;
+}
+
+s32 cellSpurs_BAC24478()
+{
+	UNIMPLEMENTED_FUNC(cellSpurs);
+	return CELL_OK;
+}
+
+s32 cellSpurs_BDCB78A5()
+{
+	UNIMPLEMENTED_FUNC(cellSpurs);
+	return CELL_OK;
+}
+
+s32 cellSpurs_D9A9C592()
+{
+	UNIMPLEMENTED_FUNC(cellSpurs);
+	return CELL_OK;
+}
+
+s32 cellSpurs_E279681F()
+{
+	UNIMPLEMENTED_FUNC(cellSpurs);
+	return CELL_OK;
+}
+
+s32 cellSpurs_F1BF099F()
 {
 	UNIMPLEMENTED_FUNC(cellSpurs);
 	return CELL_OK;
@@ -5554,6 +5625,14 @@ DECLARE(ppu_module_manager::cellSpurs)("cellSpurs", [](ppu_static_module* _this)
 	REG_FUNC(cellSpurs, cellSpursTraceStart);
 	REG_FUNC(cellSpurs, cellSpursTraceStop);
 	REG_FUNC(cellSpurs, cellSpursTraceFinalize);
+	REG_FNID(cellSpurs, 0x5C3A614C, cellSpurs_5C3A614C);
+	REG_FNID(cellSpurs, 0x7025A5EC, cellSpurs_7025A5EC);
+	REG_FNID(cellSpurs, 0xB55782F9, cellSpurs_B55782F9);
+	REG_FNID(cellSpurs, 0xBAC24478, cellSpurs_BAC24478);
+	REG_FNID(cellSpurs, 0xBDCB78A5, cellSpurs_BDCB78A5);
+	REG_FNID(cellSpurs, 0xD9A9C592, cellSpurs_D9A9C592);
+	REG_FNID(cellSpurs, 0xE279681F, cellSpurs_E279681F);
+	REG_FNID(cellSpurs, 0xF1BF099F, cellSpurs_F1BF099F);
 
 	_this->add_init_func([](ppu_static_module*)
 	{

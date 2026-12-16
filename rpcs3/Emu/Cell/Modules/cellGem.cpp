@@ -109,6 +109,30 @@ static u32 pad_num(u32 gem_num)
 	return (CELL_PAD_MAX_PORT_NUM - 1) - gem_num;
 }
 
+// The pad handler of the PS Move controllers (only for move_handler::real and move_handler::openxr)
+static pad_handler get_move_pad_handler()
+{
+#ifdef HAVE_OPENXR
+	if (g_cfg.io.move == move_handler::openxr)
+	{
+		return pad_handler::openxr;
+	}
+#endif
+	return pad_handler::move;
+}
+
+// OpenXR controllers are mapped like real PS Move controllers
+static bool is_real_move_handler()
+{
+#ifdef HAVE_OPENXR
+	if (g_cfg.io.move == move_handler::openxr)
+	{
+		return true;
+	}
+#endif
+	return g_cfg.io.move == move_handler::real;
+}
+
 // **********************
 // * HLE helper structs *
 // **********************
@@ -314,6 +338,9 @@ public:
 		{
 		case move_handler::real:
 		case move_handler::fake:
+#ifdef HAVE_OPENXR
+		case move_handler::openxr:
+#endif
 		{
 			std::lock_guard lock(pad::g_pad_mutex);
 			const auto handler = pad::get_pad_thread(true);
@@ -323,9 +350,9 @@ public:
 			{
 				const auto& pad = ::at32(handler->GetPads(), pad_num(i));
 				const bool connected = pad && pad->is_connected() && !pad->is_copilot() && i < attribute.max_connect;
-				const bool is_real_move = g_cfg.io.move != move_handler::real || pad->m_pad_handler == pad_handler::move;
+				const bool is_move = g_cfg.io.move == move_handler::fake || (pad && pad->m_pad_handler == get_move_pad_handler());
 
-				update_connection(i, connected && is_real_move);
+				update_connection(i, connected && is_move);
 			}
 			break;
 		}
@@ -433,6 +460,9 @@ public:
 		switch (g_cfg.io.move)
 		{
 		case move_handler::real:
+#ifdef HAVE_OPENXR
+		case move_handler::openxr:
+#endif
 		{
 			connected_controllers = 0;
 			std::lock_guard lock(pad::g_pad_mutex);
@@ -440,7 +470,7 @@ public:
 			for (u32 i = 0; i < std::min<u32>(attribute.max_connect, CELL_GEM_MAX_NUM); i++)
 			{
 				const auto& pad = ::at32(handler->GetPads(), pad_num(i));
-				if (pad && pad->m_pad_handler == pad_handler::move && pad->is_connected() && !pad->is_copilot())
+				if (pad && pad->m_pad_handler == get_move_pad_handler() && pad->is_connected() && !pad->is_copilot())
 				{
 					connected_controllers++;
 
@@ -1572,18 +1602,24 @@ public:
 		return true;
 	}
 
-	bool set_image(u32 addr)
+	bool set_image(vm::cptr<void> buf)
 	{
-		if (!addr)
+		if (!buf)
 			return false;
 
 		auto& g_camera = g_fxo->get<camera_thread>();
 		std::lock_guard lock(g_camera.mutex);
 		m_camera_info = g_camera.info;
 
-		if (m_camera_info.buffer.addr() != addr && m_camera_info.pbuf[0].addr() != addr && m_camera_info.pbuf[1].addr() != addr)
+		if (m_camera_info.buffer.addr() != buf.addr() && m_camera_info.pbuf[0].addr() != buf.addr() && m_camera_info.pbuf[1].addr() != buf.addr())
 		{
-			cellGem.error("gem_tracker: unexpected image address: addr=0x%x, expected one of: 0x%x, 0x%x, 0x%x", addr, m_camera_info.buffer.addr(), m_camera_info.pbuf[0].addr(), m_camera_info.pbuf[1].addr());
+			// The game passes its own buffer. Let's just ignore this and log a warning. We use our own camera buffer for tracking for now anyway.
+			cellGem.warning("gem_tracker: unexpected image address: addr=0x%x, expected one of: 0x%x, 0x%x, 0x%x", buf.addr(), m_camera_info.buffer.addr(), m_camera_info.pbuf[0].addr(), m_camera_info.pbuf[1].addr());
+		}
+
+		if (!m_camera_info.buffer)
+		{
+			cellGem.error("gem_tracker: camer buffer not set");
 			return false;
 		}
 
@@ -1700,9 +1736,13 @@ public:
 				const cfg_ps_move* config = g_cfg_move.move[gem_num];
 
 				m_tracker.set_active(gem_num, controller.enabled_tracking && controller.status == CELL_GEM_STATUS_READY);
-				m_tracker.set_hue(gem_num, g_cfg.io.allow_move_hue_set_by_game ? controller.hue : config->hue);
-				m_tracker.set_hue_threshold(gem_num, config->hue_threshold);
-				m_tracker.set_saturation_threshold(gem_num, config->saturation_threshold);
+				// The calibrated hue is only valid for the configured color
+				const u32 configured_hue = config->hue_calibrated ? config->calibrated_hue.get() : config->hue.get();
+
+				m_tracker.set_hue(gem_num, g_cfg.io.allow_move_hue_set_by_game ? controller.hue : configured_hue);
+				m_tracker.set_hue_threshold(gem_num, static_cast<u8>(config->hue_threshold.get()));
+				m_tracker.set_saturation_threshold(gem_num, static_cast<u8>(config->saturation_threshold.get()));
+				m_tracker.set_value_threshold(gem_num, static_cast<u8>(config->value_threshold.get()));
 			}
 
 			m_tracker.set_min_radius(static_cast<f32>(g_cfg_move.min_radius) / 100.0f);
@@ -1770,10 +1810,10 @@ static bool check_gem_num(u32 gem_num)
 	return gem_num < CELL_GEM_MAX_NUM;
 }
 
-static inline void draw_overlay_cursor(u32 gem_num, const gem_config::gem_controller&, s32 x_pos, s32 y_pos, s32 x_max, s32 y_max)
+static inline void draw_overlay_cursor(u32 gem_num, const gem_config::gem_controller&, f32 x_pos, f32 y_pos)
 {
-	const s16 x = static_cast<s16>(x_pos / (x_max / static_cast<f32>(rsx::overlays::overlay::virtual_width)));
-	const s16 y = static_cast<s16>(y_pos / (y_max / static_cast<f32>(rsx::overlays::overlay::virtual_height)));
+	const s16 x = static_cast<s16>(x_pos * rsx::overlays::overlay::virtual_width);
+	const s16 y = static_cast<s16>(y_pos * rsx::overlays::overlay::virtual_height);
 
 	// Note: We shouldn't use sphere_rgb here. The game will set it to black in many cases.
 	const gem_config_data::gem_color& rgb = gem_config_data::gem_color::get_default_color(gem_num);
@@ -1782,30 +1822,24 @@ static inline void draw_overlay_cursor(u32 gem_num, const gem_config::gem_contro
 	rsx::overlays::set_cursor(rsx::overlays::cursor_offset::cell_gem + gem_num, x, y, color, 2'000'000, false);
 }
 
-static inline void pos_to_gem_image_state(u32 gem_num, gem_config::gem_controller& controller, vm::ptr<CellGemImageState>& gem_image_state, s32 x_pos, s32 y_pos, s32 x_max, s32 y_max)
+static inline void pos_to_gem_image_state(u32 gem_num, gem_config::gem_controller& controller, vm::ptr<CellGemImageState>& gem_image_state, f32 x_pos, f32 y_pos)
 {
 	const auto& shared_data = g_fxo->get<gem_camera_shared>();
 
-	if (x_max <= 0) x_max = shared_data.width;
-	if (y_max <= 0) y_max = shared_data.height;
-
 	// Move the cursor out of the screen if we're at the screen border (Time Crisis 4 needs this)
-	if (x_pos <= 0) x_pos -= x_max / 10; else if (x_pos >= x_max) x_pos += x_max / 10;
-	if (y_pos <= 0) y_pos -= y_max / 10; else if (y_pos >= y_max) y_pos += y_max / 10;
-
-	const f32 scaling_width = x_max / static_cast<f32>(shared_data.width);
-	const f32 scaling_height = y_max / static_cast<f32>(shared_data.height);
-	const f32 mmPerPixel = controller.radius <= 0.0f ? 0.0f : (CELL_GEM_SPHERE_RADIUS_MM / controller.radius);
+	if (x_pos <= 0) x_pos -= 0.1f; else if (x_pos >= 1.0f) x_pos += 0.1f;
+	if (y_pos <= 0) y_pos -= 0.1f; else if (y_pos >= 1.0f) y_pos += 0.1f;
 
 	// Image coordinates in pixels
-	const f32 image_x = static_cast<f32>(x_pos) / scaling_width;
-	const f32 image_y = static_cast<f32>(y_pos) / scaling_height;
+	const f32 image_x = x_pos * shared_data.width;
+	const f32 image_y = y_pos * shared_data.height;
 
 	// Centered image coordinates in pixels
 	const f32 centered_x = image_x - (shared_data.width / 2.f);
 	const f32 centered_y = (shared_data.height / 2.f) - image_y; // Image coordinates increase downwards, so we have to invert this
 
 	// Camera coordinates in mm (centered, so it's the same as world coordinates)
+	const f32 mmPerPixel = controller.radius <= 0.0f ? 0.0f : (CELL_GEM_SPHERE_RADIUS_MM / controller.radius);
 	const f32 camera_x = centered_x * mmPerPixel;
 	const f32 camera_y = centered_y * mmPerPixel;
 
@@ -1821,12 +1855,12 @@ static inline void pos_to_gem_image_state(u32 gem_num, gem_config::gem_controlle
 	if (g_cfg.io.move != move_handler::real)
 	{
 		// Let's say the sphere is not visible if the position is at the edge of the screen
-		controller.radius_valid = x_pos > 0 && x_pos < x_max && y_pos > 0 && y_pos < y_max;
+		controller.radius_valid = x_pos > 0.0f && x_pos < 1.0f && y_pos > 0.0f && y_pos < 1.0f;
 	}
 
 	if (g_cfg.io.show_move_cursor)
 	{
-		draw_overlay_cursor(gem_num, controller, x_pos, y_pos, x_max, y_max);
+		draw_overlay_cursor(gem_num, controller, x_pos, y_pos);
 	}
 
 	if (g_cfg.io.paint_move_spheres)
@@ -1835,24 +1869,45 @@ static inline void pos_to_gem_image_state(u32 gem_num, gem_config::gem_controlle
 	}
 }
 
-static inline void pos_to_gem_state(u32 gem_num, gem_config::gem_controller& controller, vm::ptr<CellGemState>& gem_state, s32 x_pos, s32 y_pos, s32 x_max, s32 y_max, ps_move_data& move_data)
+// Calculate handle position based on our world coordinate and the current orientation
+static inline void set_gem_handle_pos(vm::ptr<CellGemState>& gem_state, const ps_move_data::vect<4>& quat)
+{
+	constexpr ps_move_data::vect<3> offset_local_mm({0.f, 0.f, 45.f}); // handle is ~45 mm below sphere
+	const ps_move_data::vect<3> offset_world = ps_move_data::rotate_vector(quat, offset_local_mm);
+
+	gem_state->handle_pos[0] = gem_state->pos[0] - offset_world.x(); // Flip x offset
+	gem_state->handle_pos[1] = gem_state->pos[1] - offset_world.y(); // Flip y offset
+	gem_state->handle_pos[2] = gem_state->pos[2] + offset_world.z();
+	gem_state->handle_pos[3] = 0.f;
+}
+
+// Calculate velocity and acceleration from the change of our world coordinate
+static inline void set_gem_velocity(vm::ptr<CellGemState>& gem_state, ps_move_data& move_data, u64 timestamp_us)
+{
+	move_data.update_velocity(timestamp_us, gem_state->pos);
+
+	for (u32 i = 0; i < 3; i++)
+	{
+		gem_state->vel[i] = move_data.vel_world[i];
+		gem_state->accel[i] = move_data.accel_world[i];
+
+		// TODO: maybe this also needs to be adjusted depending on the orientation
+		gem_state->handle_vel[i] = gem_state->vel[i];
+		gem_state->handle_accel[i] = gem_state->accel[i];
+	}
+}
+
+static inline void pos_to_gem_state(u32 gem_num, gem_config::gem_controller& controller, vm::ptr<CellGemState>& gem_state, f32 x_pos, f32 y_pos, ps_move_data& move_data)
 {
 	const auto& shared_data = g_fxo->get<gem_camera_shared>();
 
-	if (x_max <= 0) x_max = shared_data.width;
-	if (y_max <= 0) y_max = shared_data.height;
-
 	// Move the cursor out of the screen if we're at the screen border (Time Crisis 4 needs this)
-	if (x_pos <= 0) x_pos -= x_max / 10; else if (x_pos >= x_max) x_pos += x_max / 10;
-	if (y_pos <= 0) y_pos -= y_max / 10; else if (y_pos >= y_max) y_pos += y_max / 10;
-
-	const f32 scaling_width = x_max / static_cast<f32>(shared_data.width);
-	const f32 scaling_height = y_max / static_cast<f32>(shared_data.height);
-	const f32 mmPerPixel = controller.radius <= 0.0f ? 0.0f : (CELL_GEM_SPHERE_RADIUS_MM / controller.radius);
+	if (x_pos <= 0.0f) x_pos -= 0.1f; else if (x_pos >= 1.0f) x_pos += 0.1f;
+	if (y_pos <= 0.0f) y_pos -= 0.1f; else if (y_pos >= 1.0f) y_pos += 0.1f;
 
 	// Image coordinates in pixels
-	const f32 image_x = static_cast<f32>(x_pos) / scaling_width;
-	const f32 image_y = static_cast<f32>(y_pos) / scaling_height;
+	const f32 image_x = x_pos * shared_data.width;
+	const f32 image_y = y_pos * shared_data.height;
 
 	// Half of the camera image
 	const f32 half_width = shared_data.width / 2.f;
@@ -1863,6 +1918,7 @@ static inline void pos_to_gem_state(u32 gem_num, gem_config::gem_controller& con
 	const f32 centered_y = half_height - image_y; // Image coordinates increase downwards, so we have to invert this
 
 	// Camera coordinates in mm (centered, so it's the same as world coordinates)
+	const f32 mmPerPixel = controller.radius <= 0.0f ? 0.0f : (CELL_GEM_SPHERE_RADIUS_MM / controller.radius);
 	const f32 camera_x = centered_x * mmPerPixel;
 	const f32 camera_y = centered_y * mmPerPixel;
 
@@ -1900,41 +1956,23 @@ static inline void pos_to_gem_state(u32 gem_num, gem_config::gem_controller& con
 	gem_state->quat[2] = quat.z();
 	gem_state->quat[3] = quat.w();
 
-	// Calculate handle position based on our world coordinate and the current orientation
-	constexpr ps_move_data::vect<3> offset_local_mm({0.f, 0.f, -45.f}); // handle is ~45 mm below sphere
-	const ps_move_data::vect<3> offset_world = ps_move_data::rotate_vector(quat, offset_local_mm);
+	set_gem_handle_pos(gem_state, quat);
 
-	gem_state->handle_pos[0] = gem_state->pos[0] - offset_world.x(); // Flip x offset
-	gem_state->handle_pos[1] = gem_state->pos[1] - offset_world.y(); // Flip y offset
-	gem_state->handle_pos[2] = gem_state->pos[2] + offset_world.z();
-	gem_state->handle_pos[3] = 0.f;
-
-	// Calculate velocity
 	if constexpr (!ps_move_data::use_imu_for_velocity)
 	{
-		move_data.update_velocity(shared_data.frame_timestamp_us, gem_state->pos);
-
-		for (u32 i = 0; i < 3; i++)
-		{
-			gem_state->vel[i] = move_data.vel_world[i];
-			gem_state->accel[i] = move_data.accel_world[i];
-
-			// TODO: maybe this also needs to be adjusted depending on the orientation
-			gem_state->handle_vel[i] = gem_state->vel[i];
-			gem_state->handle_accel[i] = gem_state->accel[i];
-		}
+		set_gem_velocity(gem_state, move_data, shared_data.frame_timestamp_us);
 	}
 
 	// Update visibility for fake handlers
 	if (g_cfg.io.move != move_handler::real)
 	{
 		// Let's say the sphere is not visible if the position is at the edge of the screen
-		controller.radius_valid = x_pos > 0 && x_pos < x_max && y_pos > 0 && y_pos < y_max;
+		controller.radius_valid = x_pos > 0.0f && x_pos < 1.0f && y_pos > 0.0f && y_pos < 1.0f;
 	}
 
 	if (g_cfg.io.show_move_cursor)
 	{
-		draw_overlay_cursor(gem_num, controller, x_pos, y_pos, x_max, y_max);
+		draw_overlay_cursor(gem_num, controller, x_pos, y_pos);
 	}
 
 	if (g_cfg.io.paint_move_spheres)
@@ -2010,7 +2048,7 @@ static void ds3_input_to_pad(const u32 gem_num, be_t<u16>& digital_buttons, be_t
 		}
 	};
 
-	if (g_cfg.io.move == move_handler::real)
+	if (is_real_move_handler())
 	{
 		::at32(g_cfg_gem_real.players, gem_num)->handle_input(pad, true, handle_input);
 	}
@@ -2020,13 +2058,10 @@ static void ds3_input_to_pad(const u32 gem_num, be_t<u16>& digital_buttons, be_t
 	}
 }
 
-constexpr u16 ds3_max_x = 255;
-constexpr u16 ds3_max_y = 255;
-
-static inline void ds3_get_stick_values(u32 gem_num, const std::shared_ptr<Pad>& pad, s32& x_pos, s32& y_pos)
+static inline void ds3_get_stick_values(u32 gem_num, const std::shared_ptr<Pad>& pad, f32& x_pos, f32& y_pos)
 {
-	x_pos = 0;
-	y_pos = 0;
+	x_pos = 0.0f;
+	y_pos = 0.0f;
 
 	const auto& cfg = ::at32(g_cfg_gem_fake.players, gem_num);
 	cfg->handle_input(pad, true, [&](const auto& value, bool& /*abort*/)
@@ -2036,8 +2071,8 @@ static inline void ds3_get_stick_values(u32 gem_num, const std::shared_ptr<Pad>&
 
 		switch (value.btn)
 		{
-		case gem_btn::x_axis: x_pos = value.value; break;
-		case gem_btn::y_axis: y_pos = value.value; break;
+		case gem_btn::x_axis: x_pos = value.value / 255.0f; break;
+		case gem_btn::y_axis: y_pos = value.value / 255.0f; break;
 		default: break;
 		}
 	});
@@ -2061,16 +2096,16 @@ static void ds3_pos_to_gem_state(u32 gem_num, gem_config::gem_controller& contro
 		return;
 	}
 
-	s32 ds3_pos_x, ds3_pos_y;
+	f32 ds3_pos_x, ds3_pos_y;
 	ds3_get_stick_values(gem_num, pad, ds3_pos_x, ds3_pos_y);
 
 	if constexpr (std::is_same_v<T, vm::ptr<CellGemState>>)
 	{
-		pos_to_gem_state(gem_num, controller, gem_state, ds3_pos_x, ds3_pos_y, ds3_max_x, ds3_max_y, pad->move_data);
+		pos_to_gem_state(gem_num, controller, gem_state, ds3_pos_x, ds3_pos_y, pad->move_data);
 	}
 	else if constexpr (std::is_same_v<T, vm::ptr<CellGemImageState>>)
 	{
-		pos_to_gem_image_state(gem_num, controller, gem_state, ds3_pos_x, ds3_pos_y, ds3_max_x, ds3_max_y);
+		pos_to_gem_image_state(gem_num, controller, gem_state, ds3_pos_x, ds3_pos_y);
 	}
 }
 
@@ -2110,13 +2145,124 @@ static void ps_move_pos_to_gem_state(u32 gem_num, gem_config::gem_controller& co
 			gem_state->angaccel[i] = pad->move_data.angaccel_world[i];
 		}
 
-		pos_to_gem_state(gem_num, controller, gem_state, info.x_pos, info.y_pos, info.x_max, info.y_max, pad->move_data);
+		pos_to_gem_state(gem_num, controller, gem_state, info.x_pos, info.y_pos, pad->move_data);
 	}
 	else if constexpr (std::is_same_v<T, vm::ptr<CellGemImageState>>)
 	{
-		pos_to_gem_image_state(gem_num, controller, gem_state, info.x_pos, info.y_pos, info.x_max, info.y_max);
+		pos_to_gem_image_state(gem_num, controller, gem_state, info.x_pos, info.y_pos);
 	}
 }
+
+#ifdef HAVE_OPENXR
+// The OpenXR handler tracks the position itself. We project it onto a virtual PS Eye camera in front of the player.
+template <typename T>
+static void openxr_pos_to_gem_state(u32 gem_num, gem_config::gem_controller& controller, T& gem_state)
+{
+	if (!gem_state)
+	{
+		return;
+	}
+
+	// The sphere is not visible unless we get a position below
+	controller.radius_valid = false;
+
+	if (!is_input_allowed() || input::g_pads_intercepted) // Let's intercept the PS Move just like a pad
+	{
+		return;
+	}
+
+	std::lock_guard lock(pad::g_pad_mutex);
+
+	const auto handler = pad::get_pad_thread();
+	const auto& pad = ::at32(handler->GetPads(), pad_num(gem_num));
+
+	if (!pad || pad->m_pad_handler != pad_handler::openxr || !pad->is_connected() || pad->is_copilot())
+	{
+		return;
+	}
+
+	ps_move_data& move_data = pad->move_data;
+
+	if (!move_data.has_absolute_position)
+	{
+		if constexpr (std::is_same_v<T, vm::ptr<CellGemState>>)
+		{
+			gem_state->quat[0] = ps_move_data::default_quaternion.x();
+			gem_state->quat[1] = ps_move_data::default_quaternion.y();
+			gem_state->quat[2] = ps_move_data::default_quaternion.z();
+			gem_state->quat[3] = ps_move_data::default_quaternion.w();
+		}
+		return;
+	}
+
+	const auto& shared_data = g_fxo->get<gem_camera_shared>();
+	const f32 width = static_cast<f32>(shared_data.width);
+	const f32 height = static_cast<f32>(shared_data.height);
+
+	// Pinhole camera with roughly the horizontal field of view of the PS Eye
+	constexpr f32 horizontal_fov_deg = 60.0f;
+	const f32 focal_length_px = (width / 2.0f) / std::tan(PadHandlerBase::degree_to_rad(horizontal_fov_deg / 2.0f));
+
+	const ps_move_data::vect<3>& pos_world = move_data.position_world;
+	const f32 distance_mm = std::max(pos_world.z(), 1.0f);
+
+	// Image coordinates in pixels (they increase downwards)
+	const f32 image_x = width / 2.0f + focal_length_px * pos_world.x() / distance_mm;
+	const f32 image_y = height / 2.0f - focal_length_px * pos_world.y() / distance_mm;
+
+	controller.distance_mm = distance_mm;
+	controller.radius = focal_length_px * CELL_GEM_SPHERE_RADIUS_MM / distance_mm;
+	controller.radius_valid = pos_world.z() > 0.0f && image_x >= 0.0f && image_x < width && image_y >= 0.0f && image_y < height;
+
+	if constexpr (std::is_same_v<T, vm::ptr<CellGemState>>)
+	{
+		gem_state->temperature = move_data.temperature;
+
+		// World coordinates in mm
+		gem_state->pos[0] = pos_world.x();
+		gem_state->pos[1] = pos_world.y();
+		gem_state->pos[2] = pos_world.z();
+
+		const ps_move_data::vect<4>& quat = move_data.quaternion;
+		gem_state->quat[0] = quat.x();
+		gem_state->quat[1] = quat.y();
+		gem_state->quat[2] = quat.z();
+		gem_state->quat[3] = quat.w();
+
+		set_gem_handle_pos(gem_state, quat);
+		set_gem_velocity(gem_state, move_data, shared_data.frame_timestamp_us);
+
+		// The angular acceleration stays zero
+		for (u32 i = 0; i < 3; i++)
+		{
+			gem_state->angvel[i] = move_data.angvel_world[i];
+		}
+	}
+	else if constexpr (std::is_same_v<T, vm::ptr<CellGemImageState>>)
+	{
+		// Image coordinates in pixels
+		gem_state->u = image_x;
+		gem_state->v = image_y;
+
+		// Projected camera coordinates
+		gem_state->projectionx = pos_world.x() / distance_mm;
+		gem_state->projectiony = pos_world.y() / distance_mm;
+	}
+
+	const f32 x_pos = image_x / width;
+	const f32 y_pos = image_y / height;
+
+	if (g_cfg.io.show_move_cursor)
+	{
+		draw_overlay_cursor(gem_num, controller, x_pos, y_pos);
+	}
+
+	if (g_cfg.io.paint_move_spheres)
+	{
+		::at32(gem::positions, gem_num).set_position(image_x, image_y);
+	}
+}
+#endif
 
 static const std::unordered_map<gem_btn, u16> ext_btn_map =
 {
@@ -2160,12 +2306,12 @@ static const std::unordered_map<gem_btn, u16> ext_btn_indices =
 	{ gem_btn::racing_wheel_l2, 1 },
 	{ gem_btn::racing_wheel_r2, 2 },
 	{ gem_btn::racing_wheel_paddle_l, 3 },
-	{ gem_btn::racing_wheel_paddle_r, 4 },
+	{ gem_btn::racing_wheel_paddle_r, 3 },
 	{ gem_btn::combo_racing_wheel_throttle, 0 },
 	{ gem_btn::combo_racing_wheel_l2, 1 },
 	{ gem_btn::combo_racing_wheel_r2, 2 },
 	{ gem_btn::combo_racing_wheel_paddle_l, 3 },
-	{ gem_btn::combo_racing_wheel_paddle_r, 4 },
+	{ gem_btn::combo_racing_wheel_paddle_r, 3 },
 };
 
 static u32 ext_device_id(gem_ext_id id)
@@ -2276,23 +2422,23 @@ static void input_to_ext(u32 external_device_id, CellGemExtPortData& ext, std::s
 		{
 			switch (value.btn)
 			{
-			case gem_btn::combo_racing_wheel_throttle:
-			case gem_btn::combo_racing_wheel_l2:
-			case gem_btn::combo_racing_wheel_r2:
+			case gem_btn::racing_wheel_throttle:
+			case gem_btn::racing_wheel_l2:
+			case gem_btn::racing_wheel_r2:
 				ext.custom[::at32(ext_btn_indices, value.btn)] = static_cast<u8>(value.value);
 				break;
-			case gem_btn::combo_racing_wheel_paddle_l:
-			case gem_btn::combo_racing_wheel_paddle_r:
+			case gem_btn::racing_wheel_paddle_l:
+			case gem_btn::racing_wheel_paddle_r:
 				ext.custom[::at32(ext_btn_indices, value.btn)] |= ::at32(ext_btn_map, value.btn);
 				break;
-			case gem_btn::combo_racing_wheel_d_pad_up:
-			case gem_btn::combo_racing_wheel_d_pad_right:
-			case gem_btn::combo_racing_wheel_d_pad_down:
-			case gem_btn::combo_racing_wheel_d_pad_left:
+			case gem_btn::racing_wheel_d_pad_up:
+			case gem_btn::racing_wheel_d_pad_right:
+			case gem_btn::racing_wheel_d_pad_down:
+			case gem_btn::racing_wheel_d_pad_left:
 				ext.digital1 |= ::at32(ext_btn_map, value.btn);
 				break;
-			case gem_btn::combo_racing_wheel_l1:
-			case gem_btn::combo_racing_wheel_r1:
+			case gem_btn::racing_wheel_l1:
+			case gem_btn::racing_wheel_r1:
 				ext.digital2 |= ::at32(ext_btn_map, value.btn);
 				break;
 			default:
@@ -2646,11 +2792,11 @@ static void mouse_pos_to_gem_state(u32 mouse_no, gem_config::gem_controller& con
 	if constexpr (std::is_same_v<T, vm::ptr<CellGemState>>)
 	{
 		ps_move_data& move_data = ::at32(g_fxo->get<gem_config>().fake_move_data, mouse_no);
-		pos_to_gem_state(mouse_no, controller, gem_state, mouse.x_pos, mouse.y_pos, mouse.x_max, mouse.y_max, move_data);
+		pos_to_gem_state(mouse_no, controller, gem_state, mouse.x_pos, mouse.y_pos, move_data);
 	}
 	else if constexpr (std::is_same_v<T, vm::ptr<CellGemImageState>>)
 	{
-		pos_to_gem_image_state(mouse_no, controller, gem_state, mouse.x_pos, mouse.y_pos, mouse.x_max, mouse.y_max);
+		pos_to_gem_image_state(mouse_no, controller, gem_state, mouse.x_pos, mouse.y_pos);
 	}
 }
 
@@ -2701,25 +2847,23 @@ static void gun_pos_to_gem_state(u32 gem_no, gem_config::gem_controller& control
 	if (!gem_state || !is_input_allowed())
 		return;
 
-	int x_pos, y_pos, x_max, y_max;
+	f32 x_pos, y_pos;
 	{
 		gun_thread& gun = g_fxo->get<gun_thread>();
 		std::scoped_lock lock(gun.handler.mutex);
 
 		x_pos = gun.handler.get_axis_x(gem_no);
 		y_pos = gun.handler.get_axis_y(gem_no);
-		x_max = gun.handler.get_axis_x_max(gem_no);
-		y_max = gun.handler.get_axis_y_max(gem_no);
 	}
 
 	if constexpr (std::is_same_v<T, vm::ptr<CellGemState>>)
 	{
 		ps_move_data& move_data = ::at32(g_fxo->get<gem_config>().fake_move_data, gem_no);
-		pos_to_gem_state(gem_no, controller, gem_state, x_pos, y_pos, x_max, y_max, move_data);
+		pos_to_gem_state(gem_no, controller, gem_state, x_pos, y_pos, move_data);
 	}
 	else if constexpr (std::is_same_v<T, vm::ptr<CellGemImageState>>)
 	{
-		pos_to_gem_image_state(gem_no, controller, gem_state, x_pos, y_pos, x_max, y_max);
+		pos_to_gem_image_state(gem_no, controller, gem_state, x_pos, y_pos);
 	}
 }
 #endif
@@ -3079,7 +3223,7 @@ error_code cellGemGetAccelerometerPositionInDevice(u32 gem_num, vm::ptr<f32> pos
 
 error_code cellGemGetAllTrackableHues(vm::ptr<u8> hues)
 {
-	cellGem.todo("cellGemGetAllTrackableHues(hues=*0x%x)");
+	cellGem.todo("cellGemGetAllTrackableHues(hues=*0x%x)", hues);
 
 	auto& gem = g_fxo->get<gem_config>();
 
@@ -3216,6 +3360,11 @@ error_code cellGemGetImageState(u32 gem_num, vm::ptr<CellGemImageState> gem_imag
 		case move_handler::fake:
 			ds3_pos_to_gem_state(gem_num, controller, gem_image_state);
 			break;
+#ifdef HAVE_OPENXR
+		case move_handler::openxr:
+			openxr_pos_to_gem_state(gem_num, controller, gem_image_state);
+			break;
+#endif
 		case move_handler::mouse:
 		case move_handler::raw_mouse:
 			mouse_pos_to_gem_state(gem_num, controller, gem_image_state);
@@ -3275,6 +3424,9 @@ error_code cellGemGetInertialState(u32 gem_num, u32 state_flag, u64 timestamp, v
 		{
 		case move_handler::real:
 		case move_handler::fake:
+#ifdef HAVE_OPENXR
+		case move_handler::openxr:
+#endif
 		{
 			// Get temperature and sensor data
 			{
@@ -3491,6 +3643,21 @@ error_code cellGemGetState(u32 gem_num, u32 flag, u64 time_parameter, vm::ptr<Ce
 			ds3_input_to_pad(gem_num, gem_state->pad.digitalbuttons, gem_state->pad.analog_T);
 			ds3_pos_to_gem_state(gem_num, controller, gem_state);
 			break;
+#ifdef HAVE_OPENXR
+		case move_handler::openxr:
+		{
+			ds3_input_to_pad(gem_num, gem_state->pad.digitalbuttons, gem_state->pad.analog_T);
+			openxr_pos_to_gem_state(gem_num, controller, gem_state);
+
+			// The controller is visible while it's in the view of the virtual camera
+			if (controller.radius_valid)
+				gem_state->tracking_flags |= CELL_GEM_TRACKING_FLAG_VISIBLE;
+			else
+				gem_state->tracking_flags &= ~CELL_GEM_TRACKING_FLAG_VISIBLE;
+
+			break;
+		}
+#endif
 		case move_handler::mouse:
 		case move_handler::raw_mouse:
 			mouse_input_to_pad(gem_num, gem_state->pad.digitalbuttons, gem_state->pad.analog_T);
@@ -3587,12 +3754,19 @@ error_code cellGemHSVtoRGB(f32 h, f32 s, f32 v, vm::ptr<f32> r, vm::ptr<f32> g, 
 {
 	cellGem.warning("cellGemHSVtoRGB(h=%f, s=%f, v=%f, r=*0x%x, g=*0x%x, b=*0x%x)", h, s, v, r, g, b);
 
-	if (s < 0.0f || s > 1.0f || v < 0.0f || v > 1.0f || !r || !g || !b)
+	if (!r || !g || !b)
 	{
 		return CELL_GEM_ERROR_INVALID_PARAMETER;
 	}
 
-	h = std::clamp(h, 0.0f, 360.0f);
+	h = std::fmod(h, 360.0f);
+	s = std::clamp(s, 0.0f, 1.0f);
+	v = std::clamp(v, 0.0f, 1.0f);
+
+	if (h < 0.0)
+	{
+		h += 360.0f;
+	}
 
 	const f32 c = v * s;
 	const f32 x = c * (1.0f - fabs(fmod(h / 60.0f, 2.0f) - 1.0f));
@@ -3633,9 +3807,9 @@ error_code cellGemHSVtoRGB(f32 h, f32 s, f32 v, vm::ptr<f32> r, vm::ptr<f32> g, 
 		b_tmp = x;
 	}
 
-	*r = (r_tmp + m) * 255.0f;
-	*g = (g_tmp + m) * 255.0f;
-	*b = (b_tmp + m) * 255.0f;
+	*r = std::clamp(r_tmp + m, 0.0f, 1.0f);
+	*g = std::clamp(g_tmp + m, 0.0f, 1.0f);
+	*b = std::clamp(b_tmp + m, 0.0f, 1.0f);
 
 	return CELL_OK;
 }
@@ -3976,12 +4150,14 @@ error_code cellGemSetRumble(u32 gem_num, u8 rumble)
 	gem.controllers[gem_num].rumble = rumble;
 
 	// Set actual device rumble
-	if (g_cfg.io.move == move_handler::real)
+	if (is_real_move_handler())
 	{
+		const pad_handler type = get_move_pad_handler();
+
 		std::lock_guard pad_lock(pad::g_pad_mutex);
 		const auto handler = pad::get_pad_thread();
 		auto& handlers = handler->get_handlers();
-		if (auto it = handlers.find(pad_handler::move); it != handlers.end() && it->second)
+		if (auto it = handlers.find(type); it != handlers.end() && it->second)
 		{
 			const u32 pad_index = pad_num(gem_num);
 			for (const auto& binding : it->second->bindings())
@@ -3997,9 +4173,15 @@ error_code cellGemSetRumble(u32 gem_num, u8 rumble)
 	return CELL_OK;
 }
 
-error_code cellGemSetYaw(u32 gem_num, vm::ptr<f32> z_direction)
+error_code cellGemSetYaw(u32 gem_num, v128 z_direction)
 {
-	cellGem.todo("cellGemSetYaw(gem_num=%d, z_direction=*0x%x)", gem_num, z_direction);
+	// Unpack vector argument
+	const f32 z_direction_x = z_direction.fr[0];
+	const f32 z_direction_y = z_direction.fr[1];
+	const f32 z_direction_z = z_direction.fr[2];
+	const f32 z_direction_w = z_direction.fr[3];
+
+	cellGem.warning("cellGemSetYaw(gem_num=%d, z_direction_x=%f, z_direction_y=%f, z_direction_z=%f, z_direction_w=%f)", gem_num, z_direction_x, z_direction_y, z_direction_z, z_direction_w);
 
 	auto& gem = g_fxo->get<gem_config>();
 
@@ -4010,12 +4192,33 @@ error_code cellGemSetYaw(u32 gem_num, vm::ptr<f32> z_direction)
 		return CELL_GEM_ERROR_UNINITIALIZED;
 	}
 
-	if (!z_direction || !check_gem_num(gem_num))
+	if (!check_gem_num(gem_num))
 	{
 		return CELL_GEM_ERROR_INVALID_PARAMETER;
 	}
 
-	// TODO
+	if (!is_real_move_handler())
+	{
+		return CELL_OK;
+	}
+
+	const pad_handler type = get_move_pad_handler();
+
+	std::lock_guard pad_lock(pad::g_pad_mutex);
+	const auto handler = pad::get_pad_thread();
+	const auto& pad = ::at32(handler->GetPads(), pad_num(gem_num));
+
+	if (pad && pad->m_pad_handler == type && !pad->is_copilot())
+	{
+		// z_direction is the direction of the controller's z axis (sphere -> handle) in world coordinates.
+		// This function is usually used when the game wants to re-orient the ps move towards the camera, e.g. during calibration or as a surrogate for it.
+		// So far we've seen:
+		// A: (0,0,1,0): The controller points straight at the camera along the camera axis. This is our default orientation.
+		// B: The current sphere position (CellGemState.pos) while pointing at the camera.
+		//    This is equal to A if the controller is on the camera axis. Otherwise the correct yaw would be atan2(x, z).
+		// For now we simply reset the orientation (including pitch and roll) instead of only adjusting the yaw.
+		pad->move_data.orientation_reset_requested = true;
+	}
 
 	return CELL_OK;
 }
@@ -4176,7 +4379,7 @@ error_code cellGemUpdateStart(vm::cptr<void> camera_frame, u64 timestamp)
 
 	gem.camera_frame = camera_frame.addr();
 
-	const bool image_set = tracker.set_image(gem.camera_frame);
+	const bool image_set = tracker.set_image(camera_frame);
 
 	tracker.wake_up_tracker();
 
@@ -4233,6 +4436,42 @@ error_code cellGemWriteExternalPort(u32 gem_num, vm::ptr<u8[CELL_GEM_EXTERNAL_PO
 	return CELL_OK;
 }
 
+error_code cellGemGetMagData()
+{
+	UNIMPLEMENTED_FUNC(cellGem);
+	return CELL_OK;
+}
+
+error_code libgem_0D03DBDC()
+{
+	UNIMPLEMENTED_FUNC(cellGem);
+	return CELL_OK;
+}
+
+error_code libgem_0E61785C()
+{
+	UNIMPLEMENTED_FUNC(cellGem);
+	return CELL_OK;
+}
+
+error_code libgem_155CE38B()
+{
+	UNIMPLEMENTED_FUNC(cellGem);
+	return CELL_OK;
+}
+
+error_code libgem_615698B8()
+{
+	UNIMPLEMENTED_FUNC(cellGem);
+	return CELL_OK;
+}
+
+error_code libgem_D7B1837D()
+{
+	UNIMPLEMENTED_FUNC(cellGem);
+	return CELL_OK;
+}
+
 DECLARE(ppu_module_manager::cellGem)("libgem", []()
 {
 	REG_FUNC(libgem, cellGemCalibrate);
@@ -4253,6 +4492,7 @@ DECLARE(ppu_module_manager::cellGem)("libgem", []()
 	REG_FUNC(libgem, cellGemGetImageState);
 	REG_FUNC(libgem, cellGemGetInertialState);
 	REG_FUNC(libgem, cellGemGetInfo);
+	REG_FUNC(libgem, cellGemGetMagData);
 	REG_FUNC(libgem, cellGemGetMemorySize);
 	REG_FUNC(libgem, cellGemGetRGB);
 	REG_FUNC(libgem, cellGemGetRumble);
@@ -4273,4 +4513,9 @@ DECLARE(ppu_module_manager::cellGem)("libgem", []()
 	REG_FUNC(libgem, cellGemUpdateFinish);
 	REG_FUNC(libgem, cellGemUpdateStart);
 	REG_FUNC(libgem, cellGemWriteExternalPort);
+	REG_FNID(libgem, 0x0D03DBDC, libgem_0D03DBDC);
+	REG_FNID(libgem, 0x0E61785C, libgem_0E61785C);
+	REG_FNID(libgem, 0x155CE38B, libgem_155CE38B);
+	REG_FNID(libgem, 0x615698B8, libgem_615698B8);
+	REG_FNID(libgem, 0xD7B1837D, libgem_D7B1837D);
 });

@@ -10,6 +10,7 @@
 #include "pad_settings_dialog.h"
 #include "pad_led_settings_dialog.h"
 #include "pad_motion_settings_dialog.h"
+#include "pad_skateboard_settings_dialog.h"
 #include "ui_pad_settings_dialog.h"
 #include "tooltips.h"
 #include "gui_settings.h"
@@ -23,7 +24,9 @@
 #include "Input/gui_pad_thread.h"
 #include "Input/product_info.h"
 #include "Input/keyboard_pad_handler.h"
+#include "Emu/Io/openxr/openxr_thread.h"
 
+#include <algorithm>
 #include <thread>
 
 LOG_CHANNEL(cfg_log, "CFG");
@@ -104,11 +107,7 @@ pad_settings_dialog::pad_settings_dialog(std::shared_ptr<gui_settings> gui_setti
 	{
 		const auto [config_files, active_config_file] = get_config_files();
 
-		for (const QString& profile : config_files)
-		{
-			ui->chooseConfig->addItem(profile);
-		}
-
+		ui->chooseConfig->addItems(config_files);
 		ui->chooseConfig->setCurrentText(active_config_file);
 	}
 	else
@@ -238,6 +237,18 @@ pad_settings_dialog::pad_settings_dialog(std::shared_ptr<gui_settings> gui_setti
 	ui->left_stack->setCurrentIndex(0);
 	ui->right_stack->setCurrentIndex(0);
 
+	// Set slider label width
+	const int slider_label_width = gui::utils::get_label_width(QStringLiteral("100"));
+	ui->slider_label_stick_left->setFixedWidth(slider_label_width);
+	ui->slider_label_stick_right->setFixedWidth(slider_label_width);
+	ui->anti_deadzone_slider_label_stick_left->setFixedWidth(slider_label_width);
+	ui->anti_deadzone_slider_label_stick_right->setFixedWidth(slider_label_width);
+	ui->pressure_intensity_deadzone_label->setFixedWidth(slider_label_width);
+	ui->slider_trigger_left_label->setFixedWidth(slider_label_width);
+	ui->slider_trigger_right_label->setFixedWidth(slider_label_width);
+	ui->preview_trigger_left_label->setFixedWidth(slider_label_width);
+	ui->preview_trigger_right_label->setFixedWidth(slider_label_width);
+
 	// Set up first tab
 	OnTabChanged(0);
 	ChangeConfig(ui->chooseConfig->currentText());
@@ -259,6 +270,11 @@ pad_settings_dialog::~pad_settings_dialog()
 	}
 
 	gui_pad_thread::reset();
+
+#ifdef HAVE_OPENXR
+	// If a game uses the OpenXR handler, its pad thread keeps the session alive
+	openxr::set_consumer(openxr::consumer::pad_settings, false);
+#endif
 
 	if (!Emu.IsStopped())
 	{
@@ -285,19 +301,26 @@ void pad_settings_dialog::showEvent(QShowEvent* event)
 std::pair<QStringList, QString> pad_settings_dialog::get_config_files()
 {
 	const QString input_config_dir = QString::fromStdString(rpcs3::utils::get_input_config_dir(m_title_id));
+	const QString default_config_file = QString::fromStdString(g_cfg_input_configs.default_config);
 	QStringList config_files = gui::utils::get_dir_entries(QDir(input_config_dir), QStringList() << "*.yml");
 	QString active_config_file = QString::fromStdString(g_cfg_input_configs.active_configs.get_value(g_cfg_input_configs.global_key));
 
+	if (!config_files.contains(default_config_file) && CreateConfigFile(input_config_dir, default_config_file))
+	{
+		config_files.append(default_config_file);
+	}
+
 	if (!config_files.contains(active_config_file))
 	{
-		const QString default_config_file = QString::fromStdString(g_cfg_input_configs.default_config);
-
-		if (!config_files.contains(default_config_file) && CreateConfigFile(input_config_dir, default_config_file))
-		{
-			config_files.prepend(default_config_file);
-		}
-
 		active_config_file = default_config_file;
+	}
+
+	// The default configuration is always listed first, the custom configurations follow in natural order
+	std::sort(config_files.begin(), config_files.end(), gui::utils::natural_less);
+
+	if (config_files.removeAll(default_config_file))
+	{
+		config_files.prepend(default_config_file);
 	}
 
 	return std::make_pair<QStringList, QString>(std::move(config_files), std::move(active_config_file));
@@ -349,6 +372,15 @@ void pad_settings_dialog::InitButtons()
 	insert_button(button_ids::id_pressure_intensity, ui->b_pressure_intensity);
 	insert_button(button_ids::id_analog_limiter, ui->b_analog_limiter);
 	insert_button(button_ids::id_orientation_reset, ui->b_orientation_reset);
+
+	InitSkateboardDialog();
+
+	insert_button(button_ids::id_skateboard_ir_nose, m_skateboard_dialog->ir_nose_button());
+	insert_button(button_ids::id_skateboard_ir_tail, m_skateboard_dialog->ir_tail_button());
+	insert_button(button_ids::id_skateboard_ir_left, m_skateboard_dialog->ir_left_button());
+	insert_button(button_ids::id_skateboard_ir_right, m_skateboard_dialog->ir_right_button());
+	insert_button(button_ids::id_skateboard_tilt_left, m_skateboard_dialog->tilt_left_button());
+	insert_button(button_ids::id_skateboard_tilt_right, m_skateboard_dialog->tilt_right_button());
 
 	m_pad_buttons->addButton(ui->b_refresh, button_ids::id_refresh);
 	m_pad_buttons->addButton(ui->b_addConfig, button_ids::id_add_config_file);
@@ -410,24 +442,53 @@ void pad_settings_dialog::InitButtons()
 		});
 	});
 
-	connect(ui->slider_stick_left, &QSlider::valueChanged, this, [&](int value)
+	connect(ui->slider_stick_left, &QSlider::valueChanged, this, [this](int value)
 	{
+		ui->slider_label_stick_left->setText(QString::number(std::round((value * 100.0f) / ui->slider_stick_left->maximum())));
 		RepaintPreviewLabel(ui->preview_stick_left, value, ui->anti_deadzone_slider_stick_left->value(), ui->slider_stick_left->size().width(), m_lx, m_ly, ui->squircle_left->value(), ui->stick_multi_left->value());
 	});
 
-	connect(ui->slider_stick_right, &QSlider::valueChanged, this, [&](int value)
+	connect(ui->slider_stick_right, &QSlider::valueChanged, this, [this](int value)
 	{
+		ui->slider_label_stick_right->setText(QString::number(std::round((value * 100.0f) / ui->slider_stick_right->maximum())));
 		RepaintPreviewLabel(ui->preview_stick_right, value, ui->anti_deadzone_slider_stick_right->value(), ui->slider_stick_right->size().width(), m_rx, m_ry, ui->squircle_right->value(), ui->stick_multi_right->value());
 	});
 
-	connect(ui->anti_deadzone_slider_stick_left, &QSlider::valueChanged, this, [&](int value)
+	connect(ui->anti_deadzone_slider_stick_left, &QSlider::valueChanged, this, [this](int value)
 	{
+		ui->anti_deadzone_slider_label_stick_left->setText(QString::number(std::round((value * 100.0f) / ui->anti_deadzone_slider_stick_left->maximum())));
 		RepaintPreviewLabel(ui->preview_stick_left, ui->slider_stick_left->value(), value, ui->slider_stick_left->size().width(), m_lx, m_ly, ui->squircle_left->value(), ui->stick_multi_left->value());
 	});
 
-	connect(ui->anti_deadzone_slider_stick_right, &QSlider::valueChanged, this, [&](int value)
+	connect(ui->anti_deadzone_slider_stick_right, &QSlider::valueChanged, this, [this](int value)
 	{
+		ui->anti_deadzone_slider_label_stick_right->setText(QString::number(std::round((value * 100.0f) / ui->anti_deadzone_slider_stick_right->maximum())));
 		RepaintPreviewLabel(ui->preview_stick_right, ui->slider_stick_right->value(), value, ui->slider_stick_right->size().width(), m_rx, m_ry, ui->squircle_right->value(), ui->stick_multi_right->value());
+	});
+
+	connect(ui->pressure_intensity_deadzone, &QSlider::valueChanged, this, [this](int value)
+	{
+		ui->pressure_intensity_deadzone_label->setText(QString::number(std::round((value * 100.0f) / ui->pressure_intensity_deadzone->maximum())));
+	});
+
+	connect(ui->slider_trigger_left, &QSlider::valueChanged, this, [this](int value)
+	{
+		ui->slider_trigger_left_label->setText(QString::number(std::round((value * 100.0f) / ui->slider_trigger_left->maximum())));
+	});
+
+	connect(ui->slider_trigger_right, &QSlider::valueChanged, this, [this](int value)
+	{
+		ui->slider_trigger_right_label->setText(QString::number(std::round((value * 100.0f) / ui->slider_trigger_right->maximum())));
+	});
+
+	connect(ui->preview_trigger_left, &QSlider::valueChanged, this, [this](int value)
+	{
+		ui->preview_trigger_left_label->setText(QString::number(std::round((value * 100.0f) / ui->preview_trigger_left->maximum())));
+	});
+
+	connect(ui->preview_trigger_right, &QSlider::valueChanged, this, [this](int value)
+	{
+		ui->preview_trigger_right_label->setText(QString::number(std::round((value * 100.0f) / ui->preview_trigger_right->maximum())));
 	});
 
 	// Open LED settings
@@ -813,6 +874,25 @@ void pad_settings_dialog::SwitchPadInfo(std::string_view pad_name, bool is_conne
 	}
 }
 
+void pad_settings_dialog::InitSkateboardDialog()
+{
+	m_skateboard_dialog = new pad_skateboard_settings_dialog(this);
+
+	// Forward the input of this window to the pad settings dialog while remapping a button
+	m_skateboard_dialog->installEventFilter(this);
+
+	connect(m_skateboard_dialog, &QDialog::finished, this, [this]()
+	{
+		// Stop any ongoing remapping if the window was closed
+		if (m_button_id != button_ids::id_pad_begin)
+		{
+			ReactivateButtons();
+		}
+	});
+
+	connect(ui->b_skateboard_settings, &QAbstractButton::clicked, m_skateboard_dialog, &QDialog::open);
+}
+
 void pad_settings_dialog::ReloadButtons()
 {
 	m_cfg_entries.clear();
@@ -861,6 +941,13 @@ void pad_settings_dialog::ReloadButtons()
 	updateButton(button_ids::id_pressure_intensity, ui->b_pressure_intensity, &cfg.pressure_intensity_button);
 	updateButton(button_ids::id_analog_limiter, ui->b_analog_limiter, &cfg.analog_limiter_button);
 	updateButton(button_ids::id_orientation_reset, ui->b_orientation_reset, &cfg.orientation_reset_button);
+
+	updateButton(button_ids::id_skateboard_ir_nose, m_skateboard_dialog->ir_nose_button(), &cfg.ir_nose);
+	updateButton(button_ids::id_skateboard_ir_tail, m_skateboard_dialog->ir_tail_button(), &cfg.ir_tail);
+	updateButton(button_ids::id_skateboard_ir_left, m_skateboard_dialog->ir_left_button(), &cfg.ir_left);
+	updateButton(button_ids::id_skateboard_ir_right, m_skateboard_dialog->ir_right_button(), &cfg.ir_right);
+	updateButton(button_ids::id_skateboard_tilt_left, m_skateboard_dialog->tilt_left_button(), &cfg.tilt_left);
+	updateButton(button_ids::id_skateboard_tilt_right, m_skateboard_dialog->tilt_right_button(), &cfg.tilt_right);
 
 	UpdateLabels(true);
 }
@@ -953,7 +1040,8 @@ void pad_settings_dialog::RepaintPreviewLabel(QLabel* label, int deadzone, int a
 			const u16 normal_y = m_handler->NormalizeStickInput(static_cast<u16>(std::abs(y)), deadzone, m_in, true);
 			const s32 x_in = x >= 0 ? normal_x : 0 - normal_x;
 			const s32 y_in = y >= 0 ? normal_y : 0 - normal_y;
-			m_handler->convert_stick_values(real_x, real_y, x_in, y_in, deadzone, anti_deadzone, squircle);
+			[[maybe_unused]] f32 angle, distance_to_center;
+			m_handler->convert_stick_values(real_x, real_y, x_in, y_in, deadzone, anti_deadzone, squircle, angle, distance_to_center);
 		}
 
 		constexpr qreal real_max = 126;
@@ -1171,15 +1259,43 @@ void pad_settings_dialog::mouseMoveEvent(QMouseEvent* event)
 
 bool pad_settings_dialog::eventFilter(QObject* object, QEvent* event)
 {
+	// Input events of the skateboard window don't propagate to this dialog, so we have to forward them while remapping a button
+	if (object == m_skateboard_dialog && m_button_id != button_ids::id_pad_begin)
+	{
+		switch (event->type())
+		{
+		case QEvent::KeyPress:
+			keyPressEvent(static_cast<QKeyEvent*>(event));
+			return true;
+		case QEvent::MouseButtonRelease:
+			mouseReleaseEvent(static_cast<QMouseEvent*>(event));
+			return true;
+		case QEvent::Wheel:
+			wheelEvent(static_cast<QWheelEvent*>(event));
+			return true;
+		default:
+			break;
+		}
+	}
+
 	switch (event->type())
 	{
+	case QEvent::MouseButtonPress:
+	{
+		// Save object on rightclick if we are not remapping a button in order to allow clearing a binding
+		if (const auto button = qobject_cast<QPushButton*>(object); button && button->isEnabled() && m_cfg_entries.contains(m_pad_buttons->id(button)))
+		{
+			m_clear_binding_object = (m_button_id == button_ids::id_pad_begin && static_cast<QMouseEvent*>(event)->button() == Qt::RightButton) ? object : nullptr;
+		}
+		break;
+	}
 	case QEvent::MouseButtonRelease:
 	{
 		// On right click clear binding if we are not remapping pad button
-		if (m_button_id == button_ids::id_pad_begin)
+		// Only allow clearing a binding if the same object was also pressed while we were not remapping
+		if (m_button_id == button_ids::id_pad_begin && static_cast<QMouseEvent*>(event)->button() == Qt::RightButton && m_clear_binding_object == object)
 		{
-			QMouseEvent* mouse_event = static_cast<QMouseEvent*>(event);
-			if (const auto button = qobject_cast<QPushButton*>(object); button && button->isEnabled() && mouse_event->button() == Qt::RightButton)
+			if (const auto button = qobject_cast<QPushButton*>(object); button && button->isEnabled())
 			{
 				if (const int button_id = m_pad_buttons->id(button); m_cfg_entries.contains(button_id))
 				{
@@ -1482,6 +1598,10 @@ void pad_settings_dialog::OnPadButtonClicked(int id)
 	m_last_pos = QCursor::pos();
 
 	m_button_id = id;
+
+	// Disable clearing of a binding while we are remapping a button
+	m_clear_binding_object = nullptr;
+
 	if (auto button = m_pad_buttons->button(m_button_id))
 	{
 		button->setText(tr("[ Waiting %1 ]").arg(MAX_SECONDS));
@@ -1525,8 +1645,6 @@ void pad_settings_dialog::ChangeHandler()
 	else
 	{
 		handler = ui->chooseHandler->currentData().toString().toStdString();
-		device = player_config->device.to_string();
-		buddy_device = player_config->buddy_device.to_string();
 	}
 
 	cfg_pad& cfg = player_config->config;
@@ -1534,6 +1652,13 @@ void pad_settings_dialog::ChangeHandler()
 	// Change and get this player's current handler.
 	if (auto& cfg_handler = player_config->handler; handler != cfg_handler.to_string())
 	{
+		// Save the config of the old handler, so the user doesn't lose their bindings.
+		// Make sure to apply the current GUI values to the config first.
+		// The device dropdown still contains the devices of the old handler, and its first entry is the one
+		// that gets selected automatically, so it doesn't have to be saved on its own.
+		ApplyCurrentPlayerConfig(m_last_player_id);
+		player_config->backup_config(ui->chooseDevice->count() > 0 ? get_pad_info(ui->chooseDevice, 0).name : std::string{});
+
 		if (!cfg_handler.from_string(handler))
 		{
 			cfg_log.error("Failed to convert input string: %s", handler);
@@ -1543,6 +1668,9 @@ void pad_settings_dialog::ChangeHandler()
 		// Initialize the new pad config's defaults
 		m_handler = pad_thread::GetHandler(player_config->handler);
 		pad_thread::InitPadConfig(cfg, cfg_handler, m_handler);
+
+		// Restore the config of the new handler if the user configured it before
+		player_config->restore_config(cfg_handler.get());
 	}
 	else
 	{
@@ -1550,6 +1678,18 @@ void pad_settings_dialog::ChangeHandler()
 	}
 
 	ensure(m_handler);
+
+#ifdef HAVE_OPENXR
+	// The OpenXR handler needs a running OpenXR session, even without a game
+	openxr::set_consumer(openxr::consumer::pad_settings, m_handler->m_type == pad_handler::openxr);
+#endif
+
+	if (!is_ldd_pad)
+	{
+		// This may be a restored device if the handler changed
+		device = player_config->device.to_string();
+		buddy_device = player_config->buddy_device.to_string();
+	}
 
 	// Get the handler's currently available devices.
 	const std::vector<pad_list_entry> device_list = m_handler->list_devices();
@@ -1570,6 +1710,9 @@ void pad_settings_dialog::ChangeHandler()
 	case pad_handler::keyboard: m_description = tooltips.gamepad_settings.keyboard; break;
 	case pad_handler::skateboard: m_description = tooltips.gamepad_settings.skateboard; break;
 	case pad_handler::move: m_description = tooltips.gamepad_settings.move; break;
+#ifdef HAVE_OPENXR
+	case pad_handler::openxr: m_description = tooltips.gamepad_settings.openxr; break;
+#endif
 #ifdef _WIN32
 	case pad_handler::xinput: m_description = tooltips.gamepad_settings.xinput; break;
 	case pad_handler::mm: m_description = tooltips.gamepad_settings.mmjoy; break;
@@ -1634,6 +1777,9 @@ void pad_settings_dialog::ChangeHandler()
 	case pad_handler::dualsense:
 	case pad_handler::skateboard:
 	case pad_handler::move:
+#ifdef HAVE_OPENXR
+	case pad_handler::openxr:
+#endif
 	{
 		const QString name_string = QString::fromStdString(m_handler->name_string());
 		for (usz i = 1; i <= m_handler->max_devices(); i++) // Controllers 1-n in GUI
@@ -1806,6 +1952,9 @@ void pad_settings_dialog::ChangeDevice(int index)
 
 void pad_settings_dialog::HandleDeviceClassChange(u32 class_id) const
 {
+	// Only show the skateboard specific buttons if the skateboard class is selected
+	ui->gb_skateboard->setVisible(class_id == CELL_PAD_PCLASS_TYPE_SKATEBOARD);
+
 	ui->chooseProduct->clear();
 
 	for (const input::product_info& product : input::get_products_by_class(class_id))
@@ -2019,7 +2168,8 @@ void pad_settings_dialog::AddConfigFile()
 		}
 		if (CreateConfigFile(QString::fromStdString(rpcs3::utils::get_input_config_dir(m_title_id)), config_name))
 		{
-			ui->chooseConfig->addItem(config_name);
+			// Insert the new configuration at its sorted position
+			ui->chooseConfig->insertItem(get_config_files().first.indexOf(config_name), config_name);
 			ui->chooseConfig->setCurrentText(config_name);
 		}
 		break;
@@ -2110,12 +2260,20 @@ void pad_settings_dialog::ApplyCurrentPlayerConfig(int new_player_id)
 	// Check for duplicate button choices
 	if (m_handler->m_type != pad_handler::null)
 	{
+		const bool is_skateboard = ui->chooseClass->currentData().toUInt() == CELL_PAD_PCLASS_TYPE_SKATEBOARD;
+
 		std::set<std::string> unique_combo_strings;
 		for (const auto& [id, button] : m_cfg_entries)
 		{
 			// Let's ignore special keys, unless we're using a keyboard
 			if (m_handler->m_type != pad_handler::keyboard &&
 				(id == button_ids::id_pressure_intensity || id == button_ids::id_analog_limiter || id == button_ids::id_orientation_reset))
+			{
+				continue;
+			}
+
+			// Let's ignore skateboard keys, unless we're using the skateboard class
+			if (!is_skateboard && id >= button_ids::id_skateboard_ir_nose && id <= button_ids::id_skateboard_tilt_right)
 			{
 				continue;
 			}
@@ -2272,6 +2430,9 @@ QString pad_settings_dialog::GetLocalizedPadHandler(const QString& original, pad
 		case pad_handler::dualsense: return tr("DualSense");
 		case pad_handler::skateboard: return tr("Skateboard");
 		case pad_handler::move: return tr("PS Move");
+#ifdef HAVE_OPENXR
+		case pad_handler::openxr: return tr("OpenXR");
+#endif
 #ifdef _WIN32
 		case pad_handler::xinput: return tr("XInput");
 		case pad_handler::mm: return tr("MMJoystick");
@@ -2297,6 +2458,19 @@ QString pad_settings_dialog::GetLocalizedPadName(pad_handler handler, const QStr
 		case pad_handler::dualsense: return tr("DualSense Pad #%0").arg(index);
 		case pad_handler::skateboard: return tr("Skateboard #%0").arg(index);
 		case pad_handler::move: return tr("PS Move #%0").arg(index);
+#ifdef HAVE_OPENXR
+		case pad_handler::openxr:
+		{
+			// See openxr_handler
+			switch (index)
+			{
+			case 1: return tr("OpenXR Controllers (both hands)");
+			case 2: return tr("OpenXR Left Controller");
+			case 3: return tr("OpenXR Right Controller");
+			default: return tr("OpenXR #%0").arg(index);
+			}
+		}
+#endif
 #ifdef _WIN32
 		case pad_handler::xinput: return tr("XInput Pad #%0").arg(index);
 		case pad_handler::mm: return tr("Joystick #%0").arg(index);
@@ -2390,6 +2564,7 @@ void pad_settings_dialog::SubscribeTooltips()
 
 	SubscribeTooltip(ui->gb_orientation_reset, tooltips.gamepad_settings.orientation_reset);
 	SubscribeTooltip(ui->gb_analog_limiter, tooltips.gamepad_settings.analog_limiter);
+	SubscribeTooltip(ui->gb_skateboard, tooltips.gamepad_settings.skateboard_buttons);
 	SubscribeTooltip(ui->gb_pressure_intensity, tooltips.gamepad_settings.pressure_intensity);
 	SubscribeTooltip(ui->gb_pressure_intensity_deadzone, tooltips.gamepad_settings.pressure_deadzone);
 	SubscribeTooltip(ui->gb_squircle, tooltips.gamepad_settings.squircle_factor);

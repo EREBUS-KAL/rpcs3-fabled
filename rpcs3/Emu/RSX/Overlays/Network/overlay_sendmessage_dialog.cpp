@@ -26,7 +26,7 @@ namespace rsx
 
 			padding->set_size(1, 1);
 			text_label->set_size(800, 40);
-			text_label->set_font("Arial", 16);
+			text_label->set_font(16);
 			text_label->set_wrap_text(true);
 
 			// Make back color transparent for text
@@ -41,14 +41,14 @@ namespace rsx
 			add_element(text_stack);
 		}
 
-		sendmessage_dialog::sendmessage_dialog() : SendMessageDialogBase()
+		sendmessage_dialog::sendmessage_dialog()
 		{
 			m_dim_background = std::make_unique<overlay_element>();
 			m_dim_background->set_size(virtual_width, virtual_height);
 			m_dim_background->back_color.a = 0.5f;
 
 			m_description = std::make_unique<label>();
-			m_description->set_font("Arial", 20);
+			m_description->set_font(20);
 			m_description->set_pos(20, 37);
 			m_description->set_text(get_localized_string(localized_string_id::CELL_NP_SENDMESSAGE_DIALOG_TITLE));
 			m_description->auto_resize();

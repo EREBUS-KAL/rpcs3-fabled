@@ -205,6 +205,34 @@ if(USE_VULKAN)
 	endif()
 endif()
 
+# OpenXR
+set(OPENXR_TARGET 3rdparty_dummy_lib)
+if(USE_OPENXR)
+	# The OpenXR loader only supports Windows, Linux, Android and Apple, and there are no desktop runtimes for Apple
+	if(ANDROID OR NOT (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+		message(STATUS "RPCS3: OpenXR is not supported on this platform")
+	elseif(NOT TARGET 3rdparty_vulkan)
+		message(WARNING "USE_OPENXR was enabled, but Vulkan is not available. RPCS3 will be compiled without OpenXR support.")
+	elseif(USE_SYSTEM_OPENXR)
+		find_package(OpenXR CONFIG)
+		if(OpenXR_FOUND)
+			message(STATUS "RPCS3: Using system OpenXR loader")
+			add_library(3rdparty_openxr INTERFACE)
+			target_link_libraries(3rdparty_openxr INTERFACE OpenXR::openxr_loader)
+			target_compile_definitions(3rdparty_openxr INTERFACE HAVE_OPENXR)
+			set(OPENXR_TARGET 3rdparty_openxr)
+		else()
+			message(WARNING "USE_SYSTEM_OPENXR was enabled, but the OpenXR loader was not found. RPCS3 will be compiled without OpenXR support.")
+		endif()
+	elseif(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/OpenXR/OpenXR-SDK/CMakeLists.txt")
+		message(WARNING "USE_OPENXR was enabled, but the OpenXR-SDK submodule is missing. RPCS3 will be compiled without OpenXR support.")
+	else()
+		message(STATUS "RPCS3: Using static OpenXR loader from 3rdparty")
+		add_subdirectory(OpenXR EXCLUDE_FROM_ALL)
+		set(OPENXR_TARGET 3rdparty_openxr)
+	endif()
+endif()
+
 # AsmJit
 add_subdirectory(asmjit EXCLUDE_FROM_ALL)
 
@@ -291,31 +319,10 @@ if(NOT ANDROID)
 	else()
 		message(STATUS "RPCS3: using builtin ffmpeg")
 		add_subdirectory(ffmpeg EXCLUDE_FROM_ALL)
-		# ffmpeg-core libraries are extracted to CMAKE_BINARY_DIR
-		set(FFMPEG_LIB_DIR "${CMAKE_BINARY_DIR}/3rdparty/ffmpeg/lib")
 
-		if (WIN32)
-			target_link_libraries(3rdparty_ffmpeg INTERFACE "Bcrypt.lib")
-		endif()
-
-		find_library(FFMPEG_LIB_AVFORMAT avformat PATHS ${FFMPEG_LIB_DIR} NO_DEFAULT_PATH)
-		find_library(FFMPEG_LIB_AVCODEC avcodec PATHS ${FFMPEG_LIB_DIR} NO_DEFAULT_PATH)
-		find_library(FFMPEG_LIB_AVUTIL avutil PATHS ${FFMPEG_LIB_DIR} NO_DEFAULT_PATH)
-		find_library(FFMPEG_LIB_SWSCALE swscale PATHS ${FFMPEG_LIB_DIR} NO_DEFAULT_PATH)
-		find_library(FFMPEG_LIB_SWRESAMPLE swresample PATHS ${FFMPEG_LIB_DIR} NO_DEFAULT_PATH)
-
-		if (FFMPEG_LIB_AVFORMAT MATCHES "FFMPEG_LIB_AVFORMAT-NOTFOUND")
-			message(FATAL_ERROR "@#$%! FFMPEG NOT FOUND! ${FFMPEG_LIB_DIR}")
-		endif()
-
-		target_link_libraries(3rdparty_ffmpeg
-		INTERFACE
-			${FFMPEG_LIB_AVFORMAT}
-			${FFMPEG_LIB_AVCODEC}
-			${FFMPEG_LIB_AVUTIL}
-			${FFMPEG_LIB_SWSCALE}
-			${FFMPEG_LIB_SWRESAMPLE}
-		)
+		# The submodule target also carries the platform system libraries
+		# (e.g. the frameworks on macOS).
+		target_link_libraries(3rdparty_ffmpeg INTERFACE ffmpeg)
 		target_include_directories(3rdparty_ffmpeg SYSTEM INTERFACE "ffmpeg/include")
 	endif()
 endif()
@@ -323,7 +330,7 @@ endif()
 
 # GLEW
 add_library(3rdparty_glew INTERFACE)
-if(NOT MSVC AND NOT ANDROID AND NOT APPLE)
+if(NOT WIN32 AND NOT ANDROID AND NOT APPLE)
 	find_package(GLEW REQUIRED)
 	target_link_libraries(3rdparty_glew INTERFACE GLEW::GLEW)
 endif()
@@ -343,9 +350,6 @@ add_subdirectory(miniupnp EXCLUDE_FROM_ALL)
 
 # RTMIDI
 add_subdirectory(rtmidi EXCLUDE_FROM_ALL)
-
-# OPENCV
-add_subdirectory(opencv EXCLUDE_FROM_ALL)
 
 # FUSION
 add_subdirectory(fusion EXCLUDE_FROM_ALL)
@@ -374,6 +378,7 @@ add_library(3rdparty::discordRPC ALIAS 3rdparty_discordRPC)
 add_library(3rdparty::faudio ALIAS ${FAUDIO_TARGET})
 add_library(3rdparty::libevdev ALIAS ${LIBEVDEV_TARGET})
 add_library(3rdparty::vulkan ALIAS ${VULKAN_TARGET})
+add_library(3rdparty::openxr ALIAS ${OPENXR_TARGET})
 add_library(3rdparty::openal ALIAS 3rdparty_openal)
 add_library(3rdparty::ffmpeg ALIAS 3rdparty_ffmpeg)
 add_library(3rdparty::glew ALIAS 3rdparty_glew)
@@ -383,6 +388,5 @@ add_library(3rdparty::soundtouch ALIAS soundtouch)
 add_library(3rdparty::sdl3 ALIAS ${SDL3_TARGET})
 add_library(3rdparty::miniupnpc ALIAS 3rdparty_miniupnpc)
 add_library(3rdparty::rtmidi ALIAS rtmidi)
-add_library(3rdparty::opencv ALIAS ${OPENCV_TARGET})
 add_library(3rdparty::fusion ALIAS Fusion)
 add_library(3rdparty::feralinteractive ALIAS 3rdparty_feralinteractive)

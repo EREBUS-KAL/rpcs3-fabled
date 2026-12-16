@@ -2,12 +2,15 @@
 #include "sys_rsx.h"
 
 #include "Emu/System.h"
+#include "Emu/system_config.h"
 #include "Emu/Cell/PPUModule.h"
 #include "Emu/Cell/ErrorCodes.h"
 #include "Emu/Cell/timers.hpp"
 #include "Emu/Memory/vm_locking.h"
 #include "Emu/RSX/Core/RSXEngLock.hpp"
 #include "Emu/RSX/Core/RSXReservationLock.hpp"
+#include "Emu/RSX/Overlays/overlay_cursor.h"
+#include "Emu/RSX/Overlays/overlay_manager.h"
 #include "Emu/RSX/RSXThread.h"
 #include "util/asm.hpp"
 #include "sys_event.h"
@@ -35,19 +38,129 @@ void fmt_class_string<sys_rsx_error>::format(std::string& out, u64 arg)
 	});
 }
 
-static u64 rsx_timeStamp()
+// Internal constants
+namespace sys_rsx_internal
+{
+	// The firmware's first context always has this id
+	constexpr u32 first_context_id = 0x5555'5555;
+}
+
+// ---- Hardware cursor ----
+// The hardware cursor is part of the display circuitry. It is not rendered directly by PGRAPH or any of the other 2D objects.
+// Emulation is implemented using the overlay system. It has a fixed 64x64 bitmap size.
+
+rsx::overlays::bitmap_cursor* _sys_rsx_get_cursor()
+{
+	if (auto manager = g_fxo->try_get<rsx::overlays::display_manager>())
+	{
+		return manager->get<rsx::overlays::bitmap_cursor>().get();
+	}
+
+	return nullptr;
+}
+
+void _sys_rsx_init_cursor_overlay()
+{
+	if (auto manager = g_fxo->try_get<rsx::overlays::display_manager>())
+	{
+		auto cursor = manager->create<rsx::overlays::bitmap_cursor>();
+		if (const auto avconfig = g_fxo->try_get<rsx::avconf>())
+		{
+			cursor->set_screen_size(
+				::narrow<u16>(avconfig->resolution_x),
+				::narrow<u16>(avconfig->resolution_y));
+		}
+	}
+}
+
+void _sys_rsx_enable_cursor_overlay()
+{
+	if (auto cursor = _sys_rsx_get_cursor())
+	{
+		cursor->enable();
+	}
+}
+
+void _sys_rsx_disable_cursor_overlay()
+{
+	if (auto cursor = _sys_rsx_get_cursor())
+	{
+		cursor->disable();
+	}
+}
+
+void _sys_rsx_move_cursor_overlay(s32 x, s32 y)
+{
+	if (auto cursor = _sys_rsx_get_cursor())
+	{
+		cursor->set_pos(x, y);
+	}
+}
+
+void _sys_rsx_update_cursor_image(u32 cursor_offset)
+{
+	if (auto cursor = _sys_rsx_get_cursor())
+	{
+		cursor->set_bitmap(cursor_offset);
+	}
+}
+
+// ---- Util ----
+
+static rsx::context* _sys_rsx_get_lv2_context(rsx::thread* render, u32 context_id)
+{
+	const auto ctx = render->find_context(context_id);
+	return ctx && ctx->fw.driver_info ? ctx : nullptr;
+}
+
+static void _sys_rsx_close_event_queue(ppu_thread& ppu, u32 event_port, u32 queue_id)
+{
+	sys_event_port_disconnect(ppu, event_port);
+	sys_event_port_destroy(ppu, event_port);
+	sys_event_queue_destroy(ppu, queue_id, SYS_EVENT_QUEUE_DESTROY_FORCE);
+}
+
+// Every sys_rsx_context_* call holds sys_rsx_mtx so that a context cannot be freed while a call uses it.
+// Lock order: sys_rsx_mtx > rsx::reservation_lock > vm::writer_lock > rsx::eng_lock.
+static bool _sys_rsx_lock_context_calls(rsx::thread* render, std::unique_lock<shared_mutex>& lock)
+{
+	if (render->is_current_thread())
+	{
+		// RSX engine thread is exempt
+		return true;
+	}
+
+	while (!lock.try_lock())
+	{
+		if (thread_ctrl::state() == thread_state::aborting)
+		{
+			return false;
+		}
+
+		thread_ctrl::wait_for(100);
+	}
+
+	return true;
+}
+
+static u64 _sys_rsx_get_timestamp()
 {
 	return get_timebased_time();
 }
 
-static void set_rsx_dmactl(rsx::thread* render, u64 get_put)
+static void _sys_rsx_dmactl(rsx::thread* render, rsx::context* ctx, u64 get_put)
 {
 	{
 		rsx::eng_lock rlock(render);
-		render->fifo_ctrl->abort();
+
+		// Abort the FIFO puller and clear the FIFO cache
+		if (render->get_context() == ctx)
+		{
+			render->fifo_ctrl->abort();
+		}
 
 		// Unconditional set
-		while (!render->new_get_put.compare_and_swap_test(u64{umax}, get_put))
+		while (!ctx->fw.new_get_put.compare_and_swap_test(u64{umax}, get_put))
 		{
 			// Wait for the first store to complete (or be aborted)
 			if (auto cpu = cpu_thread::get_current())
@@ -64,17 +177,17 @@ static void set_rsx_dmactl(rsx::thread* render, u64 get_put)
 		}
 
 		// Schedule FIFO interrupt to deal with this immediately
-		render->m_eng_interrupt_mask |= rsx::dma_control_interrupt;
+		render->eng_interrupt_mask |= rsx::dma_control_interrupt;
 	}
 
 	if (auto cpu = cpu_thread::get_current())
 	{
 		// Wait for the first store to complete (or be aborted)
-		while (render->new_get_put != usz{umax})
+		while (ctx->fw.new_get_put != usz{umax})
 		{
 			if (cpu->state & cpu_flag::exit)
 			{
-				if (render->new_get_put.compare_and_swap_test(get_put, umax))
+				if (ctx->fw.new_get_put.compare_and_swap_test(get_put, umax))
 				{
 					// Retry
 					cpu->state += cpu_flag::again;
@@ -87,35 +200,67 @@ static void set_rsx_dmactl(rsx::thread* render, u64 get_put)
 	}
 }
 
-bool rsx::thread::send_event(u64 data1, u64 event_flags, u64 data3)
+bool _sys_rsx_send_event(rsx::context* ctx, u64 data1, u64 event_flags, u64 data3, std::unique_lock<shared_mutex>* lock)
 {
+	if (!ctx->fw.driver_info)
+	{
+		// Not a lv2 context?
+		return true;
+	}
+
 	// Filter event bits, send them only if they are masked by gcm
 	// Except the upper 32-bits, they are reserved for unmapped io events and execute unconditionally
-	event_flags &= vm::_ref<RsxDriverInfo>(driver_info).handlers | 0xffff'ffffull << 32;
-
+	event_flags &= vm::_ref<RsxDriverInfo>(ctx->fw.driver_info).handlers | 0xffff'ffffull << 32;
 	if (!event_flags)
 	{
 		// Nothing to do
 		return true;
 	}
 
-	auto error = sys_event_port_send(rsx_event_port, data1, event_flags, data3);
+	// Must be externally locked before we reach here.
+	const bool owns_lock = lock && lock->owns_lock();
+	const auto context_id = ctx->id();
+	auto rsxthr = ctx->rsxthr;
+	auto cpu = get_current_cpu_thread();
 
+	auto error = sys_event_port_send(ctx->fw.rsx_event_port, data1, event_flags, data3);
 	while (error + 0u == CELL_EBUSY)
 	{
-		auto cpu = get_current_cpu_thread();
-
 		if (cpu && cpu->get_class() == thread_class::ppu)
 		{
 			// Deschedule
 			lv2_obj::sleep(*cpu, 100);
 		}
 
+		// Release the lock, dump the context
+		if (owns_lock)
+		{
+			lock->unlock();
+			ctx = nullptr;
+		}
+
 		// Wait a bit before resending event
 		thread_ctrl::wait_for(100);
 
+		if (owns_lock)
+		{
+			// Re-acquire the lock and grab the context
+			if (!_sys_rsx_lock_context_calls(rsxthr, *lock))
+			{
+				return false;
+			}
+
+			if (!(ctx = rsxthr->find_context(context_id)))
+			{
+				// Context lost
+				return false;
+			}
+		}
+
 		if (cpu && cpu->get_class() == thread_class::rsx)
+		{
 			cpu->cpu_wait({});
+		}
 
 		if (Emu.IsStopped() || (cpu && cpu->check_state()))
 		{
@@ -123,13 +268,14 @@ bool rsx::thread::send_event(u64 data1, u64 event_flags, u64 data3)
 			break;
 		}
 
-		error = sys_event_port_send(rsx_event_port, data1, event_flags, data3);
+		error = sys_event_port_send(ctx->fw.rsx_event_port, data1, event_flags, data3);
 	}
 
 	if (error + 0u == CELL_EAGAIN)
 	{
 		// Thread has aborted when sending event (VBLANK duplicates are allowed)
-		ensure((unsent_gcm_events.fetch_or(event_flags) & event_flags & ~(SYS_RSX_EVENT_VBLANK | SYS_RSX_EVENT_SECOND_VBLANK_BASE | SYS_RSX_EVENT_SECOND_VBLANK_BASE * 2)) == 0);
+		constexpr u64 vblank_event_flags = (SYS_RSX_EVENT_VBLANK | SYS_RSX_EVENT_SECOND_VBLANK_BASE | SYS_RSX_EVENT_SECOND_VBLANK_BASE * 2);
+		ensure((ctx->fw.unsent_gcm_events.fetch_or(event_flags) & event_flags & ~vblank_event_flags) == 0);
 		return false;
 	}
 
@@ -140,6 +286,71 @@ bool rsx::thread::send_event(u64 data1, u64 event_flags, u64 data3)
 
 	return true;
 }
+
+// ---- Event Queue ----
+
+void _sys_rsx_drain_event_queue(rsx::context* ctx, u64 event_flags = umax, u64 wait_timeout_ms = 1000ull)
+{
+	const auto& driverInfo = *vm::_ptr<RsxDriverInfo>(ctx->fw.driver_info);
+	const u32 rsx_queue_id = driverInfo.handler_queue;
+
+	if (const auto enabled_events = static_cast<u64>(driverInfo.handlers) | (0xffff'ffffull << 32);
+		!(enabled_events & event_flags))
+	{
+		// sys_rsx.trace("Event flag not set.");
+		return;
+	}
+
+	const auto queue = idm::get_unlocked<lv2_obj, lv2_event_queue>(rsx_queue_id);
+	if (!queue)
+	{
+		sys_rsx.error("Failed to get RSX event queue.");
+		return;
+	}
+
+	u64 start_ts = get_system_time();
+	while (true)
+	{
+		// First check if the queue is empty. This is the most likely scenario.
+		{
+			std::lock_guard lock(queue->mutex);
+			if (!queue->exists || (queue->events.empty() && queue->pq))
+			{
+				break;
+			}
+		}
+
+		// Emulator still running?
+		if (Emu.IsStopped())
+		{
+			break;
+		}
+
+		utils::spin_on_cacheline_once(queue->mutex.raw(), 0u, 100);
+
+		// Check for timeout
+		if (wait_timeout_ms == umax)
+		{
+			continue;
+		}
+
+		// If paused, reset the timeout
+		if (Emu.IsPaused())
+		{
+			start_ts = get_system_time();
+			continue;
+		}
+
+		const auto elapsed_ms = (get_system_time() - start_ts) / 1000ull;
+		if (elapsed_ms > wait_timeout_ms)
+		{
+			sys_rsx.error("RSX queue appears to be stuck. We have been waiting for %llums already. Aborting wait...", elapsed_ms);
+			break;
+		}
+	}
+}
+
+// ---- LV2 ----
 
 error_code sys_rsx_device_open(cpu_thread& cpu)
 {
@@ -191,14 +402,20 @@ error_code sys_rsx_memory_allocate(cpu_thread& cpu, vm::ptr<u32> mem_handle, vm:
 
 	cpu.state += cpu_flag::wait;
 
-	if (vm::falloc(rsx::constants::local_mem_base, size, vm::video))
-	{
-		rsx::get_current_renderer()->local_mem_size = size;
+	const u32 mem_size = static_cast<u32>(size);
 
-		if (u32 addr = rsx::get_current_renderer()->driver_info)
+	if (vm::falloc(rsx::constants::local_mem_base, mem_size, vm::video))
+	{
+		rsx::get_current_renderer()->local_mem_size = mem_size;
+
+		// Every lv2 context reports the local memory size
+		rsx::get_current_renderer()->for_each_context([&](rsx::context* ctx)
 		{
-			vm::_ptr<RsxDriverInfo>(addr)->memory_size = size;
-		}
+			if (ctx->fw.driver_info)
+			{
+				vm::_ptr<RsxDriverInfo>(ctx->fw.driver_info)->memory_size = mem_size;
+			}
+		});
 
 		*mem_addr = rsx::constants::local_mem_base;
 		*mem_handle = 0x5a5a5a5b;
@@ -223,7 +440,14 @@ error_code sys_rsx_memory_free(cpu_thread& cpu, u32 mem_handle)
 		return CELL_ENOMEM;
 	}
 
-	if (rsx::get_current_renderer()->dma_address)
+	bool in_use = false;
+
+	rsx::get_current_renderer()->for_each_context([&](rsx::context* ctx)
+	{
+		in_use |= !!ctx->fifo.dma_address;
+	});
+
+	if (in_use)
 	{
 		fmt::throw_exception("Attempting to dealloc rsx memory when the context is still being used");
 	}
@@ -249,7 +473,9 @@ error_code sys_rsx_context_allocate(cpu_thread& cpu, vm::ptr<u32> context_id, vm
 {
 	cpu.state += cpu_flag::wait;
 
-	sys_rsx.warning("sys_rsx_context_allocate(context_id=*0x%x, lpar_dma_control=*0x%x, lpar_driver_info=*0x%x, lpar_reports=*0x%x, mem_ctx=0x%llx, system_mode=0x%llx)",
+	const bool has_unknown_system_flags = (system_mode & ~0xA30) != 0;
+
+	(has_unknown_system_flags ? sys_rsx.error : sys_rsx.warning)("sys_rsx_context_allocate(context_id=*0x%x, lpar_dma_control=*0x%x, lpar_driver_info=*0x%x, lpar_reports=*0x%x, mem_ctx=0x%llx, system_mode=0x%llx)",
 		context_id, lpar_dma_control, lpar_driver_info, lpar_reports, mem_ctx, system_mode);
 
 	if (!vm::check_addr(rsx::constants::local_mem_base))
@@ -261,10 +487,19 @@ error_code sys_rsx_context_allocate(cpu_thread& cpu, vm::ptr<u32> context_id, vm
 
 	std::lock_guard lock(render->sys_rsx_mtx);
 
-	if (render->dma_address)
+	// The first context with a FIFO channel starts the device
+	bool first = true;
+	render->for_each_context([&](rsx::context* other)
 	{
-		// We currently do not support multiple contexts
-		fmt::throw_exception("sys_rsx_context_allocate was called twice");
+		first &= !other->fifo.dma_address;
+	});
+
+	// Lowest free id. Freed contexts are destroyed, so their ids come free again.
+	u32 id = sys_rsx_internal::first_context_id;
+
+	while (render->find_context(id))
+	{
+		id++;
 	}
 
 	const auto area = vm::reserve_map(vm::rsx_context, 0, 0x10000000, 0x403);
@@ -274,6 +509,8 @@ error_code sys_rsx_context_allocate(cpu_thread& cpu, vm::ptr<u32> context_id, vm
 	{
 		return CELL_ENOMEM;
 	}
+
+	rsx::context* ctx = render->create_context(id);
 
 	sys_rsx.warning("sys_rsx_context_allocate(): Mapped address 0x%x", dma_address);
 
@@ -317,7 +554,7 @@ error_code sys_rsx_context_allocate(cpu_thread& cpu, vm::ptr<u32> context_id, vm
 	driverInfo.systemModeFlags = static_cast<u32>(system_mode);
 	driverInfo.hardware_channel = 1; // * i think* this 1 for games, 0 for vsh
 
-	render->driver_info = vm::cast(*lpar_driver_info);
+	ctx->fw.driver_info = vm::cast(*lpar_driver_info);
 
 	auto &dmaControl = *vm::_ptr<RsxDmaControl>(vm::cast(*lpar_dma_control));
 	dmaControl.get = 0;
@@ -326,9 +563,9 @@ error_code sys_rsx_context_allocate(cpu_thread& cpu, vm::ptr<u32> context_id, vm
 
 	if ((false/*system_mode & something*/ || g_cfg.video.decr_memory_layout)
 		&& g_cfg.core.debug_console_mode)
-		rsx::get_current_renderer()->main_mem_size = 0x20000000; //512MB
+		ctx->fw.main_mem_size = 0x20000000; //512MB
 	else
-		rsx::get_current_renderer()->main_mem_size = 0x10000000; //256MB
+		ctx->fw.main_mem_size = 0x10000000; //256MB
 
 	vm::var<sys_event_queue_attribute_t, vm::page_allocator<>> attr;
 	attr->protocol = SYS_SYNC_PRIORITY;
@@ -336,16 +573,23 @@ error_code sys_rsx_context_allocate(cpu_thread& cpu, vm::ptr<u32> context_id, vm
 	attr->name_u64 = 0;
 
 	sys_event_port_create(cpu, vm::get_addr(&driverInfo.handler_queue), SYS_EVENT_PORT_LOCAL, 0);
-	render->rsx_event_port = driverInfo.handler_queue;
+	ctx->fw.rsx_event_port = driverInfo.handler_queue;
 	sys_event_queue_create(cpu, vm::get_addr(&driverInfo.handler_queue), attr, 0, 0x20);
-	sys_event_port_connect_local(cpu, render->rsx_event_port, driverInfo.handler_queue);
+	sys_event_port_connect_local(cpu, ctx->fw.rsx_event_port, driverInfo.handler_queue);
 
-	render->display_buffers_count = 0;
-	render->current_display_buffer = 0;
-	render->label_addr = vm::cast(*lpar_reports);
-	render->init(dma_address);
+	ctx->display_buffers_count = 0;
+	ctx->current_display_buffer = 0;
+	ctx->fw.label_addr = vm::cast(*lpar_reports);
 
-	*context_id = 0x55555555;
+	ctx->fw.is_fifo_rsx_local = !!(system_mode & 0x10);
+	render->init_context(ctx, dma_address);
+
+	if (first)
+	{
+		render->start_device();
+	}
+
+	*context_id = ctx->id();
 
 	return CELL_OK;
 }
@@ -362,41 +606,76 @@ error_code sys_rsx_context_free(ppu_thread& ppu, u32 context_id)
 
 	const auto render = rsx::get_current_renderer();
 
-	rsx::eng_lock fifo_lock(render);
 	std::scoped_lock lock(render->sys_rsx_mtx);
+	rsx::eng_lock fifo_lock(render);
 
-	const u32 dma_address = render->dma_address;
-	render->dma_address = 0;
+	const auto ctx = _sys_rsx_get_lv2_context(render, context_id);
+	if (!ctx)
+	{
+		return CELL_EINVAL;
+	}
 
-	if (context_id != 0x55555555 || !dma_address || render->state & cpu_flag::ret)
+	// The last context with a FIFO channel stops the device
+	bool last = true;
+	render->for_each_context([&](rsx::context* other)
+	{
+		last &= other == ctx || !other->fifo.dma_address;
+	});
+
+	if (!last)
+	{
+		const u32 channel_address = ctx->fifo.dma_address;
+		if (!channel_address)
+		{
+			return CELL_EINVAL;
+		}
+
+		const u32 event_port = ctx->fw.rsx_event_port;
+		const u32 queue_id = vm::_ptr<RsxDriverInfo>(ctx->fw.driver_info)->handler_queue;
+
+		fifo_lock.unlock();
+		render->free_context(context_id);
+
+		_sys_rsx_close_event_queue(ppu, event_port, queue_id);
+
+		ensure(vm::get(vm::rsx_context)->dealloc(channel_address));
+		return CELL_OK;
+	}
+
+	const u32 dma_address = std::exchange(ctx->fifo.dma_address, 0);
+	if (render->get_context() == ctx)
+	{
+		render->dma_address = 0;
+	}
+
+	if (!dma_address || render->state & cpu_flag::ret)
 	{
 		return CELL_EINVAL;
 	}
 
 	g_fxo->get<rsx::vblank_thread>() = thread_state::finished;
 
-	const u32 queue_id = vm::_ptr<RsxDriverInfo>(render->driver_info)->handler_queue;
-
 	render->state += cpu_flag::ret;
-
 	while (render->state & cpu_flag::ret)
 	{
 		thread_ctrl::wait_for(1000);
 	}
 
-	sys_event_port_disconnect(ppu, render->rsx_event_port);
-	sys_event_port_destroy(ppu, render->rsx_event_port);
-	sys_event_queue_destroy(ppu, queue_id, SYS_EVENT_QUEUE_DESTROY_FORCE);
+	const u32 event_port = ctx->fw.rsx_event_port;
+	const u32 queue_id = vm::_ptr<RsxDriverInfo>(ctx->fw.driver_info)->handler_queue;
 
-	render->label_addr = 0;
-	render->driver_info = 0;
-	render->main_mem_size = 0;
-	render->rsx_event_port = 0;
-	render->display_buffers_count = 0;
-	render->current_display_buffer = 0;
-	render->ctrl = nullptr;
+	if (render->get_context() == ctx)
+	{
+		render->ctrl = nullptr;
+	}
+
 	render->rsx_thread_running = false;
 	render->serialized = false;
+
+	fifo_lock.unlock();
+	render->free_context(context_id);
+
+	_sys_rsx_close_event_queue(ppu, event_port, queue_id);
 
 	ensure(vm::get(vm::rsx_context)->dealloc(dma_address));
 
@@ -419,23 +698,27 @@ error_code sys_rsx_context_iomap(cpu_thread& cpu, u32 context_id, u64 io, u64 ea
 
 	const auto render = rsx::get_current_renderer();
 
-	if (!size || io & 0xFFFFF || size > 0x200'00000 || size > std::min<u64>(~io, ~size) || ea & 0xFFFFF || size & 0xFFFFF)
+	if (!size || io & 0xFFFFF || size > 0x200'00000 || size > std::min<u64>(~io, ~ea) || ea & 0xFFFFF || size & 0xFFFFF)
 	{
 		return CELL_EINVAL;
 	}
 
-	if (context_id != 0x55555555 || render->main_mem_size < io + size)
+	std::scoped_lock lock(render->sys_rsx_mtx);
+
+	const auto ctx = _sys_rsx_get_lv2_context(render, context_id);
+
+	if (!ctx || ctx->fw.main_mem_size < io + size)
 	{
 		return CELL_EINVAL;
 	}
 
-	if (!render->is_fifo_idle())
+	if (!render->is_fifo_idle(ctx))
 	{
 		sys_rsx.warning("sys_rsx_context_iomap(): RSX is not idle while mapping io");
 	}
 
 	// Wait until we have no active RSX locks and reserve iomap for use. Must do so before acquiring vm lock to avoid deadlocks
-	rsx::reservation_lock<true> rsx_lock(ea, size);
+	rsx::reservation_lock<true> rsx_lock(::narrow<u32>(ea), static_cast<u32>(size));
 
 	vm::writer_lock rlock;
 
@@ -446,7 +729,7 @@ error_code sys_rsx_context_iomap(cpu_thread& cpu, u32 context_id, u64 io, u64 ea
 			return CELL_EINVAL;
 		}
 
-		if ((addr == ea || !(addr % 0x1000'0000)) && idm::check_unlocked<sys_vm_t>(sys_vm_t::find_id(addr)))
+		if ((addr == ea || !(addr % 0x1000'0000)) && idm::check_unlocked<sys_vm_t>(sys_vm_t::find_id(::narrow<u32>(addr))))
 		{
 			// Virtual memory is disallowed
 			return CELL_EINVAL;
@@ -456,7 +739,6 @@ error_code sys_rsx_context_iomap(cpu_thread& cpu, u32 context_id, u64 io, u64 ea
 	io >>= 20, ea >>= 20, size >>= 20;
 
 	rsx::eng_lock fifo_lock(render);
-	std::scoped_lock lock(render->sys_rsx_mtx);
 
 	for (u32 i = 0; i < size; i++)
 	{
@@ -464,9 +746,9 @@ error_code sys_rsx_context_iomap(cpu_thread& cpu, u32 context_id, u64 io, u64 ea
 
 		// TODO: Investigate relaxed memory ordering
 		const u32 prev_ea = table.ea[io + i];
-		table.ea[io + i].release((ea + i) << 20);
+		table.ea[io + i].release(static_cast<u32>(ea + i) << 20);
 		if (prev_ea + 1) table.io[prev_ea >> 20].release(-1); // Clear previous mapping if exists
-		table.io[ea + i].release((io + i) << 20);
+		table.io[ea + i].release(static_cast<u32>(io + i) << 20);
 	}
 
 	return CELL_OK;
@@ -491,19 +773,21 @@ error_code sys_rsx_context_iounmap(cpu_thread& cpu, u32 context_id, u64 io, u64 
 		return CELL_EINVAL;
 	}
 
-	if (context_id != 0x55555555 || render->main_mem_size < io + size)
+	std::scoped_lock lock(render->sys_rsx_mtx);
+
+	const auto ctx = _sys_rsx_get_lv2_context(render, context_id);
+
+	if (!ctx || ctx->fw.main_mem_size < io + size)
 	{
 		return CELL_EINVAL;
 	}
 
-	if (!render->is_fifo_idle())
+	if (!render->is_fifo_idle(ctx))
 	{
 		sys_rsx.warning("sys_rsx_context_iounmap(): RSX is not idle while unmapping io");
 	}
 
 	vm::writer_lock rlock;
-
-	std::scoped_lock lock(render->sys_rsx_mtx);
 
 	for (const u64 end = (io >>= 20) + (size >>= 20); io < end;)
 	{
@@ -541,37 +825,45 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 
 	const auto render = rsx::get_current_renderer();
 
-	if (!render->dma_address)
+	std::unique_lock lock(render->sys_rsx_mtx, std::defer_lock);
+	if (!_sys_rsx_lock_context_calls(render, lock))
 	{
-		return { CELL_EINVAL, "dma_address is 0" };
+		// The calling thread is stopping
+		return CELL_EAGAIN;
 	}
 
-	if (context_id != 0x55555555)
+	const auto ctx = _sys_rsx_get_lv2_context(render, context_id);
+
+	if (!ctx)
 	{
 		return { CELL_EINVAL, "context_id is 0x%x", context_id };
 	}
 
-	auto &driverInfo = *vm::_ptr<RsxDriverInfo>(render->driver_info);
+	if (!ctx->fifo.dma_address)
+	{
+		return { CELL_EINVAL, "dma_address is 0" };
+	}
+
+	auto &driverInfo = *vm::_ptr<RsxDriverInfo>(ctx->fw.driver_info);
 	switch (package_id)
 	{
-	case 0x001: // FIFO
+	case SYS_RSX_CONTEXT_ATTR_CMD_FIFO_RESET: // FIFO
 	{
 		const u64 get = static_cast<u32>(a3);
 		const u64 put = static_cast<u32>(a4);
 		const u64 get_put = put << 32 | get;
 
-		std::lock_guard lock(render->sys_rsx_mtx);
-		set_rsx_dmactl(render, get_put);
+		_sys_rsx_dmactl(render, ctx, get_put);
 		break;
 	}
-	case 0x100: // Display mode set
+	case SYS_RSX_CONTEXT_ATTR_CMD_DISPLAY_MODE: // Display mode set
 		break;
-	case 0x101: // Display sync set, cellGcmSetFlipMode
+	case SYS_RSX_CONTEXT_ATTR_CMD_DISPLAY_VSYNC: // Display sync set, cellGcmSetFlipMode
 		// a4 == 2 is vsync, a4 == 1 is hsync
 		render->requested_vsync.store(a4 == 2);
 		break;
 
-	case 0x102: // Display flip
+	case SYS_RSX_CONTEXT_ATTR_CMD_DISPLAY_FLIP: // Display flip
 	{
 		u32 flip_idx = ~0u;
 
@@ -598,9 +890,9 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		}
 		else
 		{
-			for (u32 i = 0; i < render->display_buffers_count; ++i)
+			for (u32 i = 0; i < ctx->display_buffers_count; ++i)
 			{
-				if (render->display_buffers[i].offset == a4)
+				if (ctx->display_buffers[i].offset == a4)
 				{
 					flip_idx = i;
 					break;
@@ -613,7 +905,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 			}
 		}
 
-		if (!render->request_emu_flip(flip_idx))
+		if (!render->request_emu_flip(ctx, flip_idx))
 		{
 			if (auto cpu = get_current_cpu_thread())
 			{
@@ -625,7 +917,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		}
 		break;
 	}
-	case 0x103: // Display Queue
+	case SYS_RSX_CONTEXT_ATTR_CMD_DISPLAY_QUEUE: // Display Queue
 	{
 		// NOTE: There currently seem to only be 2 active heads on PS3
 		ensure(a3 < 2);
@@ -633,8 +925,8 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		driverInfo.head[a3].lastQueuedBufferId = static_cast<u32>(a4);
 		driverInfo.head[a3].flipFlags |= 0x40000000 | (1 << a4);
 
-		render->on_frame_end(static_cast<u32>(a4));
-		if (!render->send_event(0, SYS_RSX_EVENT_QUEUE_BASE << a3, 0))
+		render->on_frame_end(ctx, static_cast<u32>(a4));
+		if (!_sys_rsx_send_event(ctx, 0, SYS_RSX_EVENT_QUEUE_BASE << a3, 0, &lock))
 		{
 			break;
 		}
@@ -645,15 +937,13 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		}
 		break;
 	}
-	case 0x104: // Display buffer
+	case SYS_RSX_CONTEXT_ATTR_CMD_DISPLAY_BUFFER: // Display buffer
 	{
 		const u8 id = a3 & 0xFF;
 		if (id > 7)
 		{
 			return LV1_ILLEGAL_PARAMETER_VALUE;
 		}
-
-		std::lock_guard lock(render->sys_rsx_mtx);
 
 		// Note: no error checking is being done
 
@@ -662,21 +952,21 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		const u32 pitch = (a5 >> 32) & 0xFFFFFFFF;
 		const u32 offset = a5 & 0xFFFFFFFF;
 
-		render->display_buffers[id].width = width;
-		render->display_buffers[id].height = height;
-		render->display_buffers[id].pitch = pitch;
-		render->display_buffers[id].offset = offset;
+		ctx->display_buffers[id].width = width;
+		ctx->display_buffers[id].height = height;
+		ctx->display_buffers[id].pitch = pitch;
+		ctx->display_buffers[id].offset = offset;
 
-		render->display_buffers_count = std::max<u32>(id + 1, render->display_buffers_count);
+		ctx->display_buffers_count = std::max<u32>(id + 1, ctx->display_buffers_count);
 		break;
 	}
-	case 0x105: // destroy buffer?
+	case SYS_RSX_CONTEXT_ATTR_CMD_DISPLAY_BUFFER_RESET: // destroy buffer?
 		break;
 
 	case 0x106: // ? (Used by cellGcmInitPerfMon)
 		break;
 
-	case 0x108: // cellGcmSetVBlankFrequency, cellGcmSetSecondVFrequency
+	case SYS_RSX_CONTEXT_ATTR_CMD_DISPLAY_VBLANK: // cellGcmSetVBlankFrequency, cellGcmSetSecondVFrequency
 		// a4 == 3, CELL_GCM_DISPLAY_FREQUENCY_59_94HZ
 		// a4 == 2, CELL_GCM_DISPLAY_FREQUENCY_SCANOUT
 		// a4 == 4, CELL_GCM_DISPLAY_FREQUENCY_DISABLE
@@ -696,7 +986,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 
 		break;
 
-	case 0x10a: // ? Involved in managing flip status through cellGcmResetFlipStatus
+	case SYS_RSX_CONTEXT_ATTR_CMD_FLIP_STATUS: // ? Involved in managing flip status through cellGcmResetFlipStatus
 	{
 		if (a3 > 7)
 		{
@@ -712,10 +1002,33 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		});
 		break;
 	}
-	case 0x10D: // Called by cellGcmInitCursor
+	case SYS_RSX_CONTEXT_ATTR_CMD_SET_CURSOR_POS:
+		// when a4=3, cellGcmSetCursorPosition(a5=xpos, a6=ypos)
+		// when a4=2, cellGcmSetCursorImageOffset(a5=offset)
+		if (a4 == 3)
+			_sys_rsx_move_cursor_overlay(static_cast<s32>(a5), static_cast<s32>(a6));
+		else if (a4 == 2)
+			_sys_rsx_update_cursor_image(static_cast<u32>(a5));
+		else
+			sys_rsx.error("Unknown subfunction 0x%llx (package=0x10b)", a4);
+		break;
+	case SYS_RSX_CONTEXT_ATTR_CMD_SET_CURSOR:
+		// when a4=1, cellGcmSetCursorEnable()
+		// when a4=2, cellGcmSetCursorDisable()
+		if (a4 == 1)
+			_sys_rsx_enable_cursor_overlay();
+		else if (a4 == 2)
+			_sys_rsx_disable_cursor_overlay();
+		else
+			sys_rsx.error("Unknown subfunction 0x%llx (package=0x10c)", a4);
+		break;
+	case SYS_RSX_CONTEXT_ATTR_CMD_CURSOR_INIT:
+		// cellGcmInitCursor(a3=1, a4=1, a5=0, a6=0)
+		ensure(a4 == 1);
+		_sys_rsx_init_cursor_overlay();
 		break;
 
-	case 0x300: // Tiles
+	case SYS_RSX_CONTEXT_ATTR_CMD_SET_TILE: // Tiles
 	{
 		//a4 high bits = ret.tile = (location + 1) | (bank << 4) | ((offset / 0x10000) << 16) | (location << 31);
 		//a4 low bits = ret.limit = ((offset + size - 1) / 0x10000) << 16 | (location << 31);
@@ -724,7 +1037,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 
 		ensure(a3 < std::size(render->tiles));
 
-		if (!render->is_fifo_idle())
+		if (!render->is_fifo_idle(ctx))
 		{
 			sys_rsx.warning("sys_rsx_context_attribute(): RSX is not idle while setting tile");
 		}
@@ -737,7 +1050,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		const u32 pitch = (((a5 >> 32) & 0xFFFFFFFF) >> 8) * 0x100;
 		const u32 comp = ((a5 & 0xFFFFFFFF) >> 26) & 0xF;
 		const u32 base = (a5 & 0xFFFFFFFF) & 0x7FF;
-		//const u32 bank = (((a4 >> 32) & 0xFFFFFFFF) >> 4) & 0xF;
+		const u32 bank = (((a4 >> 32) & 0xFFFFFFFF) >> 4) & 0x3;
 		const bool bound = ((a4 >> 32) & 0x3) != 0;
 
 		const auto range = utils::address_range32::start_length(offset, size);
@@ -753,7 +1066,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 
 			switch (location)
 			{
-			case CELL_GCM_LOCATION_MAIN: limit = render->main_mem_size; break;
+			case CELL_GCM_LOCATION_MAIN: limit = ctx->fw.main_mem_size; break;
 			case CELL_GCM_LOCATION_LOCAL: limit = render->local_mem_size; break;
 			default: fmt::throw_exception("sys_rsx_context_attribute(): Unexpected location value (location=0x%x)", location);
 			}
@@ -766,8 +1079,6 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 			// Hardcoded value in gcm
 			ensure(a5 & (1 << 30));
 		}
-
-		std::lock_guard lock(render->sys_rsx_mtx);
 
 		// When tile is going to be unbound, we can use it as a hint that the address will no longer be used as a surface and can be removed/invalidated
 		// Todo: There may be more checks such as format/size/width can could be done
@@ -793,11 +1104,11 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		tile.pitch = pitch;
 		tile.comp = comp;
 		tile.base = base;
-		tile.bank = base;
+		tile.bank = bank;
 		tile.bound = bound;
 		break;
 	}
-	case 0x301: // Depth-buffer (Z-cull)
+	case SYS_RSX_CONTEXT_ATTR_CMD_SET_ZCULL: // Depth-buffer (Z-cull)
 	{
 		//a4 high = region = (1 << 0) | (zFormat << 4) | (aaFormat << 8);
 		//a4 low = size = ((width >> 6) << 22) | ((height >> 6) << 6);
@@ -811,7 +1122,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 			return LV1_ILLEGAL_PARAMETER_VALUE;
 		}
 
-		if (!render->is_fifo_idle())
+		if (!render->is_fifo_idle(ctx))
 		{
 			sys_rsx.warning("sys_rsx_context_attribute(): RSX is not idle while setting zcull");
 		}
@@ -842,8 +1153,6 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 			ensure(a4 & (1ull << 32));
 			ensure((a6 & 0xFFFFFFFF) == 0u + ((0x2000 << 0) | (0x20 << 16)));
 		}
-
-		std::lock_guard lock(render->sys_rsx_mtx);
 
 		auto &zcull = render->zculls[a3];
 
@@ -881,14 +1190,14 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 	{
 		// we only ever use head 1 for now
 		driverInfo.head[1].flipFlags |= 0x80000000;
-		driverInfo.head[1].lastFlipTime = rsx_timeStamp(); // should rsxthread set this?
+		driverInfo.head[1].lastFlipTime = _sys_rsx_get_timestamp(); // should rsxthread set this?
 		driverInfo.head[1].flipBufferId = static_cast<u32>(a3);
 
 		// seems gcmSysWaitLabel uses this offset, so lets set it to 0 every flip
 		// NOTE: Realhw resets 16 bytes of this semaphore for some reason
-		vm::_ptr<atomic_t<u128>>(render->label_addr + 0x10)->store(u128{});
+		vm::_ptr<atomic_t<u128>>(ctx->fw.label_addr + 0x10)->store(u128{});
 
-		render->send_event(0, SYS_RSX_EVENT_FLIP_BASE << 1, 0);
+		_sys_rsx_send_event(ctx, 0, SYS_RSX_EVENT_FLIP_BASE << 1, 0, &lock);
 		break;
 	}
 	case 0xFED: // hack: vblank command
@@ -910,7 +1219,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		});
 
 		// Time point is supplied in argument 4 (todo: convert it to MFTB rate and use it)
-		const u64 current_time = rsx_timeStamp();
+		const u64 current_time = _sys_rsx_get_timestamp();
 
 
 		// Note: not atomic
@@ -924,17 +1233,30 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		if (render->enable_second_vhandler)
 			event_flags |= SYS_RSX_EVENT_SECOND_VBLANK_BASE << a3; // second vhandler
 
-		render->send_event(0, event_flags, 0);
+		_sys_rsx_send_event(ctx, 0, event_flags, 0, &lock);
 		break;
 	}
 
 	case 0xFEF: // hack: user command
 	{
-		// 'custom' invalid package id for now
-		// as i think we need custom lv1 interrupts to handle this accurately
-		// this also should probly be set by rsxthread
-		driverInfo.userCmdParam = static_cast<u32>(a4);
-		render->send_event(0, SYS_RSX_EVENT_USER_CMD, 0);
+		// NOTE: Hardware tests show that back-to-back user_cmd events execute in-order.
+		// The invocation is non-blocking but also very quick to fire.
+		if (!render->is_current_thread())
+		{
+			// RSX thread only (NV4097_SET_USER_COMMAND). It does not hold the lock, so the drain below does not block other calls.
+			return { CELL_EINVAL, "wrong thread" };
+		}
+
+		const auto intr_cause = static_cast<u32>(a4);
+		if (intr_cause != driverInfo.userCmdParam)
+		{
+			// Drain the event queue to make sure any previous callbacks have fired.
+			// The userCmdParam object is shared and we do not want to clobber it.
+			_sys_rsx_drain_event_queue(ctx, SYS_RSX_EVENT_USER_CMD);
+			driverInfo.userCmdParam = intr_cause;
+		}
+
+		_sys_rsx_send_event(ctx, 0, SYS_RSX_EVENT_USER_CMD, 0, &lock);
 		break;
 	}
 

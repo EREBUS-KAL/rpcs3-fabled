@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "Emu/system_config.h"
+#include "Emu/system_utils.hpp"
 #include "Emu/NP/np_handler.h"
 #include "Emu/Cell/PPUCallback.h"
 #include "Emu/Cell/Modules/sceNp.h"
@@ -13,6 +14,9 @@
 #include "Emu/NP/np_contexts.h"
 #include "Emu/NP/np_helpers.h"
 #include "Emu/NP/signaling_handler.h"
+#include "Emu/NP/cmrc2_entitlements.h"
+#include "Emu/NP/cmrc2_util.h"
+#include "Emu/NP/rpcn_countries.h"
 #include "Emu/RSX/Overlays/overlay_message.h"
 #include "Emu/Cell/lv2/sys_net/network_context.h"
 #include "Emu/Cell/lv2/sys_net/sys_net_helpers.h"
@@ -33,14 +37,16 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <unistd.h>
+#include <ifaddrs.h>
 #ifdef __clang__
 #pragma clang diagnostic pop
 #endif
 #endif
 
 #if defined(__FreeBSD__) || defined(__APPLE__)
-#include <ifaddrs.h>
 #include <net/if_dl.h>
+#include <net/route.h>
+#include <sys/sysctl.h>
 #endif
 
 #include "util/yaml.hpp"
@@ -479,6 +485,8 @@ namespace np
 			if (bind_ip)
 				local_ip_addr = bind_ip;
 
+			discover_route();
+
 			if (g_cfg.net.upnp_enabled)
 				upnp.upnp_enable();
 		}
@@ -497,6 +505,8 @@ namespace np
 		}
 
 		ar(is_NP_Lookup_init, is_NP_Score_init, is_NP2_init, is_NP2_Match2_init, is_NP_Auth_init, manager_cb, manager_cb_arg, std::as_bytes(std::span(&basic_handler, 1)), is_connected, is_psn_active, hostname, ether_address, local_ip_addr, public_ip_addr, dns_ip);
+
+		discover_route();
 
 		// Call init func if needed (np_memory is unaffected when an empty pool is provided)
 		init_NP(0, vm::null);
@@ -700,6 +710,124 @@ namespace np
 		return false;
 	}
 
+	void np_handler::discover_route()
+	{
+		const u32 ip = local_ip_addr;
+		u32 mask = 0;
+		u32 gateway = 0;
+
+#ifdef _WIN32
+		std::vector<u8> adapter_infos(sizeof(IP_ADAPTER_INFO));
+		ULONG size_infos = sizeof(IP_ADAPTER_INFO);
+
+		if (GetAdaptersInfo(reinterpret_cast<PIP_ADAPTER_INFO>(adapter_infos.data()), &size_infos) == ERROR_BUFFER_OVERFLOW)
+			adapter_infos.resize(size_infos);
+
+		if (GetAdaptersInfo(reinterpret_cast<PIP_ADAPTER_INFO>(adapter_infos.data()), &size_infos) == NO_ERROR && size_infos)
+		{
+			for (PIP_ADAPTER_INFO info = reinterpret_cast<PIP_ADAPTER_INFO>(adapter_infos.data()); info && !mask; info = info->Next)
+			{
+				for (PIP_ADDR_STRING addr = &info->IpAddressList; addr; addr = addr->Next)
+				{
+					in_addr conv{};
+
+					if (inet_pton(AF_INET, addr->IpAddress.String, &conv) != 1 || conv.s_addr != ip)
+						continue;
+
+					if (inet_pton(AF_INET, addr->IpMask.String, &conv) == 1)
+						mask = conv.s_addr;
+
+					if (inet_pton(AF_INET, info->GatewayList.IpAddress.String, &conv) == 1)
+						gateway = conv.s_addr;
+
+					break;
+				}
+			}
+		}
+#else
+		std::string ifname;
+		ifaddrs* ifap;
+
+		if (getifaddrs(&ifap) == 0)
+		{
+			for (ifaddrs* p = ifap; p; p = p->ifa_next)
+			{
+				if (p->ifa_addr && p->ifa_netmask && p->ifa_addr->sa_family == AF_INET && reinterpret_cast<sockaddr_in*>(p->ifa_addr)->sin_addr.s_addr == ip)
+				{
+					mask = reinterpret_cast<sockaddr_in*>(p->ifa_netmask)->sin_addr.s_addr;
+					ifname = p->ifa_name;
+					break;
+				}
+			}
+
+			freeifaddrs(ifap);
+		}
+
+#if defined(__FreeBSD__) || defined(__APPLE__)
+		int mib[] = {CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_GATEWAY};
+		usz size = 0;
+
+		if (!ifname.empty() && sysctl(mib, 6, nullptr, &size, nullptr, 0) == 0 && size)
+		{
+			std::vector<u8> routes(size);
+			const u32 ifindex = if_nametoindex(ifname.c_str());
+
+			if (sysctl(mib, 6, routes.data(), &size, nullptr, 0) == 0)
+			{
+#ifdef __APPLE__
+				constexpr usz align = sizeof(u32);
+#else
+				constexpr usz align = sizeof(long);
+#endif
+				for (usz pos = 0; pos + sizeof(rt_msghdr) <= size;)
+				{
+					const auto rtm = reinterpret_cast<const rt_msghdr*>(routes.data() + pos);
+					pos += rtm->rtm_msglen;
+
+					if (!rtm->rtm_msglen || rtm->rtm_index != ifindex || (rtm->rtm_addrs & (RTA_DST | RTA_GATEWAY)) != (RTA_DST | RTA_GATEWAY))
+						continue;
+
+					const auto dst = reinterpret_cast<const sockaddr*>(rtm + 1);
+					const auto gw = reinterpret_cast<const sockaddr*>(reinterpret_cast<const u8*>(dst) + (dst->sa_len ? utils::align<usz>(dst->sa_len, align) : align));
+
+					if (dst->sa_family == AF_INET && gw->sa_family == AF_INET && reinterpret_cast<const sockaddr_in*>(dst)->sin_addr.s_addr == 0)
+					{
+						gateway = reinterpret_cast<const sockaddr_in*>(gw)->sin_addr.s_addr;
+						break;
+					}
+				}
+			}
+		}
+#elif defined(__linux__)
+		if (fs::file route{"/proc/net/route"})
+		{
+			for (const std::string& line : fmt::split(route.to_string(), {"\n"}))
+			{
+				char name[IFNAMSIZ + 1]{};
+				u32 dest = 0;
+				u32 gw = 0;
+
+				if (std::sscanf(line.c_str(), "%16s %x %x", name, &dest, &gw) == 3 && dest == 0 && ifname == name)
+				{
+					gateway = gw;
+					break;
+				}
+			}
+		}
+#endif
+#endif
+
+		if (!mask)
+			mask = std::bit_cast<u32, be_t<u32>>(0xffffff00);
+
+		if (!gateway)
+			gateway = (ip & mask) | std::bit_cast<u32, be_t<u32>>(1);
+
+		netmask = mask;
+		default_route = gateway;
+		nph_log.notice("discover_route: netmask %s, default route %s", ip_to_string(mask), ip_to_string(gateway));
+	}
+
 	const std::array<u8, 6>& np_handler::get_ether_addr() const
 	{
 		return ether_address;
@@ -728,6 +856,16 @@ namespace np
 	u32 np_handler::get_bind_ip() const
 	{
 		return bind_ip;
+	}
+
+	u32 np_handler::get_netmask() const
+	{
+		return netmask;
+	}
+
+	u32 np_handler::get_default_route() const
+	{
+		return default_route;
 	}
 
 	s32 np_handler::get_net_status() const
@@ -789,6 +927,8 @@ namespace np
 			string_to_npid(s_npid, npid);
 			auto& sigh = g_fxo->get<named_thread<signaling_handler>>();
 			sigh.set_self_sig_info(npid);
+
+			init_commerce();
 		}
 
 		switch (g_cfg.net.psn_status)
@@ -851,6 +991,7 @@ namespace np
 			}
 
 			local_ip_addr  = std::bit_cast<u32, be_t<u32>>(rpcn->get_addr_local());
+			discover_route();
 
 			break;
 		}
@@ -861,6 +1002,8 @@ namespace np
 
 	void np_handler::terminate_NP()
 	{
+		terminate_commerce();
+
 		np_memory.release();
 
 		manager_cb = {};
@@ -1045,6 +1188,8 @@ namespace np
 
 	void np_handler::set_message_selected(SceNpBasicAttachmentDataId id, u64 msg_id)
 	{
+		std::lock_guard lock(m_mutex_selected_messages);
+
 		switch (id)
 		{
 		case SCE_NP_BASIC_SELECTED_INVITATION_DATA:
@@ -1060,6 +1205,8 @@ namespace np
 
 	std::optional<shared_ptr<std::pair<std::string, message_data>>> np_handler::get_message_selected(SceNpBasicAttachmentDataId id)
 	{
+		std::lock_guard lock(m_mutex_selected_messages);
+
 		switch (id)
 		{
 		case SCE_NP_BASIC_SELECTED_INVITATION_DATA:
@@ -1079,6 +1226,8 @@ namespace np
 
 	void np_handler::clear_message_selected(SceNpBasicAttachmentDataId id)
 	{
+		std::lock_guard lock(m_mutex_selected_messages);
+
 		switch (id)
 		{
 		case SCE_NP_BASIC_SELECTED_INVITATION_DATA:
@@ -1098,6 +1247,29 @@ namespace np
 		msg_data.print();
 
 		get_rpcn()->send_message(msg_data, npids);
+	}
+
+	bool np_handler::select_invitation(u64 msg_id)
+	{
+		const auto message = get_message(msg_id);
+
+		if (!message || message.value()->second.mainType != SCE_NP_BASIC_MESSAGE_MAIN_TYPE_INVITE)
+		{
+			rpcn_log.error("Cannot select invalid invitation: msg_id=%d", msg_id);
+			return false;
+		}
+
+		set_message_selected(SCE_NP_BASIC_SELECTED_INVITATION_DATA, msg_id);
+
+		if (sysutil_send_system_cmd(CELL_SYSUTIL_NP_INVITATION_SELECTED, 0) <= 0)
+		{
+			clear_message_selected(SCE_NP_BASIC_SELECTED_INVITATION_DATA);
+			rpcn_log.error("Failed to notify the game about selected invitation: msg_id=%d", msg_id);
+			return false;
+		}
+
+		get_rpcn()->mark_message_used(msg_id);
+		return true;
 	}
 
 	void np_handler::operator()()
@@ -1177,6 +1349,7 @@ namespace np
 					case rpcn::CommandType::GetRoomInfoGUI: reply_get_room_info_gui(req_id, error, reply_data); break;
 					case rpcn::CommandType::QuickMatchGUI: reply_quickmatch_gui(req_id, error, reply_data); break;
 					case rpcn::CommandType::SearchJoinRoomGUI: reply_searchjoin_gui(req_id, error, reply_data); break;
+					case rpcn::CommandType::GetTss: reply_get_tss(req_id, error, reply_data); break;
 					default: fmt::throw_exception("Unknown reply(%d) received!", command); break;
 					}
 				}
@@ -1609,6 +1782,32 @@ namespace np
 		}
 	}
 
+	void np_handler::rpcn_trophy_unlock(const SceNpCommunicationId& communication_id, s32 trophy_id, s64 timestamp)
+	{
+		if (!is_psn_active || g_cfg.net.psn_status != np_psn_status::psn_rpcn)
+			return;
+
+		std::lock_guard lock(mutex_rpcn);
+		if (!rpcn || !rpcn->is_authentified())
+			return;
+
+		rpcn->unlock_trophy(communication_id, trophy_id, timestamp);
+	}
+
+	std::vector<std::pair<s32, s64>> np_handler::rpcn_trophy_sync(
+		const SceNpCommunicationId& communication_id,
+		const std::vector<std::pair<s32, s64>>& local_unlocked)
+	{
+		if (!is_psn_active || g_cfg.net.psn_status != np_psn_status::psn_rpcn)
+			return {};
+
+		std::lock_guard lock(mutex_rpcn);
+		if (!rpcn || !rpcn->is_authentified())
+			return {};
+
+		return rpcn->sync_trophies(communication_id, local_unlocked);
+	}
+
 	template <typename T>
 	error_code np_handler::get_friend_presence_by_index(u32 index, SceNpUserInfo* user, T* pres)
 	{
@@ -1675,6 +1874,11 @@ namespace np
 		return np_cache.get_npid(room_id, member_id);
 	}
 
+	std::optional<u16> np_handler::local_get_memberid(u64 room_id, const SceNpId& npid)
+	{
+		return np_cache.get_memberid(room_id, npid);
+	}
+
 	std::pair<error_code, std::optional<SceNpMatching2SessionPassword>> np_handler::local_get_room_password(SceNpMatching2RoomId room_id)
 	{
 		return np_cache.get_password(room_id);
@@ -1722,6 +1926,291 @@ namespace np
 		}
 
 		return {include_onlinename, include_avatarurl};
+	}
+
+	// Commerce
+	void np_handler::init_commerce()
+	{
+		if (is_commerce_inited)
+			return;
+
+		is_commerce_inited = true;
+
+		const std::string title_id = Emu.GetTitleID();
+
+		load_owned_entitlements(title_id);
+		product_manager.load_products(title_id);
+	}
+
+	void np_handler::terminate_commerce()
+	{
+		if (!is_commerce_inited)
+			return;
+
+		const std::string title_id = Emu.GetTitleID();
+
+		save_owned_entitlements(title_id);
+		product_manager.unload_products();
+
+		is_commerce_inited = false;
+	}
+
+	commerce2::product_manager& np_handler::get_product_manager()
+	{
+		return product_manager;
+	}
+
+	bool np_handler::add_entitlements(vm::cpptr<char> entitlement_ids, u32 num_ids)
+	{
+		bool savedata_dirty = false;
+		s64 timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+
+		for (u32 i = 0; i < num_ids; ++i)
+		{
+			auto ent_id = std::string(entitlement_ids[i].get_ptr());
+
+			const std::string service_id = commerce2::get_service_id_from_entitlement_id(ent_id);
+			if (service_id.empty())
+			{
+				nph_log.error("Failed to add entitlement: could not resolve Service ID from Entitlement ID %s", ent_id);
+				continue;
+			}
+
+			auto product_data = get_product_manager().get_product_from_sku_id(ent_id);
+			if (!product_data.has_value())
+			{
+				nph_log.error("Failed to get product data from Entitlement ID: %s", ent_id);
+				continue;
+			}
+
+			commerce2::entitlement_info entitlement;
+
+			auto existing_ent = get_entitlement_info(service_id, ent_id);
+			if (existing_ent.has_value())
+			{
+				// Non-consumable already purchased
+				if (!product_data->c_info.is_consumable)
+					continue;
+
+				entitlement = std::move(existing_ent.value());
+				entitlement.remaining += product_data->c_info.consumable_count;
+			}
+			else
+			{
+				u32 ent_type = product_data->c_info.is_consumable ? SCE_NP_ENTITLEMENT_TYPE_CONSUMABLE : SCE_NP_ENTITLEMENT_TYPE_NON_CONSUMABLE;
+
+				entitlement = {
+					.id = ent_id,
+					.type = ent_type,
+					.remaining = product_data->c_info.consumable_count,
+					.consumed = 0,
+					.created_date = timestamp_ms,
+					.expire_date = -1, // Never expires for now
+				};
+			}
+
+			upsert_entitlement(service_id, entitlement);
+			savedata_dirty = true;
+		}
+
+		return savedata_dirty ? save_owned_entitlements(Emu.GetTitleID()) : true;
+	}
+
+	bool np_handler::has_entitlement(const std::string& entitlement_id) const
+	{
+		const std::string service_id = commerce2::get_service_id_from_entitlement_id(entitlement_id);
+		if (service_id.empty())
+		{
+			nph_log.error("Failed to check entitlement: could not resolve Service ID from Entitlement ID %s", entitlement_id);
+			return false;
+		}
+
+		reader_lock lock(mutex_entitlements);
+
+		const auto svc_ents = entitlements.find(service_id);
+		if (svc_ents == entitlements.end())
+		{
+			return false;
+		}
+
+		return std::any_of(svc_ents->second.begin(), svc_ents->second.end(),
+			[&entitlement_id](const commerce2::entitlement_info& ent)
+			{
+				return ent.id.compare(entitlement_id) == 0;
+			});
+	}
+
+	error_code np_handler::get_entitlement(const char* id_str, vm::ptr<SceNpEntitlement> entitlement)
+	{
+		if (current_ticket.empty())
+		{
+			nph_log.warning("No ticket found for entitlement ID list");
+			return SCE_NP_ERROR_INVALID_STATE;
+		}
+
+		auto ent_id = std::string(id_str);
+
+		const std::string service_id = commerce2::get_service_id_from_entitlement_id(ent_id);
+		if (service_id.empty())
+		{
+			nph_log.error("Failed to get entitlement: could not resolve Service ID from Entitlement ID %s", ent_id);
+			return SCE_NP_ERROR_INVALID_ARGUMENT;
+		}
+
+		auto ent_info = get_entitlement_info(service_id, ent_id);
+
+		if (!ent_info.has_value())
+		{
+			return SCE_NP_ERROR_ID_NOT_FOUND;
+		}
+
+		if (entitlement)
+		{
+			std::memset(entitlement.get_ptr(), 0, sizeof(SceNpEntitlement));
+			strcpy_trunc(entitlement->id.data, ent_id);
+
+			entitlement->created_date = ent_info->created_date;
+			entitlement->expire_date = ent_info->expire_date;
+			entitlement->type = ent_info->type;
+			entitlement->remaining_count = ent_info->remaining;
+			entitlement->consumed_count = ent_info->consumed;
+		}
+
+		return CELL_OK;
+	}
+
+	error_code np_handler::consume_entitlement(const char* service_id, const char* entitlement_id, u32 count)
+	{
+		auto ent_info = get_entitlement_info(service_id, entitlement_id);
+		if (!ent_info.has_value())
+			return SCE_NP_AUTH_ERROR_INVALID_ENTITLEMENT_ID;
+
+		if (ent_info->remaining < static_cast<s32>(count))
+			return SCE_NP_AUTH_ERROR_INVALID_CONSUMED_COUNT;
+
+		ent_info->remaining -= count;
+		ent_info->consumed += count;
+
+		upsert_entitlement(service_id, ent_info.value());
+
+		if (!save_owned_entitlements(Emu.GetTitleID()))
+			return SCE_NP_AUTH_ERROR_UNKNOWN;
+
+		return CELL_OK;
+	}
+
+	void np_handler::upsert_entitlement(const std::string& service_id, const commerce2::entitlement_info& entitlement)
+	{
+		std::lock_guard lock(mutex_entitlements);
+
+		auto& list = entitlements[service_id];
+		const auto ent_it = std::find_if(list.begin(), list.end(),
+			[&entitlement](const commerce2::entitlement_info& ent)
+			{
+				return ent.id.compare(entitlement.id) == 0;
+			});
+
+		if (ent_it == list.end())
+			list.push_back(entitlement); // Insert
+		else
+			*ent_it = entitlement;		 // Update
+	}
+
+	std::optional<commerce2::entitlement_info> np_handler::get_entitlement_info(const std::string& service_id, const std::string& entitlement_id)
+	{
+		reader_lock lock(mutex_entitlements);
+
+		const auto svc_ents = entitlements.find(service_id);
+		if (svc_ents != entitlements.end())
+		{
+			const auto ent_it = std::find_if(svc_ents->second.begin(), svc_ents->second.end(),
+				[&entitlement_id](const commerce2::entitlement_info& ent)
+				{
+					return ent.id.compare(entitlement_id) == 0;
+				});
+
+			if (ent_it != svc_ents->second.end())
+			{
+				return *ent_it;
+			}
+		}
+
+		nph_log.notice("No entitlement_info data found for Service ID: %s, Entitlement ID: %s", service_id, entitlement_id);
+		return {};
+	}
+
+	// Gets entitlements the user 'owns' for the current ticket's Service ID
+	error_code np_handler::get_entitlement_id_list(vm::ptr<SceNpEntitlementId> ids, u32 ids_size)
+	{
+		if (current_ticket.empty())
+		{
+			nph_log.warning("No ticket found for entitlement ID list");
+			return SCE_NP_ERROR_INVALID_STATE;
+		}
+
+		// Entitlements are stored against Service IDs, so only those
+		// which match the current ticket's Service ID are returned
+		const std::string service_id = current_ticket.get_service_id();
+
+		reader_lock lock(mutex_entitlements);
+
+		const auto svc_ents = entitlements.find(service_id);
+		if (svc_ents == entitlements.end())
+		{
+			return not_an_error(0);
+		}
+
+		if (ids)
+		{
+			if (ids_size != svc_ents->second.size())
+				return SCE_NP_COMMERCE2_ERROR_OUT_OF_MEMORY;
+
+			for (u32 index = 0; index < ids_size; ++index)
+			{
+				std::memset(ids[index].data, 0, sizeof(SceNpEntitlementId));
+				strcpy_trunc(ids[index].data, svc_ents->second[index].id);
+			}
+		}
+
+		// Returns number of entitlements in ticket
+		return not_an_error(svc_ents->second.size());
+	}
+
+	void np_handler::load_owned_entitlements(const std::string title_id)
+	{
+		auto parsed = commerce2::read_entitlements(title_id);
+
+		std::lock_guard lock(mutex_entitlements);
+		entitlements = std::move(parsed);
+	}
+
+	bool np_handler::save_owned_entitlements(const std::string title_id)
+	{
+		std::lock_guard save_lock(mutex_entitlements_save);
+
+		std::unordered_map<std::string, std::vector<commerce2::entitlement_info>> snapshot;
+		{
+			reader_lock lock(mutex_entitlements);
+			snapshot = entitlements;
+		}
+
+		return commerce2::write_entitlements(title_id, snapshot);
+	}
+
+	// Sets currency info
+	void np_handler::set_commerce_session_info(SceNpCommerce2SessionInfo* session)
+	{
+		const std::string country = g_cfg.net.country;
+		auto currency_info = countries::get_currency_info(country);
+
+		session->decimals = currency_info.num_decimals;
+		session->symbolPosition = currency_info.symbol_before ? SCE_NP_COMMERCE2_SYM_POS_PRE : SCE_NP_COMMERCE2_SYM_POS_POST;
+		session->symbolWithSpace = false;
+
+		std::memcpy(session->currencyCode, &currency_info.cur_code, strlen(currency_info.cur_code));
+		std::memcpy(session->decimalLetter, &currency_info.decimals, 1);
+		std::memcpy(session->currencySymbol, &currency_info.symbol, strlen(currency_info.symbol));
+		std::memcpy(session->thousandSeparator, &currency_info.thousands, 1);
 	}
 
 	void np_handler::add_gui_request(u32 req_id, u32 ctx_id)

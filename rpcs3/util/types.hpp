@@ -1,7 +1,6 @@
 #pragma once // No BOM and only basic ASCII in this header, or a neko will die
 
 #include <cstdint>
-#include <cstddef>
 #include <cstring>
 #include <type_traits>
 #include <utility>
@@ -14,6 +13,7 @@
 #include <string>
 #include <source_location>
 #include <new>
+#include <vector>
 
 #if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64) || defined(__x86_64__) || defined(__amd64__)
 #define ARCH_X64 1
@@ -23,7 +23,7 @@
 // See Arm C Language Extensions Documentation
 // Currently there is no feature macro for LSE2 specifically so we define it ourself
 // Unfortunately the __ARM_ARCH integer macro isn't universally defined so we use this hack instead
-#if defined(__ARM_ARCH_8_4__) || defined(__ARM_ARCH_8_5__) || defined(__ARM_ARCH_8_6__) || defined(__ARM_ARCH_9__)
+#if defined(__APPLE__) || defined(__ARM_ARCH_8_4__) || defined(__ARM_ARCH_8_5__) || defined(__ARM_ARCH_8_6__) || defined(__ARM_ARCH_9__)
 #define ARM_FEATURE_LSE2 1
 #endif
 #endif
@@ -54,6 +54,7 @@ using namespace std::literals;
 #define CHECK_ALIGN(type, align) static_assert(alignof(type) == align, "Invalid " #type " type alignment")
 #define CHECK_MAX_SIZE(type, size) static_assert(sizeof(type) <= size, #type " type size is too big")
 #define CHECK_SIZE_ALIGN(type, size, align) CHECK_SIZE(type, size); CHECK_ALIGN(type, align)
+#define CHECK_MEMBER_OFFSET(type, member, offset) static_assert(offsetof(type, member) == offset, "Invalid offset of " #member " in " #type)
 
 #define DECLARE(...) decltype(__VA_ARGS__) __VA_ARGS__
 
@@ -1126,6 +1127,10 @@ concept PtrCastable = requires(const volatile X* x, const volatile Y* y)
 template <typename X, typename Y> requires PtrCastable<X, Y>
 consteval bool is_same_ptr()
 {
+#ifdef __INTELLISENSE__
+	// Confuses the code editor (unlikely to catch anything useful anyway)
+	return true;
+#else
 	if constexpr (std::is_void_v<X> || std::is_void_v<Y> || std::is_same_v<std::remove_cv_t<X>, std::remove_cv_t<Y>>)
 	{
 		return true;
@@ -1155,6 +1160,7 @@ consteval bool is_same_ptr()
 
 		return result;
 	}
+#endif
 }
 
 template <typename X, typename Y> requires PtrCastable<X, Y>
@@ -1195,7 +1201,7 @@ namespace stx
 	}
 }
 
-// Read object of type T from raw pointer, array, string, vector, or any contiguous container
+// Read object of type T from array, string, vector, or any contiguous container with size boundary checks
 template <typename T, typename U>
 	requires requires(U&& array) { std::size(array); std::data(array); }
 constexpr T read_from_ptr(U&& array, usz pos = 0, std::source_location src_loc = std::source_location::current())
@@ -1223,7 +1229,7 @@ constexpr T read_from_ptr(U&& array, usz pos = 0, std::source_location src_loc =
 	return std::bit_cast<T>(buf);
 }
 
-// Read object of type T from raw pointer, array, string, vector, or any contiguous container
+// Read object of type T from raw pointer without size boundary checks
 template <typename T, typename U>
 	requires (!requires(U&& array) { std::size(array); std::data(array); })
 constexpr T read_from_ptr_unsafe(U&& array, usz pos = 0)
@@ -1418,7 +1424,7 @@ extern bool serialize(utils::serial& ar, T& obj);
 {\
 	extern void using_##name##_serialization();\
 	extern s32 get_##name##_serialization_version();\
-	return (static_cast<bool>(cond) ? (using_##name##_serialization(), 0) : get_##name##_serialization_version());\
+	return (static_cast<bool>(cond) ? (using_##name##_serialization(), s32{smax}) : get_##name##_serialization_version());\
 }()
 
 #define GET_SERIALIZATION_VERSION(name) []()\

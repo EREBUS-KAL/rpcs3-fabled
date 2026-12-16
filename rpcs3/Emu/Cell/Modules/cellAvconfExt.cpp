@@ -2,7 +2,7 @@
 #include "Emu/system_config.h"
 #include "Emu/Cell/PPUModule.h"
 #include "Emu/IdManager.h"
-#include "Emu/RSX/rsx_utils.h"
+#include "Emu/RSX/Utils/rsx_utils.h"
 #include "Utilities/StrUtil.h"
 
 #include "cellMic.h"
@@ -73,6 +73,50 @@ avconf_manager::avconf_manager()
 			{
 				device_info device {};
 				device.info.portType                  = CELL_AUDIO_IN_PORT_USB;
+				device.info.availableModeCount        = 1;
+				device.info.state                     = CELL_AUDIO_IN_DEVICE_STATE_AVAILABLE;
+				device.info.deviceId                  = 0xE11CC0DE + curindex;
+				device.info.type                      = 0xC0DEE11C;
+				device.info.availableModes[0].type    = CELL_AUDIO_IN_CODING_TYPE_LPCM;
+				device.info.availableModes[0].channel = CELL_AUDIO_IN_CHNUM_2;
+				device.info.availableModes[0].fs      = CELL_AUDIO_IN_FS_8KHZ | CELL_AUDIO_IN_FS_12KHZ | CELL_AUDIO_IN_FS_16KHZ | CELL_AUDIO_IN_FS_24KHZ | CELL_AUDIO_IN_FS_32KHZ | CELL_AUDIO_IN_FS_48KHZ;
+				device.info.deviceNumber              = curindex;
+				device.full_device_name               = mic_list[index];
+				strcpy_trunc(device.info.name, device.full_device_name);
+
+				devices.push_back(std::move(device));
+				curindex++;
+			}
+			break;
+		}
+		case microphone_handler::eye_toy:
+		{
+			for (u32 index = 0; index < mic_list.size(); index++)
+			{
+				device_info device {};
+				device.info.portType                  = CELL_AUDIO_IN_PORT_EYETOY1;
+				device.info.availableModeCount        = 1;
+				device.info.state                     = CELL_AUDIO_IN_DEVICE_STATE_AVAILABLE;
+				device.info.deviceId                  = 0xE11CC0DE + curindex;
+				device.info.type                      = 0xC0DEE11C;
+				device.info.availableModes[0].type    = CELL_AUDIO_IN_CODING_TYPE_LPCM;
+				device.info.availableModes[0].channel = CELL_AUDIO_IN_CHNUM_2;
+				device.info.availableModes[0].fs      = CELL_AUDIO_IN_FS_8KHZ | CELL_AUDIO_IN_FS_12KHZ | CELL_AUDIO_IN_FS_16KHZ | CELL_AUDIO_IN_FS_24KHZ | CELL_AUDIO_IN_FS_32KHZ | CELL_AUDIO_IN_FS_48KHZ;
+				device.info.deviceNumber              = curindex;
+				device.full_device_name               = mic_list[index];
+				strcpy_trunc(device.info.name, device.full_device_name);
+
+				devices.push_back(std::move(device));
+				curindex++;
+			}
+			break;
+		}
+		case microphone_handler::ps_eye:
+		{
+			for (u32 index = 0; index < mic_list.size(); index++)
+			{
+				device_info device {};
+				device.info.portType                  = CELL_AUDIO_IN_PORT_EYETOY2;
 				device.info.availableModeCount        = 1;
 				device.info.state                     = CELL_AUDIO_IN_DEVICE_STATE_AVAILABLE;
 				device.info.deviceId                  = 0xE11CC0DE + curindex;
@@ -230,7 +274,7 @@ error_code cellAudioInGetDeviceInfo(u32 deviceNumber, u32 deviceIndex, vm::ptr<C
 	std::lock_guard lock(av_manager.mutex);
 
 	if (deviceNumber >= av_manager.devices.size())
-		return CELL_AUDIO_OUT_ERROR_DEVICE_NOT_FOUND;
+		return CELL_AUDIO_IN_ERROR_DEVICE_NOT_FOUND;
 
 	av_manager.copy_device_info(deviceNumber, info);
 
@@ -591,6 +635,24 @@ error_code cellVideoOutGetResolutionAvailability2()
 	return CELL_OK;
 }
 
+error_code cellSysutilAvconfExt_0F8ABE05()
+{
+	UNIMPLEMENTED_FUNC(cellAvconfExt);
+	return CELL_OK;
+}
+
+error_code cellSysutilAvconfExt_2BAF4A33()
+{
+	UNIMPLEMENTED_FUNC(cellAvconfExt);
+	return CELL_OK;
+}
+
+error_code cellSysutilAvconfExt_341D9459()
+{
+	UNIMPLEMENTED_FUNC(cellAvconfExt);
+	return CELL_OK;
+}
+
 DECLARE(ppu_module_manager::cellAvconfExt)("cellSysutilAvconfExt", []()
 {
 	REG_FUNC(cellSysutilAvconfExt, cellAudioOutUnregisterDevice);
@@ -614,4 +676,7 @@ DECLARE(ppu_module_manager::cellAvconfExt)("cellSysutilAvconfExt", []()
 	REG_FUNC(cellSysutilAvconfExt, cellAudioOutGetConfiguration2);
 	REG_FUNC(cellSysutilAvconfExt, cellAudioOutConfigure2);
 	REG_FUNC(cellSysutilAvconfExt, cellVideoOutGetResolutionAvailability2);
+	REG_FNID(cellSysutilAvconfExt, 0x0F8ABE05, cellSysutilAvconfExt_0F8ABE05);
+	REG_FNID(cellSysutilAvconfExt, 0x2BAF4A33, cellSysutilAvconfExt_2BAF4A33);
+	REG_FNID(cellSysutilAvconfExt, 0x341D9459, cellSysutilAvconfExt_341D9459);
 });

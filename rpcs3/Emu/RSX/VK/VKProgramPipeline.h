@@ -22,6 +22,7 @@ namespace vk
 			input_type_storage_buffer,
 			input_type_storage_texture,
 			input_type_push_constant,
+			input_type_attachment,
 
 			// Meta
 			input_type_max_enum,
@@ -115,6 +116,7 @@ namespace vk
 			::glsl::program_domain type = ::glsl::program_domain::glsl_vertex_program;
 			VkShaderModule m_handle = VK_NULL_HANDLE;
 			std::string m_source;
+			std::string m_hash_tag;
 			std::vector<u32> m_compiled;
 
 		public:
@@ -122,6 +124,9 @@ namespace vk
 			~shader() = default;
 
 			void create(::glsl::program_domain domain, const std::string& source);
+
+			// Decompiled RSX programs: hash_tag is embedded into the GLSL and SPIR-V outputs. See glsl::get_ucode_hash_tag
+			void create(::glsl::program_domain domain, const std::string& source, std::string hash_tag);
 
 			VkShaderModule compile();
 
@@ -218,7 +223,7 @@ namespace vk
 			program(program&& other) = delete;
 			~program();
 
-			program& link(bool separate_stages);
+			program& link(VkPipelineCache pipeline_cache, bool separate_stages);
 			program& bind(const vk::command_buffer& cmd, VkPipelineBindPoint bind_point);
 
 			bool has_uniform(program_input_type type, std::string_view uniform_name);

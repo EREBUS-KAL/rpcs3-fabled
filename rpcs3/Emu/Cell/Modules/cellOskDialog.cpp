@@ -1,6 +1,9 @@
 #include "stdafx.h"
+#include "Emu/emu_callbacks.h"
 #include "Emu/System.h"
+#include "Emu/system_config.h"
 #include "Emu/Cell/PPUModule.h"
+#include "Emu/Cell/Modules/sysPrxForUser.h"
 #include "Emu/Io/interception.h"
 #include "Emu/Io/Keyboard.h"
 #include "Emu/IdManager.h"
@@ -126,21 +129,29 @@ std::shared_ptr<OskDialogBase> _get_osk_dialog(bool create)
 
 	if (create)
 	{
-		const auto init = osk.init.init();
+		auto init = osk.init.init();
 
 		if (!init)
 		{
 			return nullptr;
 		}
 
-		if (auto manager = g_fxo->try_get<rsx::overlays::display_manager>())
+		if (g_cfg.video.ui.use_qt_osk)
+		{
+			osk.dlg = g_emu_callbacks.get_osk_dialog();
+		}
+		else if (auto manager = g_fxo->try_get<rsx::overlays::display_manager>())
 		{
 			std::shared_ptr<rsx::overlays::osk_dialog> dlg = std::make_shared<rsx::overlays::osk_dialog>();
 			osk.dlg = manager->add(dlg);
 		}
-		else
+
+		if (!osk.dlg)
 		{
-			osk.dlg = Emu.GetCallbacks().get_osk_dialog();
+			// Don't stay initialized without a dialog. Otherwise every following attempt would fail as well.
+			cellOskDialog.error("Failed to create OSK dialog (use_qt_osk=%d)", g_cfg.video.ui.use_qt_osk.get());
+			init.cancel();
+			return nullptr;
 		}
 
 		return osk.dlg;
@@ -310,7 +321,7 @@ error_code cellOskDialogLoadAsync(u32 container, vm::ptr<CellOskDialogParam> dia
 
 				sysutil_register_cb([&, length = i, string_to_send = std::move(string_to_send)](ppu_thread& cb_ppu) -> s32
 				{
-					vm::var<u16[], vm::page_allocator<>> string_var(CELL_OSKDIALOG_STRING_SIZE, string_to_send.data());
+					vm::var<u16[], vm::hle_malloc_allocator> string_var(CELL_OSKDIALOG_STRING_SIZE, string_to_send.data());
 
 					const u32 return_value = ccb(cb_ppu, string_var.begin(), static_cast<s32>(length));
 					cellOskDialog.warning("osk_confirm_callback return_value=%d", return_value);
@@ -505,7 +516,7 @@ error_code cellOskDialogLoadAsync(u32 container, vm::ptr<CellOskDialogParam> dia
 			// Prepare callback variables
 			vm::var<CellOskDialogKeyMessage> keyMessage(key_message);
 			vm::var<u32> action(CELL_OSKDIALOG_CHANGE_NO_EVENT);
-			vm::var<u16[], vm::page_allocator<>> pActionInfo(::narrow<u32>(string_to_send.size()), string_to_send.data());
+			vm::var<u16[], vm::hle_malloc_allocator> pActionInfo(::narrow<u32>(string_to_send.size()), string_to_send.data());
 
 			// Create helpers for logging
 			std::u16string utf16_string(reinterpret_cast<const char16_t*>(string_to_send.data()), string_to_send.size());

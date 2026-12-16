@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "Emu/Cell/PPUCallback.h"
 #include "Emu/Cell/Modules/cellSysutil.h"
+#include "Emu/Cell/Modules/cellSysutilAvc2.h"
 #include "Emu/IdManager.h"
 #include "Emu/NP/np_handler.h"
 #include "Emu/NP/np_helpers.h"
@@ -133,6 +134,7 @@ namespace np
 
 		auto& sigh = g_fxo->get<named_thread<signaling_handler>>();
 		sigh.disconnect_sig2_users(room_id);
+		cellSysutilAvc2NotifyRoomDestroyed(room_id);
 
 		if (room_event_cb)
 		{
@@ -226,6 +228,30 @@ namespace np
 		if (noti.is_error())
 		{
 			rpcn_log.error("Received faulty RoomMessageReceived notification");
+			return;
+		}
+
+		const u32 cast_type = message_info->casttype().value();
+		const int dst_size = message_info->dst_size();
+		bool valid_destination = false;
+
+		switch (cast_type)
+		{
+		case SCE_NP_MATCHING2_CASTTYPE_BROADCAST:
+			valid_destination = dst_size == 0;
+			break;
+		case SCE_NP_MATCHING2_CASTTYPE_UNICAST:
+		case SCE_NP_MATCHING2_CASTTYPE_MULTICAST_TEAM:
+			valid_destination = dst_size == 1;
+			break;
+		case SCE_NP_MATCHING2_CASTTYPE_MULTICAST:
+			valid_destination = dst_size > 0 && dst_size <= SCE_NP_MATCHING2_ROOM_MAX_SLOT;
+			break;
+		}
+
+		if (!valid_destination || message_info->msg().size() > SCE_NP_MATCHING2_BIN_MSG_MAX_SIZE)
+		{
+			rpcn_log.error("Received malformed RoomMessageReceived notification");
 			return;
 		}
 

@@ -1,5 +1,4 @@
 #include "stdafx.h"
-#include "Emu/system_config.h"
 #include "Emu/Cell/PPUModule.h"
 #include "Emu/IdManager.h"
 
@@ -273,8 +272,8 @@ error_code cellNetCtlGetInfo(s32 code, vm::ptr<CellNetCtlInfo> info)
 	case CELL_NET_CTL_INFO_DHCP_HOSTNAME: strcpy_trunc(info->dhcp_hostname, nph.get_hostname()); break;
 	// case CELL_NET_CTL_INFO_PPPOE_AUTH_NAME: break;
 	case CELL_NET_CTL_INFO_IP_ADDRESS: strcpy_trunc(info->ip_address, np::ip_to_string(nph.get_local_ip_addr())); break; // verified on HW
-	case CELL_NET_CTL_INFO_NETMASK: strcpy_trunc(info->netmask, "255.255.255.0"); break;
-	case CELL_NET_CTL_INFO_DEFAULT_ROUTE: strcpy_trunc(info->default_route, "192.168.1.1"); break;
+	case CELL_NET_CTL_INFO_NETMASK: strcpy_trunc(info->netmask, np::ip_to_string(nph.get_netmask())); break;
+	case CELL_NET_CTL_INFO_DEFAULT_ROUTE: strcpy_trunc(info->default_route, np::ip_to_string(nph.get_default_route())); break;
 	case CELL_NET_CTL_INFO_PRIMARY_DNS: strcpy_trunc(info->primary_dns, np::ip_to_string(nph.get_dns_ip())); break;
 	case CELL_NET_CTL_INFO_SECONDARY_DNS: strcpy_trunc(info->secondary_dns, np::ip_to_string(nph.get_dns_ip())); break;
 	case CELL_NET_CTL_INFO_HTTP_PROXY_CONFIG: info->http_proxy_config = 0; break;
@@ -535,8 +534,64 @@ error_code cellGameUpdateCheckStartWithoutDialogAsyncEx(vm::ptr<CellGameUpdateCa
 	return CELL_OK;
 }
 
+error_code cellNetCtl_090597CA()
+{
+	UNIMPLEMENTED_FUNC(cellNetCtl);
+	return CELL_OK;
+}
+
+error_code cellNetCtl_29A668E6()
+{
+	UNIMPLEMENTED_FUNC(cellNetCtl);
+	return CELL_OK;
+}
+
+error_code cellNetCtl_BA18E99D()
+{
+	UNIMPLEMENTED_FUNC(cellNetCtl);
+	return CELL_OK;
+}
+
+error_code cellNetCtl_BBA7A54F()
+{
+	UNIMPLEMENTED_FUNC(cellNetCtl);
+	return CELL_OK;
+}
+
+error_code cellNetCtlMintXAddHandler()
+{
+	UNIMPLEMENTED_FUNC(cellNetCtl);
+	return CELL_OK;
+}
+
+error_code cellNetCtlMintXDelHandler()
+{
+	UNIMPLEMENTED_FUNC(cellNetCtl);
+	return CELL_OK;
+}
+
+error_code cellNetCtlMintXGetInfo()
+{
+	UNIMPLEMENTED_FUNC(cellNetCtl);
+	return CELL_OK;
+}
+
+error_code cellNetCtlMintXGetState()
+{
+	UNIMPLEMENTED_FUNC(cellNetCtl);
+	return CELL_OK;
+}
+
 DECLARE(ppu_module_manager::cellNetCtl)("cellNetCtl", []()
 {
+	static ppu_static_module cellNetCtlMintX("cellNetCtlMintX", []()
+	{
+		REG_FUNC(cellNetCtlMintX, cellNetCtlMintXAddHandler);
+		REG_FUNC(cellNetCtlMintX, cellNetCtlMintXDelHandler);
+		REG_FUNC(cellNetCtlMintX, cellNetCtlMintXGetInfo);
+		REG_FUNC(cellNetCtlMintX, cellNetCtlMintXGetState);
+	});
+
 	REG_FUNC(cellNetCtl, cellNetCtlInit);
 	REG_FUNC(cellNetCtl, cellNetCtlTerm);
 
@@ -571,4 +626,8 @@ DECLARE(ppu_module_manager::cellNetCtl)("cellNetCtl", []()
 	REG_FUNC(cellNetCtl, cellGameUpdateCheckStartAsyncEx);
 	REG_FUNC(cellNetCtl, cellGameUpdateCheckFinishAsyncEx);
 	REG_FUNC(cellNetCtl, cellGameUpdateCheckStartWithoutDialogAsyncEx);
+	REG_FNID(cellNetCtl, 0x090597CA, cellNetCtl_090597CA);
+	REG_FNID(cellNetCtl, 0x29A668E6, cellNetCtl_29A668E6);
+	REG_FNID(cellNetCtl, 0xBA18E99D, cellNetCtl_BA18E99D);
+	REG_FNID(cellNetCtl, 0xBBA7A54F, cellNetCtl_BBA7A54F);
 });

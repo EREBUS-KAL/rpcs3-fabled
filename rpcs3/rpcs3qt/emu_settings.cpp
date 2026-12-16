@@ -13,6 +13,7 @@
 #include "Emu/Io/Keyboard.h"
 
 #include "util/yaml.hpp"
+#include "util/cctype.hpp"
 #include "Utilities/File.h"
 #include "Utilities/Config.h"
 
@@ -444,7 +445,7 @@ void emu_settings::EnhanceCheckBox(QCheckBox* checkbox, emu_settings_type type)
 	}
 
 	std::string def = GetSettingDefault(type);
-	std::transform(def.begin(), def.end(), def.begin(), ::tolower);
+	std::transform(def.begin(), def.end(), def.begin(), utils::tolower<char>);
 
 	if (def != "true" && def != "false")
 	{
@@ -453,7 +454,7 @@ void emu_settings::EnhanceCheckBox(QCheckBox* checkbox, emu_settings_type type)
 	}
 
 	std::string selected = GetSetting(type);
-	std::transform(selected.begin(), selected.end(), selected.begin(), ::tolower);
+	std::transform(selected.begin(), selected.end(), selected.begin(), utils::tolower<char>);
 
 	if (selected == "true")
 	{
@@ -1141,6 +1142,8 @@ QString emu_settings::GetLocalizedSetting(const QString& original, emu_settings_
 		case microphone_handler::singstar: return tr("SingStar", "Microphone handler");
 		case microphone_handler::real_singstar: return tr("Real SingStar", "Microphone handler");
 		case microphone_handler::rocksmith: return tr("Rocksmith", "Microphone handler");
+		case microphone_handler::eye_toy: return tr("Eye Toy", "Microphone handler");
+		case microphone_handler::ps_eye: return tr("PS Eye", "Microphone handler");
 		}
 		break;
 	case emu_settings_type::KeyboardHandler:
@@ -1209,6 +1212,9 @@ QString emu_settings::GetLocalizedSetting(const QString& original, emu_settings_
 		case move_handler::fake: return tr("Fake", "Move handler");
 		case move_handler::mouse: return tr("Mouse", "Move handler");
 		case move_handler::raw_mouse: return tr("Raw Mouse", "Move handler");
+#ifdef HAVE_OPENXR
+		case move_handler::openxr: return tr("OpenXR (VR Controllers)", "Move handler");
+#endif
 #ifdef HAVE_LIBEVDEV
 		case move_handler::gun: return tr("Gun", "Gun handler");
 #endif
@@ -1236,6 +1242,13 @@ QString emu_settings::GetLocalizedSetting(const QString& original, emu_settings_
 		case ghltar_handler::null: return tr("Null", "GHLtar handler");
 		case ghltar_handler::one_controller: return tr("1 controller", "GHLtar handler");
 		case ghltar_handler::two_controllers: return tr("2 controllers", "GHLtar handler");
+		}
+		break;
+	case emu_settings_type::USIO:
+		switch (static_cast<usio_handler_mode>(index))
+		{
+		case usio_handler_mode::fighting_games: return tr("Fighting Games", "USIO mode");
+		case usio_handler_mode::shooter_games: return tr("Shooter Games", "USIO mode");
 		}
 		break;
 	case emu_settings_type::InternetStatus:
@@ -1486,6 +1499,15 @@ QString emu_settings::GetLocalizedSetting(const QString& original, emu_settings_
 		case stereo_render_mode_options::anaglyph_trioscopic: return tr("Anaglyph Green-Magenta (Trioscopic)", "3D Display Mode");
 		case stereo_render_mode_options::anaglyph_amber_blue: return tr("Anaglyph Amber-Blue (ColorCode 3D)", "3D Display Mode");
 		case stereo_render_mode_options::anaglyph_custom: return tr("Anaglyph Custom", "3D Display Mode");
+		}
+		break;
+	case emu_settings_type::OpenXRRenderMode:
+		switch (static_cast<openxr_render_mode>(index))
+		{
+		case openxr_render_mode::disabled: return tr("Disabled", "OpenXR Render Mode");
+		case openxr_render_mode::virtual_screen: return tr("Virtual Screen", "OpenXR Render Mode");
+		case openxr_render_mode::virtual_screen_stereo: return tr("Virtual Screen (3D)", "OpenXR Render Mode");
+		case openxr_render_mode::full_view: return tr("Full View", "OpenXR Render Mode");
 		}
 		break;
 	case emu_settings_type::MidiDevices:

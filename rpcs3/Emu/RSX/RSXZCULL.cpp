@@ -1,22 +1,99 @@
 #include "stdafx.h"
 #include "Core/RSXEngLock.hpp"
 #include "Core/RSXReservationLock.hpp"
+#include "Host/MM.h"
 #include "RSXThread.h"
 
 namespace rsx
 {
 	namespace reports
 	{
+		static occlusion_query_provider s_null_provider;
+
 		ZCULL_control::ZCULL_control()
+			: m_provider(&s_null_provider)
 		{
-			for (auto& query : m_occlusion_query_data)
+			for (u32 i = 0; i < occlusion_query_count; ++i)
 			{
-				m_free_occlusion_pool.push(&query);
+				m_occlusion_query_data[i].slot_index = i;
+				m_free_occlusion_pool.push(&m_occlusion_query_data[i]);
 			}
 
 			for (auto& stat : m_statistics_map)
 			{
 				stat.flags = stat.result = 0;
+			}
+		}
+
+		void ZCULL_control::set_provider(occlusion_query_provider* provider)
+		{
+			if (!provider)
+			{
+				provider = &s_null_provider;
+			}
+
+			if (provider == m_provider)
+			{
+				return;
+			}
+
+			on_provider_lost();
+			m_provider = provider;
+		}
+
+		void ZCULL_control::on_provider_lost()
+		{
+			if (m_current_task)
+			{
+				m_current_task->orphaned = true;
+			}
+
+			for (auto& writer : m_pending_writes)
+			{
+				if (writer.query)
+				{
+					writer.query->orphaned = true;
+				}
+			}
+		}
+
+		void ZCULL_control::begin_host_query(occlusion_query_info* query)
+		{
+			// New queries always start on the current provider
+			ensure(!query->orphaned);
+			m_provider->begin_occlusion_query(query);
+		}
+
+		void ZCULL_control::end_host_query(occlusion_query_info* query)
+		{
+			if (!query->orphaned)
+			{
+				m_provider->end_occlusion_query(query);
+			}
+		}
+
+		bool ZCULL_control::check_host_query(occlusion_query_info* query)
+		{
+			return query->orphaned || m_provider->check_occlusion_query_status(query);
+		}
+
+		void ZCULL_control::read_host_query(occlusion_query_info* query)
+		{
+			if (query->orphaned)
+			{
+				// Same result as the null provider
+				query->result = umax;
+				return;
+			}
+
+			m_provider->get_occlusion_query_result(query);
+		}
+
+		void ZCULL_control::discard_host_query(occlusion_query_info* query)
+		{
+			if (!query->orphaned)
+			{
+				m_provider->discard_occlusion_query(query);
 			}
 		}
 
@@ -48,14 +125,14 @@ namespace rsx
 				{
 					ensure(unit_enabled && m_current_task == nullptr);
 					allocate_new_query(ptimer);
-					begin_occlusion_query(m_current_task);
+					begin_host_query(m_current_task);
 				}
 				else
 				{
 					ensure(m_current_task);
 					if (m_current_task->num_draws)
 					{
-						end_occlusion_query(m_current_task);
+						end_host_query(m_current_task);
 						m_current_task->active = false;
 						m_current_task->pending = true;
 						m_current_task->sync_tag = m_timer++;
@@ -67,7 +144,7 @@ namespace rsx
 					}
 					else
 					{
-						discard_occlusion_query(m_current_task);
+						discard_host_query(m_current_task);
 						free_query(m_current_task);
 						m_current_task->active = false;
 					}
@@ -92,6 +169,15 @@ namespace rsx
 			{
 				// Start
 				set_active(ptimer, true, flush_queue);
+			}
+		}
+
+		void ZCULL_control::on_context_switch(class ::rsx::thread* ptimer)
+		{
+			if (host_queries_active)
+			{
+				// The incoming context's state restarts the queries if it needs them
+				set_active(ptimer, false, false);
 			}
 		}
 
@@ -136,7 +222,7 @@ namespace rsx
 			if (m_current_task && type == CELL_GCM_ZPASS_PIXEL_CNT)
 			{
 				m_current_task->owned = true;
-				end_occlusion_query(m_current_task);
+				end_host_query(m_current_task);
 				m_pending_writes.push_back({});
 
 				m_current_task->active = false;
@@ -146,7 +232,7 @@ namespace rsx
 				m_pending_writes.back().query = m_current_task;
 
 				allocate_new_query(ptimer);
-				begin_occlusion_query(m_current_task);
+				begin_host_query(m_current_task);
 			}
 			else
 			{
@@ -155,6 +241,9 @@ namespace rsx
 
 				if (m_pending_writes.empty())
 				{
+					// Immediate write, flush MM queue
+					rsx::mm_flush();
+
 					// No need to queue this if there is no pending request in the pipeline anyway
 					write(sink, ptimer->timestamp(), type, m_statistics_map[m_statistics_tag_id].result);
 					return;
@@ -173,6 +262,7 @@ namespace rsx
 					It->counter_tag = m_statistics_tag_id;
 					It->sink = sink;
 					It->type = type;
+					It->sync_tag = rsx::get_shared_tag();
 
 					if (forwarder != &(*It))
 					{
@@ -211,11 +301,13 @@ namespace rsx
 					m_current_task = m_free_occlusion_pool.top();
 					m_free_occlusion_pool.pop();
 
+					m_current_task->ctx_id = ptimer->get_context()->id();
 					m_current_task->data_type = 0;
 					m_current_task->num_draws = 0;
 					m_current_task->result = 0;
 					m_current_task->active = true;
 					m_current_task->owned = false;
+					m_current_task->orphaned = false;
 					m_current_task->sync_tag = 0;
 					m_current_task->timestamp = 0;
 
@@ -263,12 +355,12 @@ namespace rsx
 			// Discard any running queries. The results will never be read anyway.
 			if (m_current_task && m_current_task->active)
 			{
-				discard_occlusion_query(m_current_task);
+				discard_host_query(m_current_task);
 				free_query(m_current_task);
 				m_current_task->active = false;
 
 				allocate_new_query(ptimer);
-				begin_occlusion_query(m_current_task);
+				begin_host_query(m_current_task);
 			}
 
 			if (!m_pending_writes.empty())
@@ -279,7 +371,7 @@ namespace rsx
 				{
 					if (!It->sink)
 					{
-						discard_occlusion_query(It->query);
+						discard_host_query(It->query);
 						free_query(It->query);
 						valid_size--;
 						ptimer->async_tasks_pending--;
@@ -369,6 +461,9 @@ namespace rsx
 
 		void ZCULL_control::write(queued_report_write* writer, u64 timestamp, u32 value)
 		{
+			// Reports are strongly ordered.
+			rsx::mm_flush_partial(writer->sync_tag);
+
 			write(writer->sink, timestamp, writer->type, value);
 			on_report_completed(writer->sink);
 
@@ -387,7 +482,19 @@ namespace rsx
 				write(writer, ptimer->timestamp(), value);
 			}
 
-			if (writer->query && writer->query->sync_tag == ptimer->cond_render_ctrl.eval_sync_tag)
+			if (!writer->query)
+			{
+				return;
+			}
+
+			// Resolve which context this query is meant for.
+			context* owner = ptimer->get_context();
+			if (owner->id() != writer->query->ctx_id) [[unlikely]]
+			{
+				owner = ptimer->find_context(writer->query->ctx_id);
+			}
+
+			if (owner && writer->query->sync_tag == owner->cond_render.eval_sync_tag)
 			{
 				bool eval_failed;
 				if (!writer->forwarder) [[likely]]
@@ -403,7 +510,9 @@ namespace rsx
 					eval_failed = (vm::_ref<CellGcmReportData>(writer->sink).value == 0u);
 				}
 
-				ptimer->cond_render_ctrl.set_eval_result(ptimer, eval_failed);
+				// Only the bound context can have host conditional rendering active (bind_context ends it on the way out)
+				ensure(!owner->cond_render.hw_cond_active || owner == ptimer->get_context());
+				owner->cond_render.set_eval_result(ptimer, eval_failed);
 			}
 		}
 
@@ -463,13 +572,13 @@ namespace rsx
 
 					if (implemented && !have_result && query->num_draws)
 					{
-						get_occlusion_query_result(query);
+						read_host_query(query);
 						counter.result += query->result;
 					}
 					else
 					{
 						// Already have a hit, no need to retest
-						discard_occlusion_query(query);
+						discard_host_query(query);
 					}
 
 					free_query(query);
@@ -603,11 +712,11 @@ namespace rsx
 
 					if (!implemented || !query->num_draws || have_result)
 					{
-						discard_occlusion_query(query);
+						discard_host_query(query);
 					}
-					else if (force_read || check_occlusion_query_status(query))
+					else if (force_read || check_host_query(query))
 					{
-						get_occlusion_query_result(query);
+						read_host_query(query);
 						counter.result += query->result;
 					}
 					else
@@ -747,11 +856,11 @@ namespace rsx
 		query_search_result ZCULL_control::find_query(vm::addr_t sink_address, bool all)
 		{
 			query_search_result result{};
-			u32 stat_id = 0;
+			u32 stat_id = umax;
 
 			for (auto It = m_pending_writes.crbegin(); It != m_pending_writes.crend(); ++It)
 			{
-				if (stat_id) [[unlikely]]
+				if (stat_id != umax) [[unlikely]]
 				{
 					if (It->counter_tag != stat_id)
 					{
@@ -799,6 +908,8 @@ namespace rsx
 		u32 ZCULL_control::copy_reports_to(u32 start, u32 range, u32 dest)
 		{
 			u32 bytes_to_write = 0;
+			std::unordered_set<u32> unique_addresses;
+
 			const auto memory_range = utils::address_range32::start_length(start, range);
 			for (auto& writer : m_pending_writes)
 			{
@@ -807,8 +918,14 @@ namespace rsx
 
 				if (!writer.forwarder && memory_range.overlaps(writer.sink))
 				{
-					u32 address = (writer.sink - start) + dest;
+					const u32 address = (writer.sink - start) + dest;
 					writer.sink_alias.push_back(vm::cast(address));
+
+					if (!unique_addresses.contains(address))
+					{
+						bytes_to_write += sizeof(RsxReport);
+						unique_addresses.insert(address);
+					}
 				}
 			}
 
@@ -841,32 +958,38 @@ namespace rsx
 		void ZCULL_control::on_report_completed(vm::addr_t address)
 		{
 			const auto location = rsx::classify_location(address);
-			if (!m_pages_accessed[location])
-			{
-				const auto page_address = utils::page_start(static_cast<u32>(address));
-				std::scoped_lock lock(m_pages_mutex);
 
-				if (auto found = m_locked_pages[location].find(page_address);
-					found != m_locked_pages[location].end())
-				{
-					auto& page = found->second;
-
-					ensure(page.has_refs());
-					page.release();
-				}
-			}
-
+			// The flag is only raised once all page refs have been converted to in-flight reports, so a set flag can be trusted without the lock
 			if (m_pages_accessed[location])
 			{
 				m_critical_reports_in_flight--;
+				return;
 			}
+
+			std::scoped_lock lock(m_pages_mutex);
+
+			// Sanity-check
+			if (m_pages_accessed[location])
+			{
+				m_critical_reports_in_flight--;
+				return;
+			}
+
+			const auto page_address = utils::page_start(static_cast<u32>(address));
+			const auto found = m_locked_pages[location].find(page_address);
+			if (found == m_locked_pages[location].end())
+			{
+				return;
+			}
+
+			ensure(found->second.has_refs());
+			found->second.release();
 		}
 
 		void ZCULL_control::disable_optimizations(::rsx::thread*, u32 location)
 		{
 			// Externally synchronized
 			rsx_log.warning("Reports area at location %s was accessed. ZCULL optimizations will be disabled.", location_tostring(location));
-			m_pages_accessed[location] = true;
 
 			// Unlock pages
 			for (auto& p : m_locked_pages[location])
@@ -888,6 +1011,9 @@ namespace rsx
 			}
 
 			m_locked_pages[location].clear();
+
+			// Raise the flag last. Unlocked readers rely on it meaning the pages are unprotected and all refs are counted as in-flight.
+			m_pages_accessed[location] = true;
 		}
 
 		bool ZCULL_control::on_access_violation(u32 address)
@@ -901,49 +1027,49 @@ namespace rsx
 				return false;
 			}
 
-			bool need_disable_optimizations = false;
 			{
 				reader_lock lock(m_pages_mutex);
 
-				if (auto found = m_locked_pages[location].find(page_address);
-					found != m_locked_pages[location].end())
+				auto& pages = m_locked_pages[location];
+				if (auto found = pages.find(page_address);
+					found == pages.end() || found->second.prot == utils::protection::rw)
 				{
-					lock.upgrade();
+					// Not one of ours
+					return false;
+				}
 
-					auto& fault_page = m_locked_pages[location][page_address];
-					if (fault_page.prot != utils::protection::rw)
-					{
-						if (fault_page.has_refs())
-						{
-							// R/W to active block
-							need_disable_optimizations = true;    // Defer actual operation
-							m_pages_accessed[location] = true;
-						}
-						else
-						{
-							// R/W to stale block, unload it and move on
-							utils::memory_protect(vm::base(page_address), utils::get_page_size(), utils::protection::rw);
-							m_locked_pages[location].erase(page_address);
+				lock.upgrade();
 
-							return true;
-						}
-					}
+				// Sanity-check
+				const auto found = pages.find(page_address);
+				if (found == pages.end())
+				{
+					return true;
+				}
+
+				if (!found->second.has_refs())
+				{
+					// R/W to stale block, unload it and move on
+					utils::memory_protect(vm::base(page_address), utils::get_page_size(), utils::protection::rw);
+					pages.erase(found);
+					return true;
 				}
 			}
 
-			// Deadlock avoidance, do not pause RSX FIFO eng while holding the pages lock
-			if (need_disable_optimizations)
-			{
-				auto thr = rsx::get_current_renderer();
-				rsx::eng_lock rlock(thr);
-				std::scoped_lock lock(m_pages_mutex);
-				disable_optimizations(thr, location);
+			// R/W to active block. Deadlock avoidance, do not pause RSX FIFO eng while holding the pages lock.
+			auto thr = rsx::get_current_renderer();
+			rsx::eng_lock rlock(thr);
+			std::scoped_lock lock(m_pages_mutex);
 
-				thr->m_eng_interrupt_mask |= rsx::pipe_flush_interrupt;
-				return true;
+			// Sanity-check
+			if (!m_pages_accessed[location])
+			{
+				disable_optimizations(thr, location);
 			}
 
-			return false;
+			// Always request the pipe flush since the guest is polling a report that is still pending
+			thr->eng_interrupt_mask |= rsx::pipe_flush_interrupt;
+			return true;
 		}
 
 

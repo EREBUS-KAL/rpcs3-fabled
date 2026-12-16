@@ -168,15 +168,18 @@ bool config_checker::check_config(cfg_mode mode, QString content_or_serial, QStr
 			}
 		}
 
-		if (mode == cfg_mode::database_config && !m_db_config.empty())
+		if (!m_db_config.empty())
 		{
-			gui_log.notice("config_checker: Applying database config: %s", custom_config_path);
-
-			if (!config->from_string(m_db_config))
+			if (mode == cfg_mode::database_config)
 			{
-				gui_log.error("config_checker: Failed to apply database config:\n%s", m_db_config);
-				result = tr("Failed to apply database config!");
-				return false;
+				gui_log.notice("config_checker: Applying database config: %s", custom_config_path);
+
+				if (!config->from_string(m_db_config))
+				{
+					gui_log.error("config_checker: Failed to apply database config:\n%s", m_db_config);
+					result = tr("Failed to apply database config!");
+					return false;
+				}
 			}
 
 			config_db_only = std::make_unique<cfg_root>();
@@ -296,13 +299,8 @@ bool config_checker::check_config(cfg_mode mode, QString content_or_serial, QStr
 				{
 					fmt::append(diff, "%s:<br>", base->get_name());
 
-					midi_creator mc {};
-
-					mc.parse_devices(def);
-					const std::array<midi_device, max_midi_devices> def_devices = mc.get_selection_list();
-
-					mc.parse_devices(val);
-					const std::array<midi_device, max_midi_devices>& devices = mc.get_selection_list();
+					const std::array<midi_device, max_midi_devices> def_devices = midi_creator::parse_device_selection(def);
+					const std::array<midi_device, max_midi_devices> devices = midi_creator::parse_device_selection(val);
 
 					for (usz i = 0; i < devices.size(); i++)
 					{
@@ -321,13 +319,8 @@ bool config_checker::check_config(cfg_mode mode, QString content_or_serial, QStr
 				{
 					fmt::append(diff, "%s:<br>", base->get_name());
 
-					microphone_creator mc {};
-
-					mc.parse_devices(def);
-					const std::array<std::string, 4> def_devices = mc.get_selection_list();
-
-					mc.parse_devices(val);
-					const std::array<std::string, 4>& devices = mc.get_selection_list();
+					const std::array<std::string, 4> def_devices = microphone_creator::parse_device_selection(def);
+					const std::array<std::string, 4> devices = microphone_creator::parse_device_selection(val);
 
 					for (usz i = 0; i < devices.size(); i++)
 					{

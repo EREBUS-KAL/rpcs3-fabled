@@ -358,6 +358,8 @@ void fmt_class_string<microphone_handler>::format(std::string& out, u64 arg)
 		case microphone_handler::singstar: return "SingStar";
 		case microphone_handler::real_singstar: return "Real SingStar";
 		case microphone_handler::rocksmith: return "Rocksmith";
+		case microphone_handler::eye_toy: return "Eye Toy";
+		case microphone_handler::ps_eye: return "PS Eye";
 		}
 
 		return unknown;
@@ -444,6 +446,9 @@ void fmt_class_string<move_handler>::format(std::string& out, u64 arg)
 		case move_handler::fake: return "Fake";
 		case move_handler::mouse: return "Mouse";
 		case move_handler::raw_mouse: return "Raw Mouse";
+#ifdef HAVE_OPENXR
+		case move_handler::openxr: return "OpenXR";
+#endif
 #ifdef HAVE_LIBEVDEV
 		case move_handler::gun: return "Gun";
 #endif
@@ -514,6 +519,21 @@ void fmt_class_string<ghltar_handler>::format(std::string& out, u64 arg)
 
 		return unknown;
 	});
+}
+
+template <>
+void fmt_class_string<usio_handler_mode>::format(std::string& out, u64 arg)
+{
+	format_enum(out, arg, [](auto value)
+		{
+			switch (value)
+			{
+			case usio_handler_mode::fighting_games: return "Fighting Games";
+			case usio_handler_mode::shooter_games: return "Shooter Games";
+			}
+
+			return unknown;
+		});
 }
 
 template <>
@@ -686,6 +706,23 @@ void fmt_class_string<stereo_render_mode_options>::format(std::string& out, u64 
 
 			return unknown;
 		});
+}
+
+template <>
+void fmt_class_string<openxr_render_mode>::format(std::string& out, u64 arg)
+{
+	format_enum(out, arg, [](openxr_render_mode value)
+	{
+		switch (value)
+		{
+		case openxr_render_mode::disabled: return "Disabled";
+		case openxr_render_mode::virtual_screen: return "Virtual Screen";
+		case openxr_render_mode::virtual_screen_stereo: return "Virtual Screen 3D";
+		case openxr_render_mode::full_view: return "Full View";
+		}
+
+		return unknown;
+	});
 }
 
 template <>

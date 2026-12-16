@@ -41,20 +41,23 @@ enum class emu_settings_type
 	SleepTimersAccuracy,
 	ClocksScale,
 	PerformanceReport,
-	PPUNJFixup,
 	PPUVNANFixup,
 	AccurateDFMA,
 	AccuratePPUSAT,
 	AccuratePPUNJ,
 	AccuratePPUVNAN,
 	AccuratePPUFPCC,
+	AccuratePPUVEST,
 	MaxPreemptCount,
 	SPUProfiler,
 	DisableSpinOptimization,
 	EnabledSPUEventsBusyLoop,
 	PPUReservationPriorityOverSPUs,
+	AccurateSpuReservations,
+	SPUMmioDelay,
+	PPUEventWakeUpDelay,
 
-	// Graphics
+	// Video
 	Renderer,
 	Resolution,
 	AspectRatio,
@@ -85,6 +88,7 @@ enum class emu_settings_type
 	ShaderPrecisionQuality,
 	StereoRenderEnabled,
 	StereoRenderMode,
+	OpenXRRenderMode,
 	ScreenSize,
 	AnisotropicFilterOverride,
 	TextureLodBias,
@@ -112,7 +116,11 @@ enum class emu_settings_type
 	DisableAsyncHostMM,
 	UseReBAR,
 	RecordWithOverlays,
+	DisableHWBlending,
 	DisableHWTexelRemapping,
+	DisableBlitEngineScaling,
+	RenderNativeInterface,
+	UseQtOsk,
 
 	// Anaglyph Matrix
 	CustomAnaglyphMatrixLeft,
@@ -153,6 +161,7 @@ enum class emu_settings_type
 	AudioDevice,
 	AudioChannelLayout,
 	MasterVolume,
+	VoiceChatMicVolume,
 	EnableBuffering,
 	LowLatencyStreaming,
 	AudioBufferDuration,
@@ -178,6 +187,7 @@ enum class emu_settings_type
 	Buzz,
 	Turntable,
 	GHLtar,
+	USIO,
 	MidiDevices,
 	SDLMappings,
 	MouseBasedGyro,
@@ -189,10 +199,10 @@ enum class emu_settings_type
 	StartOnBoot,
 	PauseOnFocusLoss,
 	StartGameFullscreen,
+	StartBigPictureModeOnBoot,
 	PreventDisplaySleep,
 	ShowTrophyPopups,
 	ShowRpcnPopups,
-	UseNativeInterface,
 	UseRecursiveScan,
 	ShowShaderCompilationHint,
 	ShowPPUCompilationHint,
@@ -217,6 +227,7 @@ enum class emu_settings_type
 	DeriveMacFromPsid,
 	PSNCountry,
 	EnableClans,
+	EnableVoiceChat,
 
 	// System
 	LicenseArea,
@@ -226,12 +237,16 @@ enum class emu_settings_type
 	DateFormat,
 	TimeFormat,
 	ConsoleTimeOffset,
+	HDDModelName,
+	HDDSerialNumber,
 
 	// VFS
 	EnableHostRoot,
 	EmptyHdd0Tmp,
 	LimitCacheSize,
 	MaximumCacheSize,
+	EmulateHddSpeed,
+	EmulateBdvdSpeed,
 
 	// Log
 	Log,

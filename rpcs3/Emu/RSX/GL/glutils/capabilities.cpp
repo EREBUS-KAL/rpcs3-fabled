@@ -2,6 +2,7 @@
 #include "capabilities.h"
 
 #include "Utilities/StrUtil.h"
+#include "util/cctype.hpp"
 #include "Emu/system_config.h"
 
 #include <unordered_set>
@@ -95,6 +96,23 @@ namespace gl
 
 		CHECK_EXTENSION_SUPPORT(ARB_shader_storage_buffer_object);
 
+		CHECK_EXTENSION_SUPPORT(ARB_framebuffer_no_attachments);
+
+		CHECK_EXTENSION_SUPPORT(ARB_robustness);
+
+		// Used to share frames with the OpenXR handler
+		CHECK_EXTENSION_SUPPORT(EXT_memory_object);
+
+		CHECK_EXTENSION_SUPPORT(EXT_memory_object_win32);
+
+		CHECK_EXTENSION_SUPPORT(EXT_memory_object_fd);
+
+		CHECK_EXTENSION_SUPPORT(EXT_semaphore);
+
+		CHECK_EXTENSION_SUPPORT(EXT_semaphore_win32);
+
+		CHECK_EXTENSION_SUPPORT(EXT_semaphore_fd);
+
 #undef CHECK_EXTENSION_SUPPORT
 
 		// Set GLSL version
@@ -118,7 +136,7 @@ namespace gl
 		// Workaround for intel drivers which have terrible capability reporting
 		if (!vendor_string.empty())
 		{
-			std::transform(vendor_string.begin(), vendor_string.end(), vendor_string.begin(), ::tolower);
+			std::transform(vendor_string.begin(), vendor_string.end(), vendor_string.begin(), utils::tolower<char>);
 		}
 		else
 		{

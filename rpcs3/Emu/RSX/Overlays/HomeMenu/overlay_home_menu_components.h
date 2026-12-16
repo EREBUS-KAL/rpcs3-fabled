@@ -5,7 +5,7 @@
 #include "Emu/RSX/Overlays/overlay_select.h"
 #include "Emu/RSX/Overlays/overlay_slider.h"
 
-#include "Emu/System.h"
+#include "Emu/emu_callbacks.h"
 #include "Utilities/Config.h"
 
 #include "overlay_home_icons.h"
@@ -64,7 +64,7 @@ namespace rsx
 
 				padding->set_size(1, 1);
 				title->set_size(available_width, menu_entry_height);
-				title->set_font("Arial", 16);
+				title->set_font(16);
 				title->set_wrap_text(true);
 				title->align_text(text_align::left);
 
@@ -108,12 +108,14 @@ namespace rsx
 		{
 		public:
 			home_menu_checkbox(cfg::_bool* setting, const std::string& text);
+			home_menu_checkbox(std::function<bool()> getter, const std::string& text);
 
 			void set_size(u16 w, u16 h = element_height) override;
 			compiled_resource& get_compiled() override;
 
 		private:
 			checkbox* m_checkbox = nullptr;
+			std::function<bool()> m_getter;
 		};
 
 		template <typename T>
@@ -125,7 +127,7 @@ namespace rsx
 			{
 				for (size_t index = 0; index < setting->size(); index++)
 				{
-					auto translated = Emu.GetCallbacks().get_localized_setting(home_menu_setting<T, cfg::_enum<T>>::m_setting, static_cast<u32>(index));
+					auto translated = g_emu_callbacks.get_localized_setting(home_menu_setting<T, cfg::_enum<T>>::m_setting, static_cast<u32>(index));
 					m_options.emplace_back(std::move(translated));
 				}
 			}
@@ -140,7 +142,7 @@ namespace rsx
 
 				const auto current = fmt::format("%s", setting->get());
 				const auto list = setting->to_list();
-				for (s32 index = 0; index <= static_cast<s32>(list.size()); ++index)
+				for (s32 index = 0; index < static_cast<s32>(list.size()); ++index)
 				{
 					if (list[index] != current)
 					{
