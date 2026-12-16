@@ -2740,8 +2740,9 @@ namespace song_layer::formats
 		}
 	}
 
-	// Converts a .chart to a Rock Band MIDI at 480 ticks per beat: TEMPO TRACK, PART GUITAR (from the
-	// *Single tracks), PART DRUMS, EVENTS, BEAT and a minimal VENUE. What Rock Band has no place for is
+	// Converts a .chart to a Rock Band MIDI at 480 ticks per beat: TEMPO TRACK, PART GUITAR, PART BASS and
+	// PART KEYS (from the *Single, *DoubleBass and *Keyboard tracks), PART DRUMS, EVENTS, BEAT and a
+	// minimal VENUE. What Rock Band has no place for is
 	// mapped or dropped and listed in notes: taps become forced HOPOs, open notes become green with the
 	// passage around them moved up a lane (an open note under a chord is dropped), lyrics are not
 	// converted (they carry no pitch). Where Onyx (the usual converter) has a rule for the same problem,
@@ -2939,18 +2940,26 @@ namespace song_layer::formats
 
 		std::vector<midi_track> parts;
 
-		// ---- Guitar ----
-		if (const auto* phrases = phrases_from("Single"))
+		// ---- Guitar, bass and keys: the five-fret tracks. Keys have no HOPOs in Rock Band, so they get
+		// no force markers; otherwise all three follow the same rules ----
+		const auto five_fret = [&](std::string_view instrument, std::string_view part, std::string_view label, bool keys)
 		{
+			const auto* phrases = phrases_from(instrument);
+
+			if (!phrases)
+			{
+				return;
+			}
+
 			detail::track_builder track;
-			track.text(0, "PART GUITAR", 0x03);
+			track.text(0, part, 0x03);
 			std::vector<detail::out_note> notes;
 			std::size_t taps = 0, opens_green = 0, opens_dropped = 0, opens_shifted = 0;
 			std::vector<std::string> filled;
 
 			for (int d = 0; d < 4; d++)
 			{
-				const auto* section = pick("Single", d, filled);
+				const auto* section = pick(instrument, d, filled);
 
 				if (!section)
 				{
@@ -3098,9 +3107,12 @@ namespace song_layer::formats
 						notes.push_back({g.at, g.length, static_cast<std::uint8_t>(bases[d] + f)});
 					}
 
-					// Every note gets a force marker, so the game's own HOPO rule never decides
-					const std::uint32_t marker = std::clamp<std::uint32_t>(g.next - g.at, 1, detail::short_note);
-					track.note(g.at, marker, static_cast<std::uint8_t>(bases[d] + (g.hopo ? 5 : 6)));
+					// Every guitar or bass note gets a force marker, so the game's own HOPO rule never decides
+					if (!keys)
+					{
+						const std::uint32_t marker = std::clamp<std::uint32_t>(g.next - g.at, 1, detail::short_note);
+						track.note(g.at, marker, static_cast<std::uint8_t>(bases[d] + (g.hopo ? 5 : 6)));
+					}
 				}
 			}
 
@@ -3125,20 +3137,24 @@ namespace song_layer::formats
 				}
 			}
 
-			note_filled("guitar", filled);
+			note_filled(label, filled);
 
-			if (taps)
+			if (taps && !keys)
 			{
-				result.notes.push_back(std::to_string(taps) + " tap note(s) made forced HOPOs");
+				result.notes.push_back(std::string(label) + ": " + std::to_string(taps) + " tap note(s) made forced HOPOs");
 			}
 
 			if (opens_green || opens_dropped)
 			{
-				result.notes.push_back(std::to_string(opens_green) + " open note(s) made green (" + std::to_string(opens_shifted) + " note(s) around them moved up a lane to keep their shape), " + std::to_string(opens_dropped) + " under a chord dropped");
+				result.notes.push_back(std::string(label) + ": " + std::to_string(opens_green) + " open note(s) made green (" + std::to_string(opens_shifted) + " note(s) around them moved up a lane to keep their shape), " + std::to_string(opens_dropped) + " under a chord dropped");
 			}
 
 			parts.push_back(track.build());
-		}
+		};
+
+		five_fret("Single", "PART GUITAR", "guitar", false);
+		five_fret("DoubleBass", "PART BASS", "bass", false);
+		five_fret("Keyboard", "PART KEYS", "keys", true);
 
 		// ---- Drums ----
 		if (const auto* phrases = phrases_from("Drums"))
@@ -3356,13 +3372,18 @@ namespace song_layer::formats
 
 		if (parts.empty() || first_note == UINT64_MAX)
 		{
-			result.error = "no guitar or drum notes";
+			result.error = "no guitar, bass, keys or drum notes";
 			return result;
 		}
 
-		if (find("ExpertDoubleBass") || find("ExpertKeyboard") || find("ExpertDoubleRhythm"))
+		const std::pair<std::string_view, std::string_view> unconverted[]{{"DoubleRhythm", "rhythm guitar"}, {"DoubleGuitar", "co-op lead guitar"}, {"GHLGuitar", "six-fret guitar"}, {"GHLBass", "six-fret bass"}};
+
+		for (const auto& [suffix, what] : unconverted)
 		{
-			result.notes.push_back("bass, rhythm and keys tracks are not converted yet");
+			if (phrases_from(suffix))
+			{
+				result.notes.push_back(std::string(what) + " is not converted (Rock Band has no part for it)");
+			}
 		}
 
 		// Song structure: music_start at the measure of the first note, music_end at the measure after
