@@ -1386,14 +1386,15 @@ spu_runtime::spu_runtime()
 	else if (g_cfg.core.spu_llvm_object_cache && g_cfg.core.spu_decoder == spu_decoder_type::llvm)
 	{
 		// Compiled objects are found again by module name (the SPU program's hash), so the folder must change
-		// whenever anything else that shapes the generated code does: the build, the host CPU, the settings
-		// codegen reads, and the calibrated TSC frequency, which the code holds as a constant. (Host addresses
-		// are not baked in while this is on: g_timebase_offs is read through a call, everything else by name.)
+		// whenever anything else that shapes the generated code does: the build, the host CPU, and the settings
+		// codegen reads. Nothing that varies between launches is baked in while this is on: host functions and
+		// patchpoints are linked by name, and the decrementer calls get_timebased_time() instead of holding the
+		// TSC frequency and g_timebase_offs's address as constants. Only whether the TSC is usable picks a path.
 		std::string key = rpcs3::get_verbose_version();
 		fmt::append(key, "\n%s\n%s\n", jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()), utils::get_cpu_brand());
 		key += g_cfg.core.to_string();
 		key += g_cfg.savestate.to_string();
-		fmt::append(key, "\nstrict=%s\ntsc=%u\n", g_cfg.video.strict_rendering_mode.to_string(), utils::get_tsc_freq());
+		fmt::append(key, "\nstrict=%s\ntsc=%s\n", g_cfg.video.strict_rendering_mode.to_string(), utils::get_tsc_freq() != 0);
 
 		sha1_context ctx;
 		u8 output[20];
