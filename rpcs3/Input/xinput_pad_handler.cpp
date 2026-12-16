@@ -499,6 +499,20 @@ PadHandlerBase::connection xinput_pad_handler::update_connection(const std::shar
 	if (!dev)
 		return connection::disconnected;
 
+	// rpcs3-fabled: pads are polled every millisecond, and XInput re-enumerates devices on every call
+	// for an empty slot (about 50 us of CPU each). Microsoft's guidance is to look for new controllers
+	// every few seconds instead, so a slot that was empty is re-checked at most once a second, as the
+	// SDL handler already does.
+	if (dev->state != ERROR_SUCCESS)
+	{
+		const steady_clock::time_point now = steady_clock::now();
+
+		if (now - dev->last_reconnect_attempt < 1s)
+			return connection::disconnected;
+
+		dev->last_reconnect_attempt = now;
+	}
+
 	dev->state = ERROR_NOT_CONNECTED;
 	dev->state_scp = {};
 	dev->state_base = {};
@@ -529,11 +543,22 @@ void xinput_pad_handler::get_extended_info(const pad_ensemble& binding)
 
 	const auto padnum = dev->deviceNumber;
 
-	// Receive Battery Info. If device is not on cable, get battery level, else assume full
-	XINPUT_BATTERY_INFORMATION battery_info;
-	xinputGetBatteryInformation(padnum, BATTERY_DEVTYPE_GAMEPAD, &battery_info);
-	pad->m_cable_state = battery_info.BatteryType == BATTERY_TYPE_WIRED ? 1 : 0;
-	pad->m_battery_level = pad->m_cable_state ? BATTERY_LEVEL_FULL : battery_info.BatteryLevel;
+	// Receive Battery Info. If device is not on cable, get battery level, else assume full.
+	// rpcs3-fabled: read once a second rather than on every 1 ms poll; each read is a driver call.
+	const steady_clock::time_point now = steady_clock::now();
+
+	if (dev->last_battery_check == steady_clock::time_point{} || now - dev->last_battery_check >= 1s)
+	{
+		dev->last_battery_check = now;
+
+		XINPUT_BATTERY_INFORMATION battery_info{};
+		xinputGetBatteryInformation(padnum, BATTERY_DEVTYPE_GAMEPAD, &battery_info);
+		dev->cable_state = battery_info.BatteryType == BATTERY_TYPE_WIRED ? 1 : 0;
+		dev->battery_level = dev->cable_state ? BATTERY_LEVEL_FULL : battery_info.BatteryLevel;
+	}
+
+	pad->m_cable_state = dev->cable_state;
+	pad->m_battery_level = dev->battery_level;
 
 	if (xinputGetCustomData)
 	{

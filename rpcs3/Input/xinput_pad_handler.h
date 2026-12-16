@@ -100,6 +100,9 @@ class xinput_pad_handler final : public PadHandlerBase
 		DWORD state{ ERROR_NOT_CONNECTED }; // holds internal controller state change
 		SCP_EXTN state_scp{};
 		XINPUT_STATE state_base{};
+		steady_clock::time_point last_battery_check{}; // rpcs3-fabled: the battery is read once a second, not every poll
+		u8 cable_state{ 0 };
+		u8 battery_level{ 0 };
 	};
 
 public:
