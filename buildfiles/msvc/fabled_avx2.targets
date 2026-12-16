@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  rpcs3-fabled: CI build settings plus an AVX2 code-generation baseline.
+
+  Upstream ships one binary for every x64 CPU, so its own C++ (RSX command
+  processing, cellAudio mixing, texture/vertex conversion, ...) is compiled for
+  SSE2 and only a few hot paths dispatch to AVX2 at runtime. The guest PPU/SPU
+  code is JIT-compiled for the host CPU either way; this only changes the
+  emulator's own code.
+
+  A binary built with this file REQUIRES AVX2 (Intel Haswell / AMD Zen or newer)
+  and dies with an illegal-instruction fault on older CPUs.
+  Selected by windows-build.yml's cpu_baseline input.
+-->
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="$(MSBuildThisFileDirectory)ci_only.targets" />
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <EnableEnhancedInstructionSet>AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
+    </ClCompile>
+  </ItemDefinitionGroup>
+</Project>
