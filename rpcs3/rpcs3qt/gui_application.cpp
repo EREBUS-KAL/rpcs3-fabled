@@ -102,7 +102,14 @@ int gui_application::exec()
 		func();
 	};
 
-	if (!rpcs3::is_release_build() && !rpcs3::is_local_build())
+	// rpcs3-fabled: this fork's own CI builds skip the Yes/No warning (default No quits). It fired on every launch,
+	// including desktop shortcuts that boot a game directly, and stalled the boot until someone clicked Yes.
+	// The warning is still logged, and builds of any other origin still get the dialog.
+	if (!rpcs3::is_release_build() && !rpcs3::is_local_build() && rpcs3::get_full_branch().starts_with("EREBUS-KAL/rpcs3-fabled/"))
+	{
+		gui_log.warning("Experimental Build Warning! Build origin: %s", rpcs3::get_full_branch());
+	}
+	else if (!rpcs3::is_release_build() && !rpcs3::is_local_build())
 	{
 		steps->push_back([this]()
 		{
