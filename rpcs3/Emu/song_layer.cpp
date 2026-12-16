@@ -96,6 +96,7 @@ namespace
 		std::string path;   // empty: silent mono
 		std::string owner;  // instrument key, "backing" or "crowd"
 		u32 channels = 2;   // a stem keeps mono if it is mono, else stereo; silence is mono
+		std::vector<std::string> extra; // more stems mixed into this one (drum stems that fit no layout)
 	};
 
 	struct layer_song
@@ -105,7 +106,9 @@ namespace
 		std::string package_path; // set for songs read from a Rock Band package (CON / LIVE)
 		std::string package_mogg; // the MOGG's path inside that package
 		std::string source_dir;
-		std::string midi_path;
+		std::string midi_path;     // notes.mid, served byte for byte unless midi_data is set
+		std::vector<u8> midi_data; // the MIDI served instead: a converted notes.chart, or notes.mid with a lead-in or another drum layout
+		u32 lead_in_ms = 0;        // silence added before the song, in the MIDI and the audio alike
 		std::vector<audio_input> inputs;
 		std::string dta;
 		std::string sort_key; // lower-case title, for the background encode order
@@ -249,60 +252,17 @@ namespace
 		return end == found->second.c_str() ? fallback : value;
 	}
 
+	// song.ini booleans are written "True", "true" or "1"
+	bool ini_bool(const std::map<std::string, std::string>& ini, const std::string& key)
+	{
+		const auto found = ini.find(key);
+		return found != ini.end() && (fmt::to_lower(found->second) == "true" || found->second == "1");
+	}
+
 	std::string ini_str(const std::map<std::string, std::string>& ini, const std::string& key, std::string_view fallback)
 	{
 		const auto found = ini.find(key);
 		return found == ini.end() || found->second.empty() ? std::string(fallback) : found->second;
-	}
-
-	// Names of all MIDI tracks (the first track-name meta event of each MTrk chunk)
-	std::set<std::string> midi_track_names(const std::string& path)
-	{
-		std::set<std::string> names;
-		const fs::file file(path);
-
-		if (!file)
-		{
-			return names;
-		}
-
-		const std::vector<u8> data = file.to_vector<u8>();
-
-		if (data.size() < 14 || std::memcmp(data.data(), "MThd", 4) != 0)
-		{
-			return names;
-		}
-
-		const auto be32 = [&](usz pos) { return u32{data[pos]} << 24 | u32{data[pos + 1]} << 16 | u32{data[pos + 2]} << 8 | data[pos + 3]; };
-
-		usz pos = 8 + usz{be32(4)};
-
-		while (pos + 8 <= data.size() && std::memcmp(data.data() + pos, "MTrk", 4) == 0)
-		{
-			const usz length = be32(pos + 4);
-			const usz body = pos + 8;
-			const usz end = std::min(body + length, data.size());
-
-			// The name meta event sits right after a zero (single byte) delta time
-			for (usz i = body; i + 3 < end && i < body + 16; i++)
-			{
-				if (data[i] == 0xFF && data[i + 1] == 0x03)
-				{
-					const usz name_length = data[i + 2];
-
-					if (i + 3 + name_length <= end)
-					{
-						names.emplace(reinterpret_cast<const char*>(data.data() + i + 3), name_length);
-					}
-
-					break;
-				}
-			}
-
-			pos = body + length;
-		}
-
-		return names;
 	}
 
 	// Duration in seconds of an Ogg Vorbis or Ogg Opus file, from its last granule position
@@ -384,6 +344,26 @@ namespace
 		}
 
 		return formats::audio_channels(head.data(), head.size()) == 1 ? 1 : 2;
+	}
+
+	// Seconds of audio in a stem: Ogg from its last granule, MP3 by walking its frames; 0 otherwise
+	double stem_duration(const std::string& path)
+	{
+		if (const double ogg = ogg_duration(path); ogg > 0)
+		{
+			return ogg;
+		}
+
+		const fs::file file(path);
+
+		if (!file || file.size() > 256 * 1024 * 1024)
+		{
+			return 0;
+		}
+
+		const std::vector<u8> data = file.to_vector<u8>();
+		const usz skip = std::min(formats::id3v2_size(data.data(), data.size()), data.size());
+		return formats::mp3_duration(data.data() + skip, data.size() - skip);
 	}
 
 	std::string find_stem(const std::map<std::string, std::string>& files, std::string_view stem)
@@ -507,7 +487,7 @@ namespace
 		rank += fmt::format(" (band %d)", band_ranks[static_cast<usz>(std::clamp<s64>(ini_int(ini, "diff_band", 0), 0, 6))]);
 
 		const u32 vocal_parts = parts.contains("HARM3") ? 3 : parts.contains("HARM2") ? 2 : parts.contains("PART VOCALS") ? 1 : 0;
-		const s64 preview = std::max<s64>(0, ini_int(ini, "preview_start_time", static_cast<s64>(song.length_ms / 3)));
+		const s64 preview = std::max<s64>(0, ini_int(ini, "preview_start_time", static_cast<s64>((song.length_ms - song.lead_in_ms) / 3))) + song.lead_in_ms;
 		const u32 song_id = 1'700'000'000 + fnv1a(song.short_name) % 100'000'000;
 		const std::string name = ini_str(ini, "name", song.short_name) + (mark_0a ? " [0A]" : "");
 
@@ -575,40 +555,79 @@ namespace
 		return out;
 	}
 
-	// The MIDI's drum mix event fixes how many channels the game expects for the drums. Without drum
-	// stems the part gets that many silent channels; with stems that add up differently it is logged.
-	void check_drum_layout(layer_song& song, const std::string& dir, bool has_stems)
+	// The drum part's audio. The MIDI's mix event says how the game splits the drums into channels:
+	// drums0 is the whole kit in stereo, drums1-4 split kick, snare and kit (drum_mix_stems). Stems
+	// named for that split get its channel counts; a .chart song gets the split its stems allow. Drum
+	// stems that fit no split (a whole-kit stem next to split ones, a kick without a snare) are mixed
+	// into one stereo kit and the layout becomes drums0. Without drum stems the part gets the layout's
+	// channel count in silence. Returns the layout the MIDI must name, or -1 to leave it as it is.
+	int add_drum_inputs(layer_song& song, const std::map<std::string, std::string>& files, const std::string& dir, std::set<std::string>& used, int layout, bool choose)
 	{
-		const fs::file file(song.midi_path);
-		const std::vector<u8> data = file ? file.to_vector<u8>() : std::vector<u8>{};
-		formats::midi_file midi;
-		const int mix = formats::parse_midi(data.data(), data.size(), midi) ? formats::midi_drum_mix(midi) : -1;
-		const int expected = formats::drum_mix_channels(mix);
+		std::map<std::string, std::string> stems; // stem name -> file
 
-		if (!has_stems)
+		for (const std::string_view stem : instrument_stems.at("drum"))
 		{
-			for (int i = 0; i < std::max(expected, 1); i++)
+			if (const std::string file = find_stem(files, stem); !file.empty() && !used.contains(file))
+			{
+				stems.emplace(std::string(stem), dir + file);
+				used.insert(file);
+			}
+		}
+
+		if (stems.empty())
+		{
+			for (int i = 0; i < std::max(formats::drum_mix_channels(layout), 1); i++)
 			{
 				song.inputs.push_back({"", "drum", 1});
 			}
 
-			return;
+			return -1;
 		}
 
-		u32 channels = 0;
+		const bool split = stems.contains("drums_1") && stems.contains("drums_2") && stems.contains("drums_3") && !stems.contains("drums");
 
-		for (const audio_input& in : song.inputs)
+		if (choose)
 		{
-			channels += in.owner == "drum" ? in.channels : 0;
+			// Kick and snare keep the channel counts they have where a split allows it
+			const u32 kick = stem_channels(stems["drums_1"]), snare = stem_channels(stems["drums_2"]);
+			layout = !split ? 0 : kick == 1 && snare == 1 ? 1 : kick == 1 ? 2 : 3;
 		}
 
-		if (expected > 0 && channels != static_cast<u32>(expected))
+		const bool fits = layout == 0 ? true
+			: layout >= 1 && layout <= 3 ? split
+			: layout == 4 ? stems.size() == 2 && stems.contains("drums_1") && stems.contains("drums_2")
+			: false;
+
+		if (!fits || layout == 0)
 		{
-			song_layer_log.warning("'%s': notes.mid asks for drum layout drums%d (%d channels), the drum stems have %d", dir, mix, expected, channels);
+			audio_input kit{"", "drum", 2};
+
+			for (const auto& [stem, path] : stems)
+			{
+				(kit.path.empty() ? kit.path : kit.extra.emplace_back()) = path;
+			}
+
+			song.inputs.push_back(std::move(kit));
+			return 0;
 		}
+
+		for (const formats::drum_stem& part : formats::drum_mix_stems(layout))
+		{
+			audio_input in{stems[std::string(part.stem)], "drum", part.channels};
+
+			// The kit takes the cymbal stem too when the split has one
+			if (part.stem == "drums_3" && stems.contains("drums_4"))
+			{
+				in.extra.push_back(stems["drums_4"]);
+			}
+
+			song.inputs.push_back(std::move(in));
+		}
+
+		return layout;
 	}
 
-	// Builds the song (inputs, length) from one source folder; empty short_name means skipped
+	// Builds the song (MIDI, inputs, length) from one source folder; empty short_name means skipped
 	layer_song scan_song(const std::string& dir, const std::string& rel_path, std::map<std::string, std::string>& ini, std::set<std::string>& parts)
 	{
 		layer_song song;
@@ -623,26 +642,70 @@ namespace
 		}
 
 		const auto mid = files.find("notes.mid");
+		const auto chart = files.find("notes.chart");
 
-		if (mid == files.end())
+		if (mid == files.end() && chart == files.end())
 		{
-			song_layer_log.notice("Skipped '%s': no notes.mid (.chart songs are not supported yet)", dir);
+			song_layer_log.notice("Skipped '%s': no notes.mid or notes.chart", dir);
 			return {};
 		}
 
 		ini = read_song_ini(dir + files.at("song.ini"));
-		song.midi_path = dir + mid->second;
-		parts = midi_track_names(song.midi_path);
+
+		// The chart as Rock Band MIDI. A notes.chart (used only without a notes.mid) is converted here,
+		// and again below once the stems say which drum layout to name and how long the audio runs.
+		formats::midi_file midi;
+		formats::chart_options chart_options;
+		std::string chart_text;
+		bool midi_changed = false;
+
+		if (mid != files.end())
+		{
+			song.midi_path = dir + mid->second;
+			const fs::file file(song.midi_path);
+			const std::vector<u8> data = file ? file.to_vector<u8>() : std::vector<u8>{};
+			std::string error;
+
+			if (!formats::parse_midi(data.data(), data.size(), midi, &error))
+			{
+				song_layer_log.notice("Skipped '%s': notes.mid could not be read (%s)", dir, error);
+				return {};
+			}
+		}
+		else
+		{
+			const fs::file file(dir + chart->second);
+			chart_text = file ? file.to_string() : std::string();
+			chart_options.pro_drums = ini_bool(ini, "pro_drums");
+			chart_options.five_lane_drums = ini_bool(ini, "five_lane_drums");
+			formats::chart_result converted = formats::chart_to_midi(chart_text, chart_options);
+
+			if (!converted.error.empty())
+			{
+				song_layer_log.notice("Skipped '%s': notes.chart could not be converted (%s)", dir, converted.error);
+				return {};
+			}
+
+			midi = std::move(converted.midi);
+			midi_changed = true;
+		}
+
+		for (const formats::midi_track& track : midi.tracks)
+		{
+			if (const std::string_view name = track.name(); !name.empty())
+			{
+				parts.emplace(name);
+			}
+		}
 
 		if (!parts.contains("BEAT") || !parts.contains("EVENTS"))
 		{
-			// Onyx generates these for Clone Hero charts; the layer does not rewrite MIDI yet
 			song_layer_log.notice("Skipped '%s': notes.mid has no BEAT or EVENTS track", dir);
 			return {};
 		}
 
 		std::set<std::string> used;
-		double length = static_cast<double>(ini_int(ini, "song_length", 0)) / 1000.;
+		int drum_layout = -1; // set when the MIDI has to name another drum layout
 
 		const auto add_stem = [&](std::string_view stem, std::string_view owner)
 		{
@@ -650,7 +713,6 @@ namespace
 			{
 				used.insert(file);
 				song.inputs.push_back({dir + file, std::string(owner), stem_channels(dir + file)});
-				length = std::max(length, ogg_duration(dir + file));
 				return true;
 			}
 
@@ -661,6 +723,18 @@ namespace
 		{
 			if (!parts.contains(std::string(inst.midi_track)))
 			{
+				continue;
+			}
+
+			if (inst.dta == "drum")
+			{
+				const int layout = chart_text.empty() ? formats::midi_drum_mix(midi) : chart_options.drum_mix;
+
+				if (const int chosen = add_drum_inputs(song, files, dir, used, layout, !chart_text.empty()); chosen >= 0 && chosen != layout)
+				{
+					drum_layout = chosen;
+				}
+
 				continue;
 			}
 
@@ -676,11 +750,7 @@ namespace
 				any = add_stem("rhythm", "bass");
 			}
 
-			if (inst.dta == "drum")
-			{
-				check_drum_layout(song, dir, any);
-			}
-			else if (!any)
+			if (!any)
 			{
 				song.inputs.push_back({"", std::string(inst.dta), 1});
 			}
@@ -702,6 +772,55 @@ namespace
 
 		add_stem("crowd", "crowd");
 
+		double audio_seconds = static_cast<double>(ini_int(ini, "song_length", 0)) / 1000.;
+
+		for (const audio_input& in : song.inputs)
+		{
+			if (!in.path.empty())
+			{
+				audio_seconds = std::max(audio_seconds, stem_duration(in.path));
+			}
+
+			for (const std::string& path : in.extra)
+			{
+				audio_seconds = std::max(audio_seconds, stem_duration(path));
+			}
+		}
+
+		double length = audio_seconds;
+
+		if (!chart_text.empty())
+		{
+			chart_options.drum_mix = drum_layout >= 0 ? drum_layout : chart_options.drum_mix;
+			chart_options.audio_seconds = audio_seconds;
+			formats::chart_result converted = formats::chart_to_midi(chart_text, chart_options);
+			midi = std::move(converted.midi);
+			length = std::max(length, converted.end_seconds);
+			song_layer_log.notice("'%s': notes.chart converted to Rock Band MIDI%s%s", dir, converted.notes.empty() ? "" : ": ", fmt::merge(converted.notes, "; "));
+		}
+		else if (drum_layout >= 0)
+		{
+			formats::set_drum_mix(midi, drum_layout);
+			midi_changed = true;
+			song_layer_log.notice("'%s': the drum stems fit no split of notes.mid's drum layout, so they play as one stereo kit and the MIDI now says drums%d", dir, drum_layout);
+		}
+
+		// Rock Band needs time before the first note: whole seconds of silence until it is 2.6 s in
+		const double first_note = formats::midi_first_note_seconds(midi);
+
+		if (const u32 lead_in = formats::lead_in_seconds(first_note))
+		{
+			formats::pad_midi_start(midi, lead_in);
+			song.lead_in_ms = lead_in * 1000;
+			midi_changed = true;
+			song_layer_log.notice("'%s': the first note is %.3f s in, so %d s of silence go before the song", dir, first_note, lead_in);
+		}
+
+		if (midi_changed)
+		{
+			song.midi_data = formats::write_midi(midi);
+		}
+
 		// libvorbis via ffmpeg reorders 3..8 channel streams into Vorbis speaker order, which would
 		// scramble the instrument channels: pad those up to 9 with silent backing channels
 		u32 channels = 0;
@@ -717,7 +836,7 @@ namespace
 			channels++;
 		}
 
-		song.length_ms = static_cast<u64>(length * 1000.);
+		song.length_ms = static_cast<u64>(length * 1000.) + song.lead_in_ms;
 		song.source_dir = dir;
 		song.short_name = fmt::format("sl%08x", fnv1a(fmt::to_lower(rel_path)));
 		return song;
@@ -1164,7 +1283,7 @@ namespace
 	// removed or newer, a channel count, the length, the MOGG version), not only when a stem gets newer.
 	std::string mogg_recipe(const layer_song& song)
 	{
-		std::string recipe = fmt::format("%s %s %d\n", cache_format, song.mogg_0a ? "0a" : "0b", song.length_ms);
+		std::string recipe = fmt::format("%s %s %d lead-in %d\n", cache_format, song.mogg_0a ? "0a" : "0b", song.length_ms, song.lead_in_ms);
 
 		for (const audio_input& in : song.inputs)
 		{
@@ -1176,6 +1295,13 @@ namespace
 			}
 
 			recipe += fmt::format("%s %d %d %d %s\n", in.owner, in.channels, stem.size, stem.mtime, in.path);
+
+			for (const std::string& path : in.extra)
+			{
+				fs::stat_t extra{};
+				fs::get_stat(path, extra);
+				recipe += fmt::format("  + %d %d %s\n", extra.size, extra.mtime, path);
+			}
 		}
 
 		return recipe;
@@ -1197,20 +1323,43 @@ namespace
 		std::string graph;
 		std::string merge_inputs;
 
+		usz file_index = 0; // ffmpeg's input number
+
 		for (usz i = 0; i < song.inputs.size(); i++)
 		{
 			const audio_input& in = song.inputs[i];
+			const std::string_view layout = in.channels == 1 ? "mono" : "stereo";
 
 			if (in.path.empty())
 			{
 				args.insert(args.end(), {"-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono"});
+				graph += fmt::format("[%d:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=%s", file_index++, layout);
+			}
+			else if (in.extra.empty())
+			{
+				args.insert(args.end(), {"-i", in.path});
+				graph += fmt::format("[%d:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=%s", file_index++, layout);
 			}
 			else
 			{
-				args.insert(args.end(), {"-i", in.path});
+				// Several stems summed at full level into this input's channels
+				std::string mix;
+
+				for (usz j = 0; j <= in.extra.size(); j++)
+				{
+					args.insert(args.end(), {"-i", j ? in.extra[j - 1] : in.path});
+					graph += fmt::format("[%d:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=%s[m%d_%d];", file_index++, layout, i, j);
+					mix += fmt::format("[m%d_%d]", i, j);
+				}
+
+				graph += fmt::format("%samix=inputs=%d:duration=longest:normalize=0,aformat=sample_fmts=fltp:channel_layouts=%s", mix, in.extra.size() + 1, layout);
 			}
 
-			graph += fmt::format("[%d:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=%s", i, in.channels == 1 ? "mono" : "stereo");
+			// The lead-in: the same silence before every channel as the MIDI has before its first note
+			if (song.lead_in_ms)
+			{
+				graph += fmt::format(",adelay=delays=%d:all=1", song.lead_in_ms);
+			}
 
 			if (seconds > 0)
 			{
@@ -1628,15 +1777,29 @@ void song_layer::on_boot(const std::string& title_id)
 
 			// RPCS3 serves an EDATA open of a file without the NPD header as plain data
 			// (lv2_file::open_raw), and sceNpDrmIsAvailable accepts it as unencrypted, so the
-			// chart is the user's notes.mid byte for byte
-			fs::stat_t src{}, dst{};
-
-			if (!fs::get_stat(midi, dst) || !fs::get_stat(variant.midi_path, src) || src.size != dst.size || src.mtime > dst.mtime)
+			// chart is the user's notes.mid byte for byte, or the MIDI made for it (midi_data)
+			if (!variant.midi_data.empty())
 			{
-				if (!fs::copy_file(variant.midi_path, midi, true))
+				if (fs::file old(midi); !old || old.size() != variant.midi_data.size() || old.to_vector<u8>() != variant.midi_data)
 				{
-					song_layer_log.error("Could not copy '%s' (%s)", variant.midi_path, fs::g_tls_error);
-					continue;
+					if (!fs::write_file(midi, fs::rewrite, variant.midi_data))
+					{
+						song_layer_log.error("Could not write '%s' (%s)", midi, fs::g_tls_error);
+						continue;
+					}
+				}
+			}
+			else
+			{
+				fs::stat_t src{}, dst{};
+
+				if (!fs::get_stat(midi, dst) || !fs::get_stat(variant.midi_path, src) || src.size != dst.size || src.mtime > dst.mtime)
+				{
+					if (!fs::copy_file(variant.midi_path, midi, true))
+					{
+						song_layer_log.error("Could not copy '%s' (%s)", variant.midi_path, fs::g_tls_error);
+						continue;
+					}
 				}
 			}
 

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -1224,6 +1225,8 @@ namespace song_layer::formats
 			std::size_t length = 0;
 			std::uint32_t channels = 0;
 			std::uint32_t key = 0; // version, layer and sample rate bits, equal in every frame of a stream
+			std::uint32_t rate = 0;
+			std::uint32_t samples = 0; // per frame
 		};
 
 		// An MPEG audio layer III frame header at p[at]
@@ -1254,8 +1257,48 @@ namespace song_layer::formats
 			out.length = (version == 3 ? 144000 : 72000) * kbps / rate + ((h >> 9) & 1);
 			out.channels = ((h >> 6) & 3) == 3 ? 1 : 2;
 			out.key = h & 0xFFFE0C00;
+			out.rate = rate;
+			out.samples = version == 3 ? 1152 : 576;
 			return out.length >= 4;
 		}
+	}
+
+	// Duration in seconds of an MP3 (with any ID3v2 tag already skipped), by walking its frames from the
+	// first one that is followed by another of the same stream; bytes that break the chain (a tag in the
+	// middle, damage) are skipped until it resumes. 0 when no frame chain is found.
+	inline double mp3_duration(const std::uint8_t* p, std::size_t size)
+	{
+		detail::mp3_frame first{}, next{};
+		std::size_t at = 0;
+
+		while (at + 4 <= size && !(detail::mp3_frame_at(p, size, at, first) && detail::mp3_frame_at(p, size, at + first.length, next) && next.key == first.key))
+		{
+			at++;
+		}
+
+		if (at + 4 > size)
+		{
+			return 0;
+		}
+
+		std::uint64_t frames = 0;
+
+		while (at + 4 <= size)
+		{
+			detail::mp3_frame f{};
+
+			if (detail::mp3_frame_at(p, size, at, f) && f.key == first.key && at + f.length <= size)
+			{
+				frames++;
+				at += f.length;
+			}
+			else
+			{
+				at++;
+			}
+		}
+
+		return static_cast<double>(frames) * first.samples / first.rate;
 	}
 
 	// Channel count of an audio file from its first bytes (Ogg Vorbis, Ogg Opus, WAV, or MP3 with any
@@ -1617,12 +1660,1621 @@ namespace song_layer::formats
 		return -1;
 	}
 
-	// Channels a drum layout gives the drum part: kit only (0); kick, snare, kit with the kick and snare
-	// mono (1), the kick mono (2), or all stereo (3); kick mono and kit (4). 0, 2 and 3 are the counts in
-	// the measured customs' songs.dta; all five match the stems' own channel counts in 278 library songs.
+	// Makes every "[mix d drumsN...]" event in PART DRUMS name layout `mix` (keeping suffixes such as the
+	// disco flip's "d"), or adds "[mix d drums<mix>]" for d = 0..3 at its start when it has none.
+	// Returns false when the file has no PART DRUMS.
+	inline bool set_drum_mix(midi_file& midi, int mix)
+	{
+		for (midi_track& track : midi.tracks)
+		{
+			if (track.name() != "PART DRUMS")
+			{
+				continue;
+			}
+
+			bool found = false;
+
+			for (midi_event& e : track.events)
+			{
+				const std::string_view text = e.status == 0xFF && e.meta_type == 0x01 ? e.text() : std::string_view{};
+
+				if (text.size() >= 13 && text.substr(0, 5) == "[mix " && text[6] == ' ' && text.substr(7, 5) == "drums" && text[12] >= '0' && text[12] <= '4')
+				{
+					e.data[12] = static_cast<std::uint8_t>('0' + mix);
+					found = true;
+				}
+			}
+
+			if (!found)
+			{
+				// After the track name, which stays first
+				std::size_t at = 0;
+
+				while (at < track.events.size() && track.events[at].tick == 0 && track.events[at].status == 0xFF && track.events[at].meta_type == 0x03)
+				{
+					at++;
+				}
+
+				for (int d = 3; d >= 0; d--)
+				{
+					const std::string text = "[mix " + std::to_string(d) + " drums" + std::to_string(mix) + "]";
+					midi_event e;
+					e.status = 0xFF;
+					e.meta_type = 0x01;
+					e.data.assign(text.begin(), text.end());
+					track.events.insert(track.events.begin() + static_cast<std::ptrdiff_t>(at), std::move(e));
+				}
+			}
+
+			return true;
+		}
+
+		return false;
+	}
+
+	// ---- Lead-in before the first note ----
+
+	namespace detail
+	{
+		// Every tempo event in the file, by tick (format 1 keeps them in track 0, but any track counts)
+		inline std::vector<std::pair<std::uint32_t, std::uint32_t>> midi_tempos(const midi_file& midi)
+		{
+			std::vector<std::pair<std::uint32_t, std::uint32_t>> tempos;
+
+			for (const midi_track& track : midi.tracks)
+			{
+				for (const midi_event& e : track.events)
+				{
+					if (e.status == 0xFF && e.meta_type == 0x51 && e.data.size() == 3)
+					{
+						tempos.emplace_back(e.tick, std::uint32_t{e.data[0]} << 16 | std::uint32_t{e.data[1]} << 8 | e.data[2]);
+					}
+				}
+			}
+
+			std::stable_sort(tempos.begin(), tempos.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+			return tempos;
+		}
+
+		// The pitches that are notes to play in a Rock Band track (not markers or animations)
+		inline bool is_playable_note(std::string_view track, std::uint8_t pitch)
+		{
+			if (track == "PART VOCALS" || track.substr(0, 4) == "HARM")
+			{
+				return pitch >= 36 && pitch <= 84;
+			}
+
+			if (track.substr(0, 15) == "PART REAL_KEYS_")
+			{
+				return pitch >= 48 && pitch <= 72;
+			}
+
+			if (track.substr(0, 15) == "PART REAL_GUITA" || track.substr(0, 14) == "PART REAL_BASS")
+			{
+				return (pitch >= 24 && pitch <= 29) || (pitch >= 48 && pitch <= 53) || (pitch >= 72 && pitch <= 77) || (pitch >= 96 && pitch <= 101);
+			}
+
+			if (track.substr(0, 5) == "PART " && track.find("ANIM") == std::string_view::npos)
+			{
+				return pitch >= 60 && pitch <= 100;
+			}
+
+			return false;
+		}
+	}
+
+	// Seconds from the start of the song to its first note on any instrument or vocal part, or -1
+	inline double midi_first_note_seconds(const midi_file& midi)
+	{
+		std::uint32_t first = UINT32_MAX;
+
+		for (const midi_track& track : midi.tracks)
+		{
+			const std::string_view name = track.name();
+
+			for (const midi_event& e : track.events)
+			{
+				if ((e.status & 0xF0) == 0x90 && e.data.size() == 2 && e.data[1] && detail::is_playable_note(name, e.data[0]))
+				{
+					first = std::min(first, e.tick);
+					break; // events are in tick order
+				}
+			}
+		}
+
+		if (first == UINT32_MAX)
+		{
+			return -1;
+		}
+
+		const auto tempos = detail::midi_tempos(midi);
+		double seconds = 0;
+		std::uint32_t tick = 0;
+		std::uint32_t micros = 500000;
+
+		for (const auto& [at, value] : tempos)
+		{
+			if (at >= first)
+			{
+				break;
+			}
+
+			seconds += static_cast<double>(at - tick) * micros / midi.division / 1e6;
+			tick = at;
+			micros = value;
+		}
+
+		return seconds + static_cast<double>(first - tick) * micros / midi.division / 1e6;
+	}
+
+	// Whole seconds of lead-in that put the first note at least 2.6 s in. This is Onyx's rule for its
+	// Rock Band builds (RB3CH.hs: "magma says 2.45s but even 2.571 can cause problems on non-bns expert!",
+	// relayed, not tested here); every measured custom starts at 2.669 s or later.
+	inline std::uint32_t lead_in_seconds(double first_note_seconds)
+	{
+		return first_note_seconds < 0 ? 0 : static_cast<std::uint32_t>(std::max(0.0, std::ceil(2.6 - first_note_seconds)));
+	}
+
+	// Puts `seconds` of lead-in at 120 BPM before everything in the file: a measure of 2 beats per
+	// second, then the song's own tempo map and events unchanged, and beats for the BEAT track in it.
+	// The audio has to start with the same silence.
+	inline void pad_midi_start(midi_file& midi, std::uint32_t seconds)
+	{
+		if (!seconds || midi.tracks.empty())
+		{
+			return;
+		}
+
+		const std::uint32_t beats = 2 * seconds;
+		const std::uint32_t pad = beats * midi.division;
+
+		for (midi_track& track : midi.tracks)
+		{
+			const bool is_beat = track.name() == "BEAT";
+			std::vector<midi_event> events;
+
+			for (midi_event& e : track.events)
+			{
+				// The track name stays at the start
+				if (!(e.status == 0xFF && e.meta_type == 0x03 && e.tick == 0))
+				{
+					e.tick += pad;
+				}
+			}
+
+			if (is_beat)
+			{
+				const std::uint32_t length = std::min<std::uint32_t>(midi.division / 4, midi.division / 2);
+
+				for (std::uint32_t b = 0; b < beats; b++)
+				{
+					midi_event on;
+					on.tick = b * midi.division;
+					on.status = 0x90;
+					on.data = {static_cast<std::uint8_t>(b == 0 ? 12 : 13), 96};
+					midi_event off = on;
+					off.tick += length;
+					off.status = 0x80;
+					off.data[1] = 0;
+					events.push_back(std::move(on));
+					events.push_back(std::move(off));
+				}
+			}
+
+			if (&track == &midi.tracks.front())
+			{
+				midi_event tempo;
+				tempo.status = 0xFF;
+				tempo.meta_type = 0x51;
+				tempo.data = {0x07, 0xA1, 0x20}; // 500000 microseconds per beat
+				midi_event signature;
+				signature.status = 0xFF;
+				signature.meta_type = 0x58;
+				signature.data = {static_cast<std::uint8_t>(beats), 2, 24, 8};
+				events.push_back(std::move(tempo));
+				events.push_back(std::move(signature));
+
+				// The song's own first tempo and signature were at tick 0; restate them where it now starts
+				bool has_tempo = false, has_signature = false;
+
+				for (const midi_event& e : track.events)
+				{
+					has_tempo |= e.status == 0xFF && e.meta_type == 0x51 && e.tick == pad;
+					has_signature |= e.status == 0xFF && e.meta_type == 0x58 && e.tick == pad;
+				}
+
+				if (!has_tempo)
+				{
+					midi_event t;
+					t.tick = pad;
+					t.status = 0xFF;
+					t.meta_type = 0x51;
+					t.data = {0x07, 0xA1, 0x20}; // the MIDI default, 120 BPM
+					events.push_back(std::move(t));
+				}
+
+				if (!has_signature)
+				{
+					midi_event t;
+					t.tick = pad;
+					t.status = 0xFF;
+					t.meta_type = 0x58;
+					t.data = {4, 2, 24, 8}; // the MIDI default, 4/4
+					events.push_back(std::move(t));
+				}
+			}
+
+			// Merge: the name first, then the new events, then the shifted ones, all in tick order
+			std::vector<midi_event> merged;
+			merged.reserve(track.events.size() + events.size());
+
+			for (midi_event& e : track.events)
+			{
+				if (e.status == 0xFF && e.meta_type == 0x03 && e.tick == 0)
+				{
+					merged.push_back(std::move(e));
+					e.status = 0;
+				}
+			}
+
+			for (midi_event& e : events)
+			{
+				merged.push_back(std::move(e));
+			}
+
+			for (midi_event& e : track.events)
+			{
+				if (e.status)
+				{
+					merged.push_back(std::move(e));
+				}
+			}
+
+			std::stable_sort(merged.begin(), merged.end(), [](const midi_event& a, const midi_event& b) { return a.tick < b.tick; });
+			track.events = std::move(merged);
+		}
+	}
+
+	struct drum_stem
+	{
+		std::string_view stem;
+		std::uint32_t channels;
+	};
+
+	// The stems a drum layout takes, in channel order, with their channel counts: the kit (0); kick,
+	// snare and kit with the kick and snare mono (1), the kick mono (2) or all stereo (3); kick mono and
+	// kit (4). The counts of 0, 2 and 3 are those in the measured customs' songs.dta; all five layouts
+	// have exactly these stems, with these channel counts, in 278 library songs exported from Rock Band.
+	inline std::vector<drum_stem> drum_mix_stems(int mix)
+	{
+		switch (mix)
+		{
+		case 0: return {{"drums", 2}};
+		case 1: return {{"drums_1", 1}, {"drums_2", 1}, {"drums_3", 2}};
+		case 2: return {{"drums_1", 1}, {"drums_2", 2}, {"drums_3", 2}};
+		case 3: return {{"drums_1", 2}, {"drums_2", 2}, {"drums_3", 2}};
+		case 4: return {{"drums_1", 1}, {"drums_2", 2}};
+		default: return {};
+		}
+	}
+
+	// Channels a drum layout gives the drum part, or -1 for no layout
 	inline int drum_mix_channels(int mix)
 	{
-		constexpr int channels[5]{2, 4, 5, 6, 3};
-		return mix >= 0 && mix <= 4 ? channels[mix] : -1;
+		int channels = 0;
+
+		for (const drum_stem& s : drum_mix_stems(mix))
+		{
+			channels += static_cast<int>(s.channels);
+		}
+
+		return mix >= 0 && mix <= 4 ? channels : -1;
+	}
+
+	// ---- Clone Hero / Moonscraper .chart to a Rock Band MIDI ----
+
+	struct chart_options
+	{
+		int drum_mix = 0;              // the [mix N drumsN] layout written for every difficulty
+		bool pro_drums = false;        // song.ini pro_drums: yellow, blue, green without a cymbal flag are toms
+		bool five_lane_drums = false;  // song.ini five_lane_drums (also assumed when a drum track uses lane 5)
+		double audio_seconds = 0;      // length of the song's audio, when known: [end] waits for it
+	};
+
+	struct chart_result
+	{
+		midi_file midi;
+		std::string error;              // set when nothing usable came out
+		std::vector<std::string> notes; // what was changed or left out, for the log
+		double end_seconds = 0;         // time of the [end] event, so the audio can be made at least that long
+	};
+
+	namespace detail
+	{
+		struct chart_line
+		{
+			std::uint64_t tick = 0;
+			std::string kind;              // N, S, E, B, TS, A ...
+			std::vector<std::int64_t> values;
+			std::string text;              // an E event's text, without quotes
+		};
+
+		struct chart_section
+		{
+			std::string name;
+			std::vector<chart_line> lines;
+		};
+
+		inline std::string_view trim(std::string_view s)
+		{
+			while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r'))
+			{
+				s.remove_prefix(1);
+			}
+
+			while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r'))
+			{
+				s.remove_suffix(1);
+			}
+
+			return s;
+		}
+
+		inline bool parse_int(std::string_view s, std::int64_t& out)
+		{
+			s = trim(s);
+			bool negative = false;
+
+			if (!s.empty() && (s.front() == '-' || s.front() == '+'))
+			{
+				negative = s.front() == '-';
+				s.remove_prefix(1);
+			}
+
+			if (s.empty())
+			{
+				return false;
+			}
+
+			std::int64_t v = 0;
+
+			for (const char c : s)
+			{
+				if (c < '0' || c > '9' || v > (INT64_MAX - 9) / 10)
+				{
+					return false;
+				}
+
+				v = v * 10 + (c - '0');
+			}
+
+			out = negative ? -v : v;
+			return true;
+		}
+
+		// Splits the file into [Section] { ... } blocks; [Song] lines keep "key = value" in text
+		inline std::vector<chart_section> parse_chart(std::string_view text)
+		{
+			std::vector<chart_section> sections;
+			chart_section* current = nullptr;
+			bool inside = false;
+
+			if (text.substr(0, 3) == "\xEF\xBB\xBF")
+			{
+				text.remove_prefix(3);
+			}
+
+			while (!text.empty())
+			{
+				const std::size_t eol = text.find('\n');
+				const std::string_view line = trim(text.substr(0, eol));
+				text = eol == std::string_view::npos ? std::string_view{} : text.substr(eol + 1);
+
+				if (line.empty())
+				{
+					continue;
+				}
+
+				if (!inside && line.front() == '[' && line.back() == ']')
+				{
+					current = &sections.emplace_back();
+					current->name = std::string(line.substr(1, line.size() - 2));
+					continue;
+				}
+
+				if (line == "{")
+				{
+					inside = current != nullptr;
+					continue;
+				}
+
+				if (line == "}")
+				{
+					inside = false;
+					current = nullptr;
+					continue;
+				}
+
+				if (!inside || !current)
+				{
+					continue;
+				}
+
+				const std::size_t eq = line.find('=');
+
+				if (eq == std::string_view::npos)
+				{
+					continue;
+				}
+
+				chart_line out;
+				const std::string_view key = trim(line.substr(0, eq));
+				std::string_view rest = trim(line.substr(eq + 1));
+				std::int64_t tick = 0;
+
+				if (current->name == "Song" || !parse_int(key, tick) || tick < 0)
+				{
+					// [Song]: keep "key=value"; other lines without a tick are skipped
+					if (current->name == "Song")
+					{
+						out.kind = std::string(key);
+						out.text = std::string(rest.size() >= 2 && rest.front() == '"' && rest.back() == '"' ? rest.substr(1, rest.size() - 2) : rest);
+						current->lines.push_back(std::move(out));
+					}
+
+					continue;
+				}
+
+				out.tick = static_cast<std::uint64_t>(tick);
+				const std::size_t space = rest.find(' ');
+				out.kind = std::string(rest.substr(0, space));
+				rest = space == std::string_view::npos ? std::string_view{} : trim(rest.substr(space + 1));
+
+				if (out.kind == "E")
+				{
+					if (rest.size() >= 2 && rest.front() == '"')
+					{
+						const std::size_t close = rest.find('"', 1);
+						rest = rest.substr(1, close == std::string_view::npos ? std::string_view::npos : close - 1);
+					}
+
+					out.text = std::string(rest);
+				}
+				else
+				{
+					while (!rest.empty())
+					{
+						const std::size_t next = rest.find(' ');
+						std::int64_t v = 0;
+
+						if (parse_int(rest.substr(0, next), v))
+						{
+							out.values.push_back(v);
+						}
+
+						rest = next == std::string_view::npos ? std::string_view{} : trim(rest.substr(next + 1));
+					}
+				}
+
+				current->lines.push_back(std::move(out));
+			}
+
+			return sections;
+		}
+
+		// Builds one MIDI track from events in any order: at one tick, the name first, then text, then
+		// note-offs, then note-ons
+		struct track_builder
+		{
+			struct item
+			{
+				std::uint32_t tick;
+				int order;
+				midi_event event;
+			};
+
+			std::vector<item> items;
+
+			void text(std::uint32_t tick, std::string_view s, std::uint8_t type = 0x01)
+			{
+				midi_event e;
+				e.tick = tick;
+				e.status = 0xFF;
+				e.meta_type = type;
+				e.data.assign(s.begin(), s.end());
+				items.push_back({tick, type == 0x03 ? 0 : 1, std::move(e)});
+			}
+
+			void note(std::uint32_t tick, std::uint32_t length, std::uint8_t pitch)
+			{
+				midi_event on;
+				on.tick = tick;
+				on.status = 0x90;
+				on.data = {pitch, 96};
+				items.push_back({tick, 3, std::move(on)});
+
+				midi_event off;
+				off.tick = tick + std::max<std::uint32_t>(length, 1);
+				off.status = 0x80;
+				off.data = {pitch, 0};
+				items.push_back({off.tick, 2, std::move(off)});
+			}
+
+			midi_track build()
+			{
+				std::stable_sort(items.begin(), items.end(), [](const item& a, const item& b) { return a.tick != b.tick ? a.tick < b.tick : a.order < b.order; });
+				midi_track track;
+
+				for (item& i : items)
+				{
+					track.events.push_back(std::move(i.event));
+				}
+
+				return track;
+			}
+		};
+
+		// Note lengths: the customs' common short length, cut where the same pitch starts again
+		constexpr std::uint32_t short_note = 60;
+
+		struct out_note
+		{
+			std::uint32_t tick;
+			std::uint32_t length; // 0: a short note
+			std::uint8_t pitch;
+		};
+
+		// Adds notes, cutting each one short of the next note of the same pitch
+		inline void add_notes(track_builder& track, std::vector<out_note> notes)
+		{
+			std::stable_sort(notes.begin(), notes.end(), [](const out_note& a, const out_note& b) { return a.pitch != b.pitch ? a.pitch < b.pitch : a.tick < b.tick; });
+
+			for (std::size_t i = 0; i < notes.size(); i++)
+			{
+				if (i + 1 < notes.size() && notes[i + 1].pitch == notes[i].pitch && notes[i + 1].tick == notes[i].tick)
+				{
+					continue; // duplicate
+				}
+
+				std::uint32_t length = notes[i].length ? notes[i].length : short_note;
+
+				if (i + 1 < notes.size() && notes[i + 1].pitch == notes[i].pitch)
+				{
+					length = std::min(length, notes[i + 1].tick - notes[i].tick);
+				}
+
+				track.note(notes[i].tick, std::max<std::uint32_t>(length, 1), notes[i].pitch);
+			}
+		}
+
+		// A section name as Onyx writes one Rock Band does not know: tags and anything but printable
+		// ASCII removed, words joined by '_', square brackets made round (the only ASCII it found that
+		// breaks), and an x_ in front of a leading digit (which it found crashes practice mode).
+		// Written as "[section name]", the form of the RB1 and RB2 songs.
+		inline std::string section_name(std::string_view name)
+		{
+			std::string words;
+			bool in_tag = false;
+
+			for (const char c : name)
+			{
+				if (c == '<')
+				{
+					in_tag = true;
+				}
+				else if (c == '>' && in_tag)
+				{
+					in_tag = false;
+				}
+				else if (!in_tag && c >= 0x20 && c <= 0x7E)
+				{
+					words += c == '_' ? ' ' : c == '[' ? '(' : c == ']' ? ')' : c;
+				}
+			}
+
+			std::string out;
+
+			for (std::size_t i = 0; i < words.size();)
+			{
+				const std::size_t start = words.find_first_not_of(' ', i);
+
+				if (start == std::string::npos)
+				{
+					break;
+				}
+
+				const std::size_t stop = std::min(words.find(' ', start), words.size());
+				out += (out.empty() ? "" : "_") + words.substr(start, stop - start);
+				i = stop;
+			}
+
+			if (!out.empty() && out[0] >= '0' && out[0] <= '9')
+			{
+				out = "x_" + out;
+			}
+
+			return out;
+		}
+
+		// One guitar instant: its frets (-1 for a lone open note), whether it is a HOPO, how long it is
+		// held (0: not a sustain), and where the next instant starts
+		struct guitar_instant
+		{
+			std::uint32_t at = 0;
+			std::uint32_t next = 0;
+			std::vector<int> frets;
+			bool hopo = false;
+			std::uint32_t length = 0;
+		};
+
+		// Rock Band has no open notes. Onyx's way (Guitar.hs, noOpenNotesNewAlgorithm) keeps the shape of
+		// the passage: open notes and the single notes that climb away from them move up a lane (the open
+		// note to green), while chords, orange notes and the single notes that step down to them stay.
+		// Returns how many open notes there were and how many other instants moved.
+		inline std::pair<std::size_t, std::size_t> shift_open_notes(std::vector<guitar_instant>& instants)
+		{
+			const std::size_t n = instants.size();
+			const auto single = [&](std::size_t i) { return instants[i].frets.size() == 1; };
+			const auto fret = [&](std::size_t i) { return instants[i].frets[0]; };
+			const auto is = [&](std::size_t i, int f) { return i < n && single(i) && fret(i) == f; };
+
+			std::size_t opens = 0;
+
+			for (std::size_t i = 0; i < n; i++)
+			{
+				opens += is(i, -1) ? 1 : 0;
+			}
+
+			if (!opens)
+			{
+				return {0, 0};
+			}
+
+			// "open G R Y B O" would wrap; it becomes "open G Y R B O" first (then "G R Y R B O"), both
+			// ways round
+			const auto fix_wrapping = [&](bool backwards)
+			{
+				const auto at = [&](std::size_t k) { return backwards ? n - 1 - k : k; };
+				const auto run = [&](std::size_t& k, int f)
+				{
+					const std::size_t from = k;
+
+					while (k < n && is(at(k), f))
+					{
+						k++;
+					}
+
+					return std::pair<std::size_t, std::size_t>{from, k};
+				};
+
+				for (std::size_t k = 0; k < n;)
+				{
+					std::size_t j = k;
+					const auto o = run(j, -1);
+					const auto g = run(j, 0);
+					const auto r = run(j, 1);
+					const auto y = run(j, 2);
+					const auto b = run(j, 3);
+
+					if (o.first == o.second || g.first == g.second || r.first == r.second || y.first == y.second || b.first == b.second || !is(at(j), 4))
+					{
+						k++;
+						continue;
+					}
+
+					for (std::size_t m = r.first; m < r.second; m++)
+					{
+						instants[at(m)].frets[0] = 2;
+					}
+
+					for (std::size_t m = y.first; m < y.second; m++)
+					{
+						instants[at(m)].frets[0] = 1;
+					}
+
+					k = j;
+				}
+			};
+
+			fix_wrapping(false);
+			fix_wrapping(true);
+
+			enum class mark { none, low, high };
+			std::vector<mark> marks(n, mark::none);
+
+			for (std::size_t i = 0; i < n; i++)
+			{
+				marks[i] = !single(i) ? mark::high : fret(i) == -1 ? mark::low : fret(i) == 4 ? mark::high : mark::none;
+			}
+
+			// A marked single note spreads its mark to the unmarked single notes next to it that keep
+			// stepping the right way: high to the same fret or one down, low to the same fret or one up
+			const auto spread = [&](mark m, int step_a, int step_b)
+			{
+				const auto pass = [&](bool backwards)
+				{
+					for (std::size_t k = 0; k + 1 < n; k++)
+					{
+						const std::size_t i = backwards ? n - 1 - k : k;
+						const std::size_t j = backwards ? i - 1 : i + 1;
+
+						if (marks[i] == m && single(i) && marks[j] == mark::none && single(j))
+						{
+							const int step = fret(j) - fret(i);
+
+							if (step == step_a || step == step_b)
+							{
+								marks[j] = m;
+							}
+						}
+					}
+				};
+
+				pass(false);
+				pass(true);
+			};
+
+			spread(mark::high, 0, -1);
+			spread(mark::low, 0, 1);
+
+			for (std::size_t i = 0; i < n; i++)
+			{
+				if (is(i, -1))
+				{
+					marks[i] = mark::none;
+				}
+			}
+
+			// An unmarked run with a low (or the start of the song, for the first run) before it and a low
+			// (or the end) after it goes low too; whatever is left stays where it is
+			for (std::size_t i = 0; i < n;)
+			{
+				if (marks[i] != mark::none)
+				{
+					i++;
+					continue;
+				}
+
+				std::size_t j = i;
+
+				while (j < n && marks[j] == mark::none)
+				{
+					j++;
+				}
+
+				if ((i == 0 || marks[i - 1] == mark::low) && (j == n || marks[j] == mark::low))
+				{
+					std::fill(marks.begin() + static_cast<std::ptrdiff_t>(i), marks.begin() + static_cast<std::ptrdiff_t>(j), mark::low);
+				}
+
+				i = j;
+			}
+
+			std::size_t shifted = 0;
+
+			for (std::size_t i = 0; i < n; i++)
+			{
+				const int delta = marks[i] == mark::low ? 1 : 0;
+				shifted += delta && fret(i) != -1 ? 1 : 0;
+
+				for (int& f : instants[i].frets)
+				{
+					f = std::clamp(f + delta, 0, 4);
+				}
+			}
+
+			return {opens, shifted};
+		}
+	}
+
+	// Converts a .chart to a Rock Band MIDI at 480 ticks per beat: TEMPO TRACK, PART GUITAR (from the
+	// *Single tracks), PART DRUMS, EVENTS, BEAT and a minimal VENUE. What Rock Band has no place for is
+	// mapped or dropped and listed in notes: taps become forced HOPOs, open notes become green with the
+	// passage around them moved up a lane (an open note under a chord is dropped), lyrics are not
+	// converted (they carry no pitch). Where Onyx (the usual converter) has a rule for the same problem,
+	// this follows it; the comments say where.
+	inline chart_result chart_to_midi(std::string_view text, const chart_options& options)
+	{
+		using detail::chart_line;
+		chart_result result;
+		const std::vector<detail::chart_section> sections = detail::parse_chart(text);
+
+		const auto find = [&](std::string_view name) -> const detail::chart_section*
+		{
+			for (const auto& s : sections)
+			{
+				if (s.name == name)
+				{
+					return &s;
+				}
+			}
+
+			return nullptr;
+		};
+
+		std::int64_t resolution = 192;
+
+		if (const auto* song = find("Song"))
+		{
+			for (const chart_line& l : song->lines)
+			{
+				std::int64_t v = 0;
+
+				if (l.kind == "Resolution" && detail::parse_int(l.text, v) && v > 0 && v <= 100000)
+				{
+					resolution = v;
+				}
+				else if (l.kind == "Offset" && detail::trim(l.text) != "0" && detail::trim(l.text) != "0.0")
+				{
+					result.notes.push_back("the chart's Offset (" + l.text + " s) is ignored; song.ini's delay is not applied either");
+				}
+			}
+		}
+
+		const std::uint64_t res = static_cast<std::uint64_t>(resolution);
+		const auto out = [&](std::uint64_t tick) { return static_cast<std::uint32_t>((tick * 480 * 2 + res) / (res * 2)); };
+
+		// Tempo map and time signatures
+		struct tempo
+		{
+			std::uint64_t tick;
+			std::uint64_t milli_bpm;
+		};
+
+		struct signature
+		{
+			std::uint64_t tick;
+			std::uint32_t numerator;
+			std::uint32_t denominator_exp;
+		};
+
+		std::vector<tempo> tempos;
+		std::vector<signature> signatures;
+
+		if (const auto* sync = find("SyncTrack"))
+		{
+			for (const chart_line& l : sync->lines)
+			{
+				if (l.kind == "B" && !l.values.empty() && l.values[0] > 0)
+				{
+					tempos.push_back({l.tick, static_cast<std::uint64_t>(l.values[0])});
+				}
+				else if (l.kind == "TS" && !l.values.empty() && l.values[0] > 0 && l.values[0] < 256)
+				{
+					const std::int64_t exp = l.values.size() > 1 ? l.values[1] : 2;
+					signatures.push_back({l.tick, static_cast<std::uint32_t>(l.values[0]), static_cast<std::uint32_t>(std::clamp<std::int64_t>(exp, 0, 6))});
+				}
+			}
+		}
+
+		const auto by_tick = [](const auto& a, const auto& b) { return a.tick < b.tick; };
+		std::stable_sort(tempos.begin(), tempos.end(), by_tick);
+		std::stable_sort(signatures.begin(), signatures.end(), by_tick);
+
+		if (tempos.empty() || tempos.front().tick != 0)
+		{
+			tempos.insert(tempos.begin(), {0, 120000});
+		}
+
+		if (signatures.empty() || signatures.front().tick != 0)
+		{
+			signatures.insert(signatures.begin(), {0, 4, 2});
+		}
+
+		const auto seconds_at = [&](std::uint64_t tick)
+		{
+			double seconds = 0;
+
+			for (std::size_t i = 0; i < tempos.size() && tempos[i].tick < tick; i++)
+			{
+				const std::uint64_t end = i + 1 < tempos.size() ? std::min(tempos[i + 1].tick, tick) : tick;
+				seconds += static_cast<double>(end - tempos[i].tick) / static_cast<double>(res) * 60000.0 / static_cast<double>(tempos[i].milli_bpm);
+			}
+
+			return seconds;
+		};
+
+		// Measure starts (chart ticks) up to and past a tick
+		const auto measures_until = [&](std::uint64_t until)
+		{
+			std::vector<std::pair<std::uint64_t, const signature*>> measures;
+
+			for (std::size_t i = 0; i < signatures.size(); i++)
+			{
+				const signature& s = signatures[i];
+				const std::uint64_t length = std::max<std::uint64_t>(1, s.numerator * res * 4 >> s.denominator_exp);
+				const std::uint64_t stop = i + 1 < signatures.size() ? signatures[i + 1].tick : until + length;
+
+				for (std::uint64_t t = s.tick; t < stop && t <= until + length; t += length)
+				{
+					measures.emplace_back(t, &s);
+				}
+			}
+
+			return measures;
+		};
+
+		std::uint64_t first_note = UINT64_MAX;
+		std::uint64_t last_end = 0;
+
+		const auto saw_note = [&](std::uint64_t tick, std::uint64_t length)
+		{
+			first_note = std::min(first_note, tick);
+			last_end = std::max(last_end, tick + length);
+		};
+
+		constexpr std::string_view difficulties[4]{"Expert", "Hard", "Medium", "Easy"};
+		constexpr std::uint8_t bases[4]{96, 84, 72, 60};
+
+		// A difficulty the chart lacks takes the notes of the nearest harder one it has (else the nearest
+		// easier one): an empty difficulty would leave nothing to play there (Onyx writes reductions instead)
+		const auto pick = [&](std::string_view instrument, int d, std::vector<std::string>& filled) -> const detail::chart_section*
+		{
+			for (int step = 0; step < 4; step++)
+			{
+				for (const int candidate : {d - step, d + step})
+				{
+					if (candidate < 0 || candidate > 3)
+					{
+						continue;
+					}
+
+					if (const auto* s = find(std::string(difficulties[candidate]) + std::string(instrument)))
+					{
+						if (candidate != d)
+						{
+							filled.push_back(std::string(difficulties[d]) + " from " + std::string(difficulties[candidate]));
+						}
+
+						return s;
+					}
+				}
+			}
+
+			return nullptr;
+		};
+
+		const auto note_filled = [&](std::string_view part, const std::vector<std::string>& filled)
+		{
+			if (!filled.empty())
+			{
+				std::string text = std::string(part) + " difficulties copied:";
+
+				for (const std::string& f : filled)
+				{
+					text += " " + f + ";";
+				}
+
+				text.pop_back();
+				result.notes.push_back(std::move(text));
+			}
+		};
+
+		// Overdrive, solos, fills and rolls come from the hardest difficulty that has the track
+		const auto phrases_from = [&](std::string_view instrument) -> const detail::chart_section*
+		{
+			for (const std::string_view d : difficulties)
+			{
+				if (const auto* s = find(std::string(d) + std::string(instrument)))
+				{
+					return s;
+				}
+			}
+
+			return nullptr;
+		};
+
+		std::vector<midi_track> parts;
+
+		// ---- Guitar ----
+		if (const auto* phrases = phrases_from("Single"))
+		{
+			detail::track_builder track;
+			track.text(0, "PART GUITAR", 0x03);
+			std::vector<detail::out_note> notes;
+			std::size_t taps = 0, opens_green = 0, opens_dropped = 0, opens_shifted = 0;
+			std::vector<std::string> filled;
+
+			for (int d = 0; d < 4; d++)
+			{
+				const auto* section = pick("Single", d, filled);
+
+				if (!section)
+				{
+					continue;
+				}
+
+				struct chord
+				{
+					std::uint64_t tick = 0;
+					std::uint64_t length[5]{};
+					bool fret[5]{};
+					bool open = false;
+					std::uint64_t open_length = 0;
+					bool forced = false;
+					bool tap = false;
+				};
+
+				std::map<std::uint64_t, chord> chords;
+
+				for (const chart_line& l : section->lines)
+				{
+					if (l.kind != "N" || l.values.empty())
+					{
+						continue;
+					}
+
+					const std::int64_t lane = l.values[0];
+					const std::uint64_t length = l.values.size() > 1 && l.values[1] > 0 ? static_cast<std::uint64_t>(l.values[1]) : 0;
+					chord& c = chords[l.tick];
+					c.tick = l.tick;
+
+					if (lane >= 0 && lane <= 4)
+					{
+						c.fret[lane] = true;
+						c.length[lane] = std::max(c.length[lane], length);
+					}
+					else if (lane == 5)
+					{
+						c.forced = true;
+					}
+					else if (lane == 6)
+					{
+						c.tap = true;
+					}
+					else if (lane == 7)
+					{
+						c.open = true;
+						c.open_length = std::max(c.open_length, length);
+					}
+				}
+
+				// Flags alone at a tick (no note) mean nothing
+				std::vector<chord> list;
+
+				for (auto& [tick, c] : chords)
+				{
+					if (c.open || c.fret[0] || c.fret[1] || c.fret[2] || c.fret[3] || c.fret[4])
+					{
+						list.push_back(c);
+					}
+				}
+
+				// Clone Hero's HOPO rule (Moonscraper's, as Onyx has it), with the default threshold of 65
+				// ticks at 192 per beat: one note, no further than that after the previous one, and not the
+				// same colours as it (so a note after a chord counts, even one of the chord's) is a HOPO; a
+				// chord is not. The forced flag flips that; a tap is always a HOPO here.
+				//
+				// Sustains follow Onyx's Rock Band rule, since the game cannot hold one fret while another
+				// is played: a chord holds as long as its longest note, ends 1/8 beat before the next one,
+				// and is not a sustain at all if that leaves less than 3/8 beat.
+				std::vector<detail::guitar_instant> instants;
+				std::uint8_t previous_colours = 0;
+
+				for (std::size_t i = 0; i < list.size(); i++)
+				{
+					const chord& c = list[i];
+					detail::guitar_instant g;
+					std::uint8_t colours = 0;
+					std::uint64_t length = 0;
+
+					for (int f = 0; f < 5; f++)
+					{
+						if (c.fret[f])
+						{
+							colours |= static_cast<std::uint8_t>(1 << f);
+							g.frets.push_back(f);
+							length = std::max(length, c.length[f]);
+						}
+					}
+
+					if (c.open)
+					{
+						colours |= 0x80;
+
+						if (g.frets.empty())
+						{
+							g.frets.push_back(-1);
+							length = c.open_length;
+						}
+						else
+						{
+							opens_dropped++;
+						}
+					}
+
+					int count = 0;
+
+					for (int b = 0; b < 8; b++)
+					{
+						count += (colours >> b) & 1;
+					}
+
+					const bool natural = i > 0 && count == 1 && (c.tick - list[i - 1].tick) * 192 <= 65 * res && colours != previous_colours;
+					g.hopo = c.tap || (natural != c.forced);
+					previous_colours = colours;
+					taps += c.tap ? 1 : 0;
+
+					g.at = out(c.tick);
+					g.next = i + 1 < list.size() ? out(list[i + 1].tick) : g.at + detail::short_note;
+
+					if (length)
+					{
+						std::uint32_t held = out(c.tick + length) - g.at;
+
+						if (i + 1 < list.size())
+						{
+							held = std::min(held, g.next - g.at > 60 ? g.next - g.at - 60 : 0);
+						}
+
+						g.length = held >= 180 ? held : 0;
+					}
+
+					saw_note(c.tick, length);
+					instants.push_back(std::move(g));
+				}
+
+				const auto [opens, shifted] = detail::shift_open_notes(instants);
+				opens_green += opens;
+				opens_shifted += shifted;
+
+				for (const detail::guitar_instant& g : instants)
+				{
+					for (const int f : g.frets)
+					{
+						notes.push_back({g.at, g.length, static_cast<std::uint8_t>(bases[d] + f)});
+					}
+
+					// Every note gets a force marker, so the game's own HOPO rule never decides
+					const std::uint32_t marker = std::clamp<std::uint32_t>(g.next - g.at, 1, detail::short_note);
+					track.note(g.at, marker, static_cast<std::uint8_t>(bases[d] + (g.hopo ? 5 : 6)));
+				}
+			}
+
+			detail::add_notes(track, std::move(notes));
+
+			std::uint64_t solo_start = UINT64_MAX;
+
+			for (const chart_line& l : phrases->lines)
+			{
+				if (l.kind == "S" && l.values.size() > 1 && l.values[0] == 2 && l.values[1] > 0)
+				{
+					track.note(out(l.tick), out(l.tick + static_cast<std::uint64_t>(l.values[1])) - out(l.tick), 116);
+				}
+				else if (l.kind == "E" && l.text == "solo")
+				{
+					solo_start = l.tick;
+				}
+				else if (l.kind == "E" && l.text == "soloend" && solo_start != UINT64_MAX)
+				{
+					track.note(out(solo_start), out(l.tick) - out(solo_start), 103);
+					solo_start = UINT64_MAX;
+				}
+			}
+
+			note_filled("guitar", filled);
+
+			if (taps)
+			{
+				result.notes.push_back(std::to_string(taps) + " tap note(s) made forced HOPOs");
+			}
+
+			if (opens_green || opens_dropped)
+			{
+				result.notes.push_back(std::to_string(opens_green) + " open note(s) made green (" + std::to_string(opens_shifted) + " note(s) around them moved up a lane to keep their shape), " + std::to_string(opens_dropped) + " under a chord dropped");
+			}
+
+			parts.push_back(track.build());
+		}
+
+		// ---- Drums ----
+		if (const auto* phrases = phrases_from("Drums"))
+		{
+			bool five_lane = options.five_lane_drums;
+			bool flags = false;
+
+			for (const std::string_view d : difficulties)
+			{
+				if (const auto* section = find(std::string(d) + "Drums"))
+				{
+					for (const chart_line& l : section->lines)
+					{
+						if (l.kind == "N" && !l.values.empty())
+						{
+							five_lane |= l.values[0] == 5;
+							flags |= l.values[0] >= 66 && l.values[0] <= 68;
+						}
+					}
+				}
+			}
+
+			const bool pro = five_lane || options.pro_drums || flags;
+			detail::track_builder track;
+			track.text(0, "PART DRUMS", 0x03);
+
+			for (int d = 0; d < 4; d++)
+			{
+				track.text(0, "[mix " + std::to_string(d) + " drums" + std::to_string(options.drum_mix) + "]");
+			}
+
+			std::vector<detail::out_note> notes;
+			std::map<std::uint32_t, int> toms[3];    // out tick -> 1 tom / 2 cymbal, per yellow, blue, green
+			std::map<std::uint32_t, bool> lane_ticks[3]; // every note tick per lane, to keep markers short of the next
+			std::size_t moved = 0, dropped = 0;
+			std::vector<std::string> filled;
+
+			for (int d = 0; d < 4; d++)
+			{
+				const auto* section = pick("Drums", d, filled);
+
+				if (!section)
+				{
+					continue;
+				}
+
+				struct hit
+				{
+					bool lane[6]{};
+					bool cymbal[3]{};
+					bool double_kick = false;
+				};
+
+				std::map<std::uint64_t, hit> hits;
+
+				for (const chart_line& l : section->lines)
+				{
+					if (l.kind != "N" || l.values.empty())
+					{
+						continue;
+					}
+
+					hit& h = hits[l.tick];
+					const std::int64_t n = l.values[0];
+
+					if (n >= 0 && n <= 5)
+					{
+						h.lane[n] = true;
+					}
+					else if (n == 32)
+					{
+						h.double_kick = true;
+					}
+					else if (n >= 66 && n <= 68)
+					{
+						h.cymbal[n - 66] = true;
+					}
+				}
+
+				for (auto& [tick, h] : hits)
+				{
+					// Rock Band lanes 0-4 (kick, red, yellow, blue, green) and whether 2-4 are toms
+					bool lane[5]{h.lane[0], h.lane[1], false, false, false};
+					int kind[3]{}; // 1 tom, 2 cymbal
+
+					if (five_lane)
+					{
+						// 5-lane, as Onyx maps it (Drums.hs, fiveToPro): yellow cymbal, blue tom, green tom, and
+						// orange to the green cymbal, or to the blue one when a green tom and no blue tom shares
+						// its instant. A green tom left without a lane (blue, orange and green together) is dropped.
+						if (h.lane[2])
+						{
+							lane[2] = true;
+							kind[0] = 2;
+						}
+
+						if (h.lane[3])
+						{
+							lane[3] = true;
+							kind[1] = 1;
+						}
+
+						if (h.lane[4])
+						{
+							const int to = h.lane[5] && !h.lane[3] ? 3 : 4;
+							lane[to] = true;
+							kind[to - 2] = 2;
+							moved += to == 3 ? 1 : 0;
+						}
+
+						if (h.lane[5])
+						{
+							if (!lane[4])
+							{
+								lane[4] = true;
+								kind[2] = 1;
+							}
+							else
+							{
+								dropped++;
+							}
+						}
+					}
+					else
+					{
+						for (int i = 0; i < 3; i++)
+						{
+							lane[2 + i] = h.lane[2 + i];
+							// Unflagged is a tom. A chart that is not pro has no flags, so all of its yellow, blue
+							// and green notes are toms: what Onyx writes for Rock Band (Mode.hs, "for RB3 we
+							// want to mark all notes as tom"), and what plays like plain drums on the pads.
+							kind[i] = !lane[2 + i] ? 0 : h.cymbal[i] ? 2 : 1;
+						}
+					}
+
+					const std::uint32_t at = out(tick);
+
+					for (int i = 0; i < 5; i++)
+					{
+						if (lane[i])
+						{
+							notes.push_back({at, 0, static_cast<std::uint8_t>(bases[d] + i)});
+							saw_note(tick, 0);
+						}
+					}
+
+					if (h.double_kick)
+					{
+						notes.push_back({at, 0, static_cast<std::uint8_t>(d == 0 ? 95 : bases[d])});
+						saw_note(tick, 0);
+					}
+
+					for (int i = 0; i < 3; i++)
+					{
+						if (kind[i])
+						{
+							lane_ticks[i][at] = true;
+							toms[i].emplace(at, kind[i]); // the hardest difficulty decides a shared tick
+						}
+					}
+				}
+			}
+
+			detail::add_notes(track, std::move(notes));
+
+			// Tom markers (110-112) on each tom tick, kept short of that lane's next note
+			for (int i = 0; i < 3; i++)
+			{
+				for (const auto& [at, kind] : toms[i])
+				{
+					if (kind != 1)
+					{
+						continue;
+					}
+
+					const auto next = lane_ticks[i].upper_bound(at);
+					const std::uint32_t limit = next == lane_ticks[i].end() ? detail::short_note : next->first - at;
+					track.note(at, std::clamp<std::uint32_t>(limit, 1, detail::short_note), static_cast<std::uint8_t>(110 + i));
+				}
+			}
+
+			for (const chart_line& l : phrases->lines)
+			{
+				if (l.kind != "S" || l.values.size() < 2 || l.values[1] <= 0)
+				{
+					continue;
+				}
+
+				const std::uint32_t at = out(l.tick);
+				const std::uint32_t length = out(l.tick + static_cast<std::uint64_t>(l.values[1])) - at;
+
+				switch (l.values[0])
+				{
+				case 2: track.note(at, length, 116); break;
+				case 64: for (std::uint8_t p = 120; p <= 124; p++) track.note(at, length, p); break;
+				case 65: track.note(at, length, 126); break;
+				case 66: track.note(at, length, 127); break;
+				default: break;
+				}
+			}
+
+			note_filled("drums", filled);
+
+			if (five_lane)
+			{
+				result.notes.push_back("5-lane drums mapped to 4 lanes (orange to the green cymbal, " + std::to_string(moved) + " beside a green tom to the blue one); " + std::to_string(dropped) + " green tom(s) dropped");
+			}
+			else if (!pro)
+			{
+				result.notes.push_back("drums are not pro: yellow, blue and green are all toms");
+			}
+
+			parts.push_back(track.build());
+		}
+
+		if (parts.empty() || first_note == UINT64_MAX)
+		{
+			result.error = "no guitar or drum notes";
+			return result;
+		}
+
+		if (find("ExpertDoubleBass") || find("ExpertKeyboard") || find("ExpertDoubleRhythm"))
+		{
+			result.notes.push_back("bass, rhythm and keys tracks are not converted yet");
+		}
+
+		// Song structure: music_start at the measure of the first note, music_end at the measure after
+		// the last note ends, end one measure later; BEAT marks every beat until then
+		const auto measures = measures_until(last_end);
+		std::uint64_t music_start = 0, music_end = 0, end = 0;
+
+		for (std::size_t i = 0; i < measures.size(); i++)
+		{
+			if (measures[i].first <= first_note)
+			{
+				music_start = measures[i].first;
+			}
+
+			if (!music_end && measures[i].first >= last_end)
+			{
+				music_end = measures[i].first;
+				end = i + 1 < measures.size() ? measures[i + 1].first : music_end + (measures[i].second->numerator * res * 4 >> measures[i].second->denominator_exp);
+			}
+		}
+
+		if (!music_end)
+		{
+			music_end = last_end;
+			end = last_end + res * 4;
+		}
+
+		// The song runs to the last beat of its audio, as Onyx's builds do, rather than stopping an outro
+		if (options.audio_seconds > seconds_at(end))
+		{
+			std::uint64_t audio_end = end;
+
+			while (seconds_at(audio_end + res) <= options.audio_seconds)
+			{
+				audio_end += res;
+			}
+
+			for (const auto& [start, sig] : measures_until(audio_end))
+			{
+				const std::uint64_t beat_length = std::max<std::uint64_t>(1, res * 4 >> sig->denominator_exp);
+
+				for (std::uint32_t b = 0; b < sig->numerator; b++)
+				{
+					const std::uint64_t tick = start + b * beat_length;
+
+					if (tick > end && seconds_at(tick) <= options.audio_seconds)
+					{
+						end = tick;
+					}
+				}
+			}
+		}
+
+		detail::track_builder events;
+		events.text(0, "EVENTS", 0x03);
+		events.text(out(music_start), "[crowd_normal]");
+		events.text(out(music_start), "[music_start]");
+
+		bool any_section = false;
+
+		if (const auto* ev = find("Events"))
+		{
+			bool lyrics = false;
+
+			for (const chart_line& l : ev->lines)
+			{
+				if (l.kind == "E" && l.text.substr(0, 8) == "section ")
+				{
+					if (const std::string name = detail::section_name(l.text.substr(8)); !name.empty())
+					{
+						events.text(out(l.tick), "[section " + name + "]");
+						any_section = true;
+					}
+				}
+
+				lyrics |= l.kind == "E" && l.text.substr(0, 6) == "lyric ";
+			}
+
+			if (lyrics)
+			{
+				result.notes.push_back("lyrics are not converted (a .chart gives them no pitch)");
+			}
+		}
+
+		// Practice mode needs sections; without any, Onyx writes the ten 10% ones Rock Band has names
+		// for, each at the start of the measure it falls in
+		if (!any_section)
+		{
+			const auto all = measures_until(end);
+			const double length = seconds_at(end);
+			std::uint64_t previous = UINT64_MAX;
+
+			for (int k = 0; k < 10; k++)
+			{
+				std::uint64_t at = 0;
+
+				for (const auto& [start, sig] : all)
+				{
+					if (start < end && seconds_at(start) <= length * k / 10)
+					{
+						at = start;
+					}
+				}
+
+				if (at != previous)
+				{
+					events.text(out(at), "[prc_ugc_section_10_" + std::to_string(k * 10) + "]");
+					previous = at;
+				}
+			}
+		}
+
+		events.text(out(music_end), "[music_end]");
+		events.text(out(end), "[end]");
+
+		detail::track_builder beat;
+		beat.text(0, "BEAT", 0x03);
+
+		for (const auto& [start, sig] : measures_until(end))
+		{
+			const std::uint64_t beat_length = std::max<std::uint64_t>(1, res * 4 >> sig->denominator_exp);
+
+			for (std::uint32_t b = 0; b < sig->numerator; b++)
+			{
+				const std::uint64_t tick = start + b * beat_length;
+
+				if (tick >= end)
+				{
+					break;
+				}
+
+				const std::uint32_t at = out(tick);
+				beat.note(at, std::min<std::uint32_t>(120, (out(tick + beat_length) - at) / 2), b == 0 ? 12 : 13);
+			}
+		}
+
+		// The VENUE every measured custom opens with: lighting, a post-processing look, a camera cut
+		detail::track_builder venue;
+		venue.text(0, "VENUE", 0x03);
+		venue.text(out(music_start), "[lighting (intro)]");
+		venue.text(out(music_start), "[ProFilm_a.pp]");
+		venue.text(out(music_start), "[coop_all_far]");
+
+		midi_track tempo_track;
+		{
+			detail::track_builder t;
+			t.text(0, "TEMPO TRACK", 0x03);
+
+			for (const signature& s : signatures)
+			{
+				midi_event e;
+				e.tick = out(s.tick);
+				e.status = 0xFF;
+				e.meta_type = 0x58;
+				e.data = {static_cast<std::uint8_t>(s.numerator), static_cast<std::uint8_t>(s.denominator_exp), 24, 8};
+				t.items.push_back({e.tick, 1, std::move(e)});
+			}
+
+			for (const tempo& tp : tempos)
+			{
+				const std::uint32_t micros = static_cast<std::uint32_t>(std::clamp<std::uint64_t>((60'000'000'000ull + tp.milli_bpm / 2) / tp.milli_bpm, 1, 0xFFFFFF));
+				midi_event e;
+				e.tick = out(tp.tick);
+				e.status = 0xFF;
+				e.meta_type = 0x51;
+				e.data = {static_cast<std::uint8_t>(micros >> 16), static_cast<std::uint8_t>(micros >> 8), static_cast<std::uint8_t>(micros)};
+				t.items.push_back({e.tick, 1, std::move(e)});
+			}
+
+			tempo_track = t.build();
+		}
+
+		result.midi.format = 1;
+		result.midi.division = 480;
+		result.midi.tracks.push_back(std::move(tempo_track));
+
+		for (midi_track& p : parts)
+		{
+			result.midi.tracks.push_back(std::move(p));
+		}
+
+		result.midi.tracks.push_back(events.build());
+		result.midi.tracks.push_back(venue.build());
+		result.midi.tracks.push_back(beat.build());
+		result.end_seconds = seconds_at(end);
+		return result;
 	}
 }
