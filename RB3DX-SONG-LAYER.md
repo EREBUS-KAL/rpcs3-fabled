@@ -127,10 +127,11 @@ byte for byte.
 - **Downloaded customs (Rock Band packages, `CON` / `LIVE`)** anywhere in the folder, usually named
   `..._rb3con` with no extension. The layer reads the Xbox 360 STFS container itself
   (`song_layer_formats.h`, no emulator dependencies) and adds each song in its `songs.dta`:
-  - the DTA entry goes into the layer's `songs.dta` with three fixes: a text `song_id` becomes a
+  - the DTA entry goes into the layer's `songs.dta` with two fixes: a text `song_id` becomes a
     number (the layer's own songs use numbers; how the PS3 game treats text ids is
-    **unverified**), `rating 4` (Unrated) becomes 2 (**relayed**, Onyx: Unrated is locked on PS3),
-    and `album_art` is turned off because the Xbox art is not converted yet;
+    **unverified**), and `rating 4` (Unrated) becomes 2 (**relayed**, Onyx: Unrated is locked on
+    PS3). `album_art` is turned off only for a package whose art cannot be converted (see "Album
+    art");
   - the MIDI is copied as `<folder>.mid.edat` and the lipsync `.milo_xbox` as `gen/<folder>.milo_ps3`
     at boot (that an Xbox milo works on PS3 is **unverified**);
   - the MOGG is copied out when first needed: 0x0B as it is, 0x0A encrypted as 0x0B with the
@@ -188,10 +189,28 @@ byte for byte.
   against a three-entry custom the comparison fails, as it should. Whether the game needs a milo at
   all, and whether it accepts this one, is **unverified** (risk 2); `RPCS3_SONG_LAYER_MILO=none`
   leaves it out to test that.
-- **songs.dta**: fields follow Onyx's RB3 import: `version 30`, `format 10`, `hopo_threshold
-  170`, `rating 2` (Unrated is locked on PS3, per Onyx), `game_origin ugc_plus`, `song_id` from a hash
-  of the folder path. Difficulty ranks come from the `diff_*` keys in `song.ini`; the rank tables are
+- **songs.dta**: fields follow Onyx's RB3 import: `version 30`, `format 10`, `rating 2` (Unrated is
+  locked on PS3, per Onyx), `game_origin ugc_plus`, `song_id` from a hash of the folder path.
+  `hopo_threshold` is song.ini's `hopo_frequency`, else 170: the official exports here set it on
+  192 songs, 22 of them to something other than 170 (250, 90, 95 or 92), which the game would
+  otherwise judge natural HOPOs by. Difficulty ranks come from the `diff_*` keys in `song.ini`; the rank tables are
   **unverified** approximations.
+- **Venue**: a `notes.mid` without a `VENUE` track (all 65 of them here are Rock Band 4 exports)
+  gets the three events every measured custom opens with, at `[music_start]`. Magma adds a venue
+  to a song without one and Onyx always writes one (**relayed**); whether the game needs it is
+  **unverified**. Tested offline: exactly those 65 change, each keeping every original event.
+- **Album art**: a song folder's `album.png` / `album.jpg` becomes `gen/<short>_keep.png_ps3`
+  (256x256 DXT1 with mipmaps down to 4x4, 43,720 bytes), decoded by RPCS3's `stb_image` and
+  encoded by `stb_dxt` (public domain / MIT, in the `stblib` submodule), and rebuilt only when the
+  picture is newer (about 20 ms a cover). A package's `png_xbox` becomes the `png_ps3` by swapping
+  every 16-bit word after the 32-byte header. The header layout is **measured** on the 35 customs
+  (version, bits per pixel, format, mipmap count, width, height, bytes per line), and ours is their
+  DXT1 header byte for byte; that the PS3 file shares the header and stores the blocks in DDS byte
+  order is **relayed** from Onyx's source, since no `png_ps3` is at hand to measure. **Tested
+  offline**: all 35 customs convert, an independent decoder reading the PS3 file little-endian gets
+  the Xbox file's pixels, all 301 covers encode at 24.3 dB PSNR worst and 33.8 dB median, and the
+  control (PS3 data read big-endian) fails them. A homemade encoder was measured 1.2 dB worse at
+  the median first, so stb's is used. Whether the game shows the art is **unverified**.
 - **Configuration** (`config.yml`, section `VFS`, or environment variables, which take precedence):
 
   | Setting | Variable | Meaning |
@@ -293,7 +312,8 @@ A song folder with `notes.chart` and no `notes.mid` is converted to Rock Band MI
 drum layout and the audio length. What Rock Band cannot show is mapped or dropped, and the log says
 so per song.
 
-- **Guitar** (`*Single`):
+- **Guitar, bass and keys** (`*Single`, `*DoubleBass`, `*Keyboard`), all under the same rules,
+  except that keys get no HOPO markers (Rock Band keys have none):
   - HOPOs follow Clone Hero's rule as Moonscraper states it: one note within 65/192 of a beat of
     the previous one, and not the same colours, so a note after a chord counts even when it is
     in the chord. The forced flag flips it; a tap becomes a HOPO. Every note gets a force marker,
@@ -319,8 +339,11 @@ so per song.
     knows to `prc_` symbols, and so shows localized names; not embedded here.
   - A chart without sections gets the ten 10% ones Rock Band has names for (`prc_ugc_section_10_N`).
   - `BEAT` is generated, and `VENUE` gets the three events every custom opens with.
-- **Not converted**: bass, rhythm and keys tracks, lyrics (a `.chart` gives them no pitch), the
-  chart's `Offset`, and song.ini's `hopo_frequency`.
+- **Not converted**: rhythm, co-op lead and six-fret tracks (Rock Band has no part for them, and
+  the log says so), lyrics (a `.chart` gives them no pitch), the chart's `Offset`, and song.ini's
+  `hopo_frequency` (every converted note carries a force marker, so it would not matter on guitar
+  and bass). No chart in this library has bass or keys: the test copies each chart's guitar
+  sections as bass and keys and checks the tracks come out equal, minus the markers on keys.
 
 **Compared with Onyx** (measured, 2026-12-17). The installed Onyx's own Rock Band 3 build of six of the
 charts (ITZY - ICY, Motive, If You Do, Hotel Room Service, NF - Fear, Psycho), compared in seconds:
@@ -353,11 +376,11 @@ the public branch.
    preview), on its main thread, so the encode freezes the menu (36.7 s for a 5:24 song). Encoding
    ahead in the background is now required, not optional.
 5. **Plain MIDI as `.mid.edat`**: not reached.
-6. **Converted and padded MIDIs**: written by the layer's own MIDI writer, never played. The
-   charts' `VENUE` is three events; 65 library MIDIs have no `VENUE` at all and are served unchanged.
-   Whether the game needs one is **unverified**.
+6. **Converted and padded MIDIs**: written by the layer's own MIDI writer, never played. A
+   `VENUE` of three events (charts, and the 65 Rock Band 4 MIDIs) is enough for the game: **unverified**.
 7. **Mixed drum stems**: `amix` with `normalize=0` sums the stems at full level, which can exceed
    full scale before encoding (NF - Fear's mixed kit peaks at -0.06 dB). Not heard.
+8. **Album art**: the `png_ps3` layout is relayed, not measured, and the game has not shown one.
 
 The proof is still: a layer song playing, with a log excerpt showing the MOGG and the MIDI opened.
 
@@ -370,11 +393,12 @@ The proof is still: a layer song playing, with a log excerpt showing the MOGG an
   game.
 - **Empty lipsync milo**: done (see "Lipsync"), written from the measured layout, not from Onyx
   (GPL-3). **unverified** in the game.
-- **Album art**: `album.png`/`.jpg` → `png_ps3` (DXT1 with mipmaps).
+- **Album art**: done for song folders and packages (see "Album art"). **unverified** in the game.
 - **Downloaded customs (`rb3con`, Xbox CON)**: done for 0x0A/0x0B MOGGs (see "What v0 does").
-  Still open: album art (`png_xbox` -> `png_ps3`), and 0x0C/0x0D MOGGs (10 of the 35 here).
-- **Clone Hero charts**: `.chart` → MIDI is done (see "Clone Hero charts"). Still open: reductions
-  for missing difficulties, bass/rhythm/keys tracks, vocals from lyrics, and generating `BEAT` /
+  Still open: 0x0C/0x0D MOGGs (10 of the 35 here).
+- **Clone Hero charts**: `.chart` → MIDI is done, guitar, bass, keys and drums (see "Clone Hero
+  charts"). Still open: reductions for missing difficulties (13 of the 16 guitar charts here have
+  Expert only, so Easy plays the Expert chart), vocals from lyrics, and generating `BEAT` /
   `EVENTS` for a `notes.mid` without them (none in this library).
 - A settings entry in the GUI's VFS tab.
 
