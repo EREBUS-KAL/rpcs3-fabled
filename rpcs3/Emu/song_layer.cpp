@@ -519,7 +519,12 @@ namespace
 
 		out += "      (drum_solo (seqs (kick.cue snare.cue tom1.cue tom2.cue crash.cue)))\n";
 		out += "      (drum_freestyle (seqs (kick.cue snare.cue hat.cue ride.cue crash.cue)))\n";
-		out += "      (hopo_threshold 170)\n";
+		// The natural HOPO threshold in ticks: song.ini's hopo_frequency where it has one, else Rock Band's
+		// 170. The official Rock Band exports here set it (170 on 170 songs; 250, 90, 95 or 92 on 22),
+		// presumably from their own songs.dta. A converted .chart forces every note, so there it changes
+		// nothing.
+		const s64 hopo = ini_int(ini, "hopo_frequency", 170);
+		out += fmt::format("      (hopo_threshold %d)\n", hopo > 0 && hopo <= 1920 ? hopo : 170);
 		out += "   )\n";
 		out += "   (bank sfx/tambourine_bank.milo)\n";
 		out += "   (drum_bank sfx/kit01_bank.milo)\n";
