@@ -2440,7 +2440,8 @@ namespace song_layer::formats
 		std::vector<std::string> names;
 		int drum_mix = -1;
 		double first_note_seconds = -1;
-		bool drums_lane5 = false; // PART DRUMS has a note on lane 5 (65, 77, 89 or 101): 5-lane drums
+		bool drums_lane5 = false; // PART DRUMS has a note on lane 5 (65, 77, 89 or 101)
+		bool drums_lane5_first = false; // ...and the first comes before any tom marker (110-112): YARG then calls it 5-lane
 		bool missing_difficulty = false; // PART GUITAR, BASS, KEYS or DRUMS has notes on some difficulties, not all
 		bool clone_hero_guitar = false;  // PART GUITAR, BASS or KEYS has taps (note 104), ENHANCED_OPENS or Phase Shift sysex
 	};
@@ -2552,6 +2553,9 @@ namespace song_layer::formats
 			std::uint8_t running = 0;
 			bool named = false;
 			bool clone_hero_marks = false; // a Phase Shift open or tap sysex, or ENHANCED_OPENS
+			bool tom_marker_seen = false;  // a 110-112 event before the first lane-5 note
+			bool lane5_seen = false;
+			bool lane5_first = false;
 			std::string name;
 			int mix = -1;
 			std::array<std::uint32_t, 128> earliest; // first note-on with a velocity, per pitch
@@ -2678,6 +2682,17 @@ namespace song_layer::formats
 					earliest[p[i]] = std::min(earliest[p[i]], tick);
 				}
 
+				if (((running & 0xF0) == 0x80 || (running & 0xF0) == 0x90) && !lane5_seen)
+				{
+					tom_marker_seen |= p[i] >= 110 && p[i] <= 112;
+
+					if ((running & 0xF0) == 0x90 && p[i + 1] && (p[i] == 65 || p[i] == 77 || p[i] == 89 || p[i] == 101))
+					{
+						lane5_first = !tom_marker_seen;
+						lane5_seen = true;
+					}
+				}
+
 				i += count;
 			}
 
@@ -2700,6 +2715,8 @@ namespace song_layer::formats
 				{
 					out.drums_lane5 |= earliest[pitch] != UINT32_MAX;
 				}
+
+				out.drums_lane5_first |= lane5_first;
 			}
 
 			{
@@ -2750,6 +2767,25 @@ namespace song_layer::formats
 
 			out.drums_lane5 |= track.name() == "PART DRUMS" && (played[65] || played[77] || played[89] || played[101]);
 			out.missing_difficulty |= part_misses_difficulty(track.name(), played);
+
+			if (track.name() == "PART DRUMS")
+			{
+				bool marker = false;
+
+				for (const midi_event& e : track.events)
+				{
+					if (((e.status & 0xF0) == 0x80 || (e.status & 0xF0) == 0x90) && e.data.size() == 2)
+					{
+						marker |= e.data[0] >= 110 && e.data[0] <= 112;
+
+						if ((e.status & 0xF0) == 0x90 && e.data[1] && (e.data[0] == 65 || e.data[0] == 77 || e.data[0] == 89 || e.data[0] == 101))
+						{
+							out.drums_lane5_first |= !marker;
+							break;
+						}
+					}
+				}
+			}
 
 			if (detail::is_five_fret_part(track.name()))
 			{
@@ -3433,6 +3469,268 @@ namespace song_layer::formats
 		return result;
 	}
 
+	namespace detail
+	{
+		inline bool is_note_event(const midi_event& e)
+		{
+			return ((e.status & 0xF0) == 0x80 || (e.status & 0xF0) == 0x90) && e.data.size() == 2;
+		}
+
+		using made_notes = std::map<std::uint8_t, std::map<std::uint32_t, std::uint32_t>>; // pitch -> tick -> length
+
+		// Takes out of a part the events `drop` names and puts in the notes made, each ending before the next
+		// on its pitch; sorted by tick alone, so everything else keeps its order, with the track's name first
+		// and its end last
+		inline void replace_part_notes(midi_track& track, const std::function<bool(const midi_event&)>& drop, const made_notes& made)
+		{
+			std::vector<midi_event> kept;
+			midi_event end_of_track;
+			bool has_end = false;
+
+			for (midi_event& e : track.events)
+			{
+				if (e.status == 0xFF && e.meta_type == 0x2F)
+				{
+					end_of_track = std::move(e);
+					has_end = true;
+				}
+				else if (!drop(e))
+				{
+					kept.push_back(std::move(e));
+				}
+			}
+
+			for (const auto& [pitch, list] : made)
+			{
+				for (auto it = list.begin(); it != list.end(); ++it)
+				{
+					const auto next = std::next(it);
+					const std::uint32_t length = std::max<std::uint32_t>(1, next == list.end() ? it->second : std::min(it->second, next->first - it->first));
+					midi_event on;
+					on.tick = it->first;
+					on.status = 0x90;
+					on.data = {pitch, 100};
+					midi_event off = on;
+					off.tick = it->first + length;
+					off.status = 0x80;
+					off.data[1] = 0;
+					kept.push_back(std::move(on));
+					kept.push_back(std::move(off));
+				}
+			}
+
+			const bool named = !kept.empty() && kept.front().status == 0xFF && kept.front().meta_type == 0x03 && kept.front().tick == 0;
+			std::stable_sort(kept.begin() + (named ? 1 : 0), kept.end(), [](const midi_event& x, const midi_event& y) { return x.tick < y.tick; });
+
+			if (has_end)
+			{
+				end_of_track.tick = std::max(end_of_track.tick, kept.empty() ? 0u : kept.back().tick);
+				kept.push_back(std::move(end_of_track));
+			}
+
+			track.events = std::move(kept);
+		}
+	}
+
+	// Lane-5 notes (65, 77, 89, 101) in a PART DRUMS that is not 5-lane, as YARG reads them in pro drums
+	// (MoonChart.cs, ResolveProDrumsGreenNotes; MoonSongLoader.Drums.cs, MIT, read for behaviour): one on
+	// the tick of a green (lane 4) becomes a blue tom whatever the blue markers say, or is dropped when the
+	// tick has a blue too; any other is a green tom (YARG's lane-5 pad is never a cymbal). YARG resolves
+	// only once a tom marker covers a note; without one it keeps both on a green's tick, a green cymbal and
+	// a green tom, which Rock Band cannot show at once, so the same rule decides there. Each tom made gets a
+	// tom marker where none covers it yet, kept short of that lane's next note and of the next marker; one
+	// marker serves every difficulty, so another difficulty's cymbal at that tick becomes a tom (counted).
+	struct lane5_result
+	{
+		std::size_t green = 0;     // lane-5 notes made green toms
+		std::size_t blue = 0;      // made blue toms
+		std::size_t dropped = 0;   // dropped beside a green and a blue
+		std::size_t conflicts = 0; // ticks where a new tom marker overrules another difficulty's cymbal
+	};
+
+	inline lane5_result resolve_drums_lane5(midi_file& midi)
+	{
+		static constexpr std::uint8_t bases[4]{96, 84, 72, 60};
+		lane5_result result;
+
+		for (midi_track& track : midi.tracks)
+		{
+			if (track.name() != "PART DRUMS")
+			{
+				continue;
+			}
+
+			// Notes per difficulty and lane (tick -> length), and the tom markers' spans
+			std::map<std::uint32_t, std::uint32_t> lanes[4][6];
+			std::vector<std::pair<std::uint32_t, std::uint32_t>> markers[3];
+			std::map<std::uint8_t, std::vector<std::uint32_t>> open;
+
+			const auto take = [&](std::uint8_t pitch, std::uint32_t at, std::uint32_t end)
+			{
+				if (pitch >= 110 && pitch <= 112)
+				{
+					markers[pitch - 110].emplace_back(at, end);
+				}
+
+				for (int d = 0; d < 4; d++)
+				{
+					if (pitch >= bases[d] && pitch <= bases[d] + 5)
+					{
+						auto& length = lanes[d][pitch - bases[d]][at];
+						length = std::max(length, end - at);
+					}
+				}
+			};
+
+			for (const midi_event& e : track.events)
+			{
+				const int hi = e.status & 0xF0;
+
+				if ((hi != 0x80 && hi != 0x90) || e.data.size() != 2)
+				{
+					continue;
+				}
+
+				if (hi == 0x90 && e.data[1])
+				{
+					open[e.data[0]].push_back(e.tick);
+				}
+				else if (auto& q = open[e.data[0]]; !q.empty())
+				{
+					take(e.data[0], q.front(), e.tick);
+					q.erase(q.begin());
+				}
+			}
+
+			for (const auto& [pitch, q] : open)
+			{
+				for (const std::uint32_t at : q)
+				{
+					take(pitch, at, at);
+				}
+			}
+
+			const auto covered = [&](int lane, std::uint32_t at)
+			{
+				return std::any_of(markers[lane - 2].begin(), markers[lane - 2].end(), [&](const auto& m) { return m.first <= at && at < std::max(m.second, m.first + 1); });
+			};
+
+			detail::made_notes made;
+			std::set<std::pair<int, std::uint32_t>> toms; // (lane, tick) that must be toms
+
+			for (int d = 0; d < 4; d++)
+			{
+				for (const auto& [at, length] : lanes[d][5])
+				{
+					int to = 4;
+
+					if (lanes[d][4].contains(at))
+					{
+						if (lanes[d][3].contains(at))
+						{
+							result.dropped++;
+							continue;
+						}
+
+						to = 3;
+					}
+
+					// short of this difficulty's next note on that lane
+					const auto next = lanes[d][to].upper_bound(at);
+					const std::uint32_t room = next == lanes[d][to].end() ? length : std::min(length, next->first - at);
+					made[static_cast<std::uint8_t>(bases[d] + to)][at] = std::max<std::uint32_t>(1, room);
+					(to == 3 ? result.blue : result.green)++;
+					toms.emplace(to, at);
+				}
+			}
+
+			for (const auto& [lane, at] : toms)
+			{
+				if (covered(lane, at))
+				{
+					continue;
+				}
+
+				// Another difficulty's note on this lane at this tick was a cymbal (no marker covered it)
+				bool cymbal = false;
+				std::uint32_t next = at + 60;
+
+				for (int d = 0; d < 4; d++)
+				{
+					const auto& here = lanes[d][lane];
+					cymbal |= here.contains(at) && !made[static_cast<std::uint8_t>(bases[d] + lane)].contains(at);
+
+					if (const auto it = here.upper_bound(at); it != here.end())
+					{
+						next = std::min(next, it->first);
+					}
+
+					for (const auto& [t, l] : made[static_cast<std::uint8_t>(bases[d] + lane)])
+					{
+						if (t > at)
+						{
+							next = std::min(next, t);
+							break;
+						}
+					}
+				}
+
+				for (const auto& m : markers[lane - 2])
+				{
+					if (m.first > at)
+					{
+						next = std::min(next, m.first);
+					}
+				}
+
+				result.conflicts += cymbal;
+				made[static_cast<std::uint8_t>(110 + lane - 2)][at] = std::max<std::uint32_t>(1, next - at);
+			}
+
+			// The new markers join the old ones on their pitches, so those go out and back in unchanged
+			for (int m = 0; m < 3; m++)
+			{
+				if (made.contains(static_cast<std::uint8_t>(110 + m)))
+				{
+					for (const auto& [a, e] : markers[m])
+					{
+						made[static_cast<std::uint8_t>(110 + m)].emplace(a, std::max<std::uint32_t>(1, e - a));
+					}
+				}
+			}
+
+			// Likewise the notes already on the lanes notes moved to
+			for (int d = 0; d < 4; d++)
+			{
+				for (const int lane : {3, 4})
+				{
+					const auto pitch = static_cast<std::uint8_t>(bases[d] + lane);
+
+					if (made.contains(pitch))
+					{
+						for (const auto& [a, l] : lanes[d][lane])
+						{
+							made[pitch].emplace(a, std::max<std::uint32_t>(1, l));
+						}
+					}
+				}
+			}
+
+			detail::replace_part_notes(track, [&](const midi_event& e)
+			{
+				if (!detail::is_note_event(e))
+				{
+					return false;
+				}
+
+				const std::uint8_t pitch = e.data[0];
+				return pitch == 65 || pitch == 77 || pitch == 89 || pitch == 101 || made.contains(pitch);
+			}, made);
+		}
+
+		return result;
+	}
+
 	struct prepared_midi
 	{
 		std::vector<std::uint8_t> data; // the MIDI to serve, or empty to serve the file itself
@@ -3466,11 +3764,13 @@ namespace song_layer::formats
 		const double first_note = summary.first_note_seconds;
 		const std::uint32_t note_lead_in = lead_in_seconds(first_note);
 		out.lead_in = std::max(note_lead_in, min_lead_in);
-		// As YARG decides it (SongEntry.IniBase.cs: song.ini's five_lane_drums when set, else a note on lane 5)
-		const bool five_lane = options.five_lane > 0 || (options.five_lane < 0 && summary.drums_lane5);
+		// As YARG decides it: song.ini's five_lane_drums when set, else whether a lane-5 note comes before any
+		// tom marker in PART DRUMS (SongEntry.IniBase.cs and MidiDrumsPreparser.cs: a lane-5 note makes the
+		// part 5-lane, a tom marker makes it pro, and the first of them decides)
+		const bool five_lane = options.five_lane > 0 || (options.five_lane < 0 && summary.drums_lane5_first);
 
 		if (summary.division == 480 && !structure_missing && drum_layout < 0 && !venue_missing && !out.lead_in && !options.legacy_star_power && !five_lane &&
-			!summary.missing_difficulty && !summary.clone_hero_guitar)
+			!summary.drums_lane5 && !summary.missing_difficulty && !summary.clone_hero_guitar)
 		{
 			return out;
 		}
@@ -3526,6 +3826,15 @@ namespace song_layer::formats
 			{
 				out.log.push_back("PART DRUMS is 5-lane, mapped to Rock Band's pro drums as YARG plays it (orange to the green cymbal, " + std::to_string(mapped.moved) +
 					" beside a green to the blue one); " + std::to_string(mapped.dropped) + " green(s) dropped, " + std::to_string(mapped.conflicts) + " tick(s) where a tom marker overrules a cymbal");
+			}
+		}
+		else if (summary.drums_lane5)
+		{
+			if (const lane5_result r = resolve_drums_lane5(midi); r.green + r.blue + r.dropped)
+			{
+				out.log.push_back("PART DRUMS is pro drums with notes on lane 5, read as YARG reads them: " + std::to_string(r.green) + " green tom(s), " +
+					std::to_string(r.blue) + " beside a green made blue toms, " + std::to_string(r.dropped) + " beside a green and a blue dropped, " +
+					std::to_string(r.conflicts) + " tick(s) where a tom marker overrules a cymbal");
 			}
 		}
 
@@ -3615,7 +3924,7 @@ namespace song_layer::formats
 		hopo_settings hopo;            // song.ini's natural-HOPO settings
 		int drum_mix = 0;              // the [mix N drumsN] layout written for every difficulty
 		bool pro_drums = false;        // song.ini pro_drums: yellow, blue, green without a cymbal flag are toms
-		bool five_lane_drums = false;  // song.ini five_lane_drums (also assumed when a drum track uses lane 5)
+		int five_lane_drums = -1;      // song.ini five_lane_drums: 1 or 0, or -1 when not set (the drum sections decide)
 		double audio_seconds = 0;      // length of the song's audio, when known: [end] waits for it
 	};
 
@@ -4292,69 +4601,6 @@ namespace song_layer::formats
 			}
 
 			return {opens, shifted};
-		}
-	}
-
-	namespace detail
-	{
-		inline bool is_note_event(const midi_event& e)
-		{
-			return ((e.status & 0xF0) == 0x80 || (e.status & 0xF0) == 0x90) && e.data.size() == 2;
-		}
-
-		using made_notes = std::map<std::uint8_t, std::map<std::uint32_t, std::uint32_t>>; // pitch -> tick -> length
-
-		// Takes out of a part the events `drop` names and puts in the notes made, each ending before the next
-		// on its pitch; sorted by tick alone, so everything else keeps its order, with the track's name first
-		// and its end last
-		inline void replace_part_notes(midi_track& track, const std::function<bool(const midi_event&)>& drop, const made_notes& made)
-		{
-			std::vector<midi_event> kept;
-			midi_event end_of_track;
-			bool has_end = false;
-
-			for (midi_event& e : track.events)
-			{
-				if (e.status == 0xFF && e.meta_type == 0x2F)
-				{
-					end_of_track = std::move(e);
-					has_end = true;
-				}
-				else if (!drop(e))
-				{
-					kept.push_back(std::move(e));
-				}
-			}
-
-			for (const auto& [pitch, list] : made)
-			{
-				for (auto it = list.begin(); it != list.end(); ++it)
-				{
-					const auto next = std::next(it);
-					const std::uint32_t length = std::max<std::uint32_t>(1, next == list.end() ? it->second : std::min(it->second, next->first - it->first));
-					midi_event on;
-					on.tick = it->first;
-					on.status = 0x90;
-					on.data = {pitch, 100};
-					midi_event off = on;
-					off.tick = it->first + length;
-					off.status = 0x80;
-					off.data[1] = 0;
-					kept.push_back(std::move(on));
-					kept.push_back(std::move(off));
-				}
-			}
-
-			const bool named = !kept.empty() && kept.front().status == 0xFF && kept.front().meta_type == 0x03 && kept.front().tick == 0;
-			std::stable_sort(kept.begin() + (named ? 1 : 0), kept.end(), [](const midi_event& x, const midi_event& y) { return x.tick < y.tick; });
-
-			if (has_end)
-			{
-				end_of_track.tick = std::max(end_of_track.tick, kept.empty() ? 0u : kept.back().tick);
-				kept.push_back(std::move(end_of_track));
-			}
-
-			track.events = std::move(kept);
 		}
 	}
 
@@ -5270,23 +5516,40 @@ namespace song_layer::formats
 		// ---- Drums ----
 		if (const auto* phrases = phrases_from("Drums"))
 		{
-			bool five_lane = options.five_lane_drums;
+			// 5-lane or not as YARG decides it (SongEntry.IniBase.cs, ScanDrums): song.ini's five_lane_drums when
+			// set, else whichever comes first in the drum sections, in file order: a lane-5 note (5-lane) or a
+			// cymbal flag (pro)
+			bool five_lane = options.five_lane_drums > 0;
+			bool decided = options.five_lane_drums >= 0;
 			bool flags = false;
 
-			for (const std::string_view d : difficulties)
+			for (const detail::chart_section& section : sections)
 			{
-				if (const auto* section = find(std::string(d) + "Drums"))
+				if (std::none_of(std::begin(difficulties), std::end(difficulties), [&](std::string_view d) { return section.name == std::string(d) + "Drums"; }))
 				{
-					for (const chart_line& l : section->lines)
+					continue;
+				}
+
+				for (const chart_line& l : section.lines)
+				{
+					if (l.kind == "N" && !l.values.empty())
 					{
-						if (l.kind == "N" && !l.values.empty())
+						if (l.values[0] == 5 && !decided)
 						{
-							five_lane |= l.values[0] == 5;
-							flags |= l.values[0] >= 66 && l.values[0] <= 68;
+							five_lane = true;
+							decided = true;
+						}
+
+						if (l.values[0] >= 66 && l.values[0] <= 68)
+						{
+							flags = true;
+							decided = true;
 						}
 					}
 				}
 			}
+
+			std::size_t lane5_green = 0, lane5_blue = 0, lane5_dropped = 0, lane5_same = 0;
 
 			const bool pro = five_lane || options.pro_drums || flags;
 			detail::track_builder track;
@@ -5403,6 +5666,36 @@ namespace song_layer::formats
 							// want to mark all notes as tom"), and what plays like plain drums on the pads.
 							kind[i] = !lane[2 + i] ? 0 : h.cymbal[i] ? 2 : 1;
 						}
+
+						// A lane-5 note when the drums are not 5-lane, as YARG reads it (ChartReader.cs and
+						// MoonChart.cs, ResolveProDrumsGreenNotes): the green tom, and once a cymbal flag makes
+						// the chart pro, one beside a green becomes a blue tom, or is dropped beside a blue too.
+						// Without flags a green is a tom already, so one beside it is the same note.
+						if (h.lane[5])
+						{
+							const bool counted = from == d;
+
+							if (!h.lane[4])
+							{
+								lane[4] = true;
+								kind[2] = 1;
+								lane5_green += counted;
+							}
+							else if (!flags)
+							{
+								lane5_same += counted;
+							}
+							else if (h.lane[3])
+							{
+								lane5_dropped += counted;
+							}
+							else
+							{
+								lane[3] = true;
+								kind[1] = 1;
+								lane5_blue += counted;
+							}
+						}
 					}
 
 					detail::drum_instant inst;
@@ -5504,6 +5797,13 @@ namespace song_layer::formats
 			else if (!pro)
 			{
 				result.notes.push_back("drums are not pro: yellow, blue and green are all toms");
+			}
+
+			if (lane5_green + lane5_blue + lane5_dropped + lane5_same)
+			{
+				result.notes.push_back("drums are 4-lane with notes on lane 5, read as YARG reads them: " + std::to_string(lane5_green) + " green tom(s), " +
+					std::to_string(lane5_blue) + " beside a green made blue toms, " + std::to_string(lane5_dropped) + " beside a green and a blue dropped, " +
+					std::to_string(lane5_same) + " the same note as a green tom");
 			}
 
 			parts.push_back(track.build());

@@ -800,7 +800,7 @@ namespace
 			chart_text = file ? file.to_string() : std::string();
 			chart_options.pro_drums = ini_bool(ini, "pro_drums");
 			chart_options.hopo = ini_hopo(ini);
-			chart_options.five_lane_drums = ini_bool(ini, "five_lane_drums");
+			chart_options.five_lane_drums = ini.contains("five_lane_drums") ? ini_bool(ini, "five_lane_drums") : -1;
 			formats::chart_result converted = formats::chart_to_midi(chart_text, chart_options);
 
 			if (!converted.error.empty())

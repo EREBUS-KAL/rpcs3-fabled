@@ -256,7 +256,9 @@ byte for byte.
      the original apart from its solos, with all 13,046 phrases on 116. None here sets 103, so it
      is **unverified** on a real one.
   4. **5-lane drums** (Guitar Hero's kit: green on note 101 for Expert), when song.ini's
-     `five_lane_drums` says so or, without it, a note sits on lane 5 (YARG decides it that way).
+     `five_lane_drums` says so or, without it, a lane-5 note comes before any tom marker in the track
+     (YARG's scan: a lane-5 note makes the part 5-lane, a tom marker makes it pro, and the first of
+     them decides; the first version here took any lane-5 note).
      Mapped by the table YARG plays 5-lane on a 4-lane kit with (MIT, read for behaviour), which the
      `.chart` path also uses: red stays, yellow is the yellow cymbal, blue the blue tom, orange the
      green cymbal, green the green tom; an orange beside a green goes to the blue cymbal unless a
@@ -267,6 +269,15 @@ byte for byte.
      hold it: the 172 with a green tom come back note for note (804,527 drum notes, no conflicts,
      other tracks byte-identical), the 111 without are left alone, and 4 hand cases pass. None here
      is 5-lane, so it is **unverified** on a real one.
+
+     A part that is not 5-lane but has lane-5 notes is read as YARG reads pro drums
+     (`ResolveProDrumsGreenNotes`): one beside a green becomes a blue tom, one beside a green and a
+     blue is dropped, any other is a green tom, each with a tom marker where none covers it (a
+     conflict with another difficulty's cymbal is counted). YARG does this once a tom marker covers
+     a note; without one it keeps a green cymbal and a green tom on one tick, which Rock Band cannot
+     show, so the same rule decides there. No library song has a lane-5 drum note; tested on hand
+     cases for both orders and both song.ini values (and the `.chart` equivalents), with a control
+     that forces 5-lane and fails 4 of 7.
   5. **Clone Hero's guitar marks**, which Rock Band has not got, read as YARG reads a `notes.mid`
      (MIT, read for behaviour): tap notes (note 104, or a Phase Shift tap sysex phrase on one
      difficulty or all) and open notes (the note below green, 95 / 83 / 71 / 59, in a part with an
@@ -446,7 +457,11 @@ so per song.
   - Unflagged yellow, blue and green are toms, so a chart that is not pro has all toms, as Onyx
     writes for Rock Band.
   - 5-lane charts follow Onyx's map: yellow cymbal, blue tom, green tom; orange becomes the green
-    cymbal, or the blue one beside a green tom.
+    cymbal, or the blue one beside a green tom. A chart is 5-lane when song.ini's `five_lane_drums`
+    says so or, without it, when a lane-5 note comes before any cymbal flag in its drum sections in
+    file order, as YARG decides. Otherwise a lane-5 note is a green tom, and once a cymbal flag makes
+    the chart pro, one beside a green becomes a blue tom, or is dropped beside a blue too (YARG's
+    `ResolveProDrumsGreenNotes`). The 18 library charts convert byte for byte as before.
   - Fills, rolls, overdrive and 2x kick are kept.
   - The mix event names the layout chosen from the stems.
 - **Missing difficulties** (13 of the 16 guitar charts here have Expert only) are reduced from the
