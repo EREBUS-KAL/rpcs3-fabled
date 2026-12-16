@@ -481,7 +481,16 @@ namespace
 			rank += fmt::format(" (%s %d)", inst.dta, value);
 		}
 
-		rank += " (real_keys 0) (real_guitar 0) (real_bass 0)";
+		// Pro keys: the chart has the expert pro keys track and the song has a keys part (it plays the
+		// keys channels); same approximate rank table as keys
+		u32 real_keys = 0;
+
+		if (parts.contains("PART REAL_KEYS_X") && parts.contains("PART KEYS"))
+		{
+			real_keys = instruments[4].ranks[static_cast<usz>(std::clamp<s64>(ini_int(ini, "diff_keys_real", 0), 0, 6))];
+		}
+
+		rank += fmt::format(" (real_keys %d) (real_guitar 0) (real_bass 0)", real_keys);
 		rank += fmt::format(" (band %d)", band_ranks[static_cast<usz>(std::clamp<s64>(ini_int(ini, "diff_band", 0), 0, 6))]);
 
 		const u32 vocal_parts = parts.contains("HARM3") ? 3 : parts.contains("HARM2") ? 2 : parts.contains("PART VOCALS") ? 1 : 0;
