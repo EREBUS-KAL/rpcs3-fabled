@@ -2450,6 +2450,49 @@ namespace song_layer::formats
 
 	// ---- Preparing a song folder's notes.mid ----
 
+	// song.ini's multiplier_note = 103 marks Guitar Hero's layout, where star power phrases are note 103.
+	// YARG (YARG.Core, MIT, read for behaviour: SongEntry.IniBase.cs takes multiplier_note 103 for a
+	// MIDI, anything else as 116; MidReader.ProcessLists.cs then reads star power from 103 in every part
+	// but PART ELITE_DRUMS and drops that part's solos, which 103 marks otherwise) plays them as star
+	// power. Rock Band reads overdrive from 116 and solos from 103, so in each of those parts the 116
+	// notes go and the 103 notes move to 116. VENUE is left alone (103 there is a post-processing look).
+	// Returns how many notes moved.
+	inline std::size_t move_legacy_star_power(midi_file& midi)
+	{
+		static constexpr std::string_view parts[] = {"PART GUITAR", "PART GUITAR COOP", "PART BASS", "PART RHYTHM", "PART KEYS", "PART REAL_GUITAR",
+			"PART REAL_GUITAR_22", "PART REAL_BASS", "PART REAL_BASS_22", "PART DRUMS", "PART DRUM", "PART REAL_DRUMS_PS", "PART GUITAR GHL",
+			"PART BASS GHL", "PART RHYTHM GHL", "PART GUITAR COOP GHL", "PART KEYS GHL", "PART VOCALS", "HARM1", "HARM2", "HARM3", "PART HARM1",
+			"PART HARM2", "PART HARM3", "PART REAL_KEYS_X", "PART REAL_KEYS_H", "PART REAL_KEYS_M", "PART REAL_KEYS_E"};
+		std::size_t moved = 0;
+
+		for (midi_track& track : midi.tracks)
+		{
+			if (std::find(std::begin(parts), std::end(parts), track.name()) == std::end(parts))
+			{
+				continue;
+			}
+
+			const auto is_note = [](const midi_event& e, std::uint8_t pitch)
+			{
+				const int hi = e.status & 0xF0;
+				return (hi == 0x80 || hi == 0x90) && e.data.size() == 2 && e.data[0] == pitch;
+			};
+
+			std::erase_if(track.events, [&](const midi_event& e) { return is_note(e, 116); });
+
+			for (midi_event& e : track.events)
+			{
+				if (is_note(e, 103))
+				{
+					e.data[0] = 116;
+					moved += (e.status & 0xF0) == 0x90 && e.data[1];
+				}
+			}
+		}
+
+		return moved;
+	}
+
 	// For a notes.mid without a BEAT or EVENTS track (Rock Band needs both; files from other tools can
 	// lack them), adds the missing one(s) and returns what was added, for the log.
 	// - BEAT: from the time signatures as the chart converter writes it, `numerator` beats of
@@ -2679,10 +2722,19 @@ namespace song_layer::formats
 		std::string skip;               // set when the song cannot be used, with the reason
 	};
 
-	// `min_lead_in` raises the lead-in when something other than the first note needs room before the
-	// song (a positive song.ini delay: see delay_lead_in).
-	inline prepared_midi prepare_notes_mid(const std::vector<std::uint8_t>& bytes, const midi_summary& summary, int drum_layout, double audio_seconds, std::uint32_t min_lead_in = 0)
+	struct prepare_options
 	{
+		int drum_layout = -1;            // the drum layout the stems need, or -1 to keep the file's
+		double audio_seconds = 0;        // where the audio ends on the chart's clock, when known
+		std::uint32_t min_lead_in = 0;   // raises the lead-in when a positive song.ini delay needs room (delay_lead_in)
+		bool legacy_star_power = false;  // song.ini's multiplier_note is 103 (move_legacy_star_power)
+	};
+
+	inline prepared_midi prepare_notes_mid(const std::vector<std::uint8_t>& bytes, const midi_summary& summary, const prepare_options& options)
+	{
+		const int drum_layout = options.drum_layout;
+		const double audio_seconds = options.audio_seconds;
+		const std::uint32_t min_lead_in = options.min_lead_in;
 		prepared_midi out;
 		const auto has = [&](std::string_view name) { return std::find(summary.names.begin(), summary.names.end(), name) != summary.names.end(); };
 		const bool structure_missing = !has("BEAT") || !has("EVENTS");
@@ -2691,7 +2743,7 @@ namespace song_layer::formats
 		const std::uint32_t note_lead_in = lead_in_seconds(first_note);
 		out.lead_in = std::max(note_lead_in, min_lead_in);
 
-		if (summary.division == 480 && !structure_missing && drum_layout < 0 && !venue_missing && !out.lead_in)
+		if (summary.division == 480 && !structure_missing && drum_layout < 0 && !venue_missing && !out.lead_in && !options.legacy_star_power)
 		{
 			return out;
 		}
@@ -2724,6 +2776,15 @@ namespace song_layer::formats
 			out.log.push_back("notes.mid had no " + added.front() + (added.size() > 1 ? " or " + added.back() : std::string()) + ", so the layer made them from its time signatures and notes");
 		}
 
+		if (options.legacy_star_power)
+		{
+			if (const std::size_t moved = move_legacy_star_power(midi))
+			{
+				out.log.push_back("song.ini's multiplier_note is 103 (Guitar Hero's layout), so " + std::to_string(moved) +
+					" star power phrase(s) moved from note 103 to Rock Band's 116, and the parts have no solos, as YARG reads them");
+			}
+		}
+
 		if (drum_layout >= 0 && set_drum_mix(midi, drum_layout))
 		{
 			out.log.push_back("the drum stems fit no split of notes.mid's drum layout, so they play as one stereo kit and the MIDI now says drums" + std::to_string(drum_layout));
@@ -2748,6 +2809,15 @@ namespace song_layer::formats
 
 		out.data = write_midi(midi);
 		return out;
+	}
+
+	inline prepared_midi prepare_notes_mid(const std::vector<std::uint8_t>& bytes, const midi_summary& summary, int drum_layout, double audio_seconds, std::uint32_t min_lead_in = 0)
+	{
+		prepare_options options;
+		options.drum_layout = drum_layout;
+		options.audio_seconds = audio_seconds;
+		options.min_lead_in = min_lead_in;
+		return prepare_notes_mid(bytes, summary, options);
 	}
 
 	// ---- Clone Hero / Moonscraper .chart to a Rock Band MIDI ----

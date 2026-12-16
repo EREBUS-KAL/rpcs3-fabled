@@ -903,7 +903,12 @@ namespace
 		{
 			// What notes.mid needs (resolution, BEAT / EVENTS, drum layout, VENUE, lead-in): see
 			// prepare_notes_mid. Nothing to change leaves midi_data empty, so the file is served as it is.
-			formats::prepared_midi prepared = formats::prepare_notes_mid(midi_bytes, summary, drum_layout, chart_audio_seconds, formats::delay_lead_in(delay_ms));
+			formats::prepare_options options;
+			options.drum_layout = drum_layout;
+			options.audio_seconds = chart_audio_seconds;
+			options.min_lead_in = formats::delay_lead_in(delay_ms);
+			options.legacy_star_power = ini_int(ini, "multiplier_note", 116) == 103; // as YARG reads it (see move_legacy_star_power)
+			formats::prepared_midi prepared = formats::prepare_notes_mid(midi_bytes, summary, options);
 
 			if (!prepared.skip.empty())
 			{
