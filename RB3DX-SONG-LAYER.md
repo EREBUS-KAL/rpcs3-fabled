@@ -117,13 +117,13 @@ byte for byte.
 
 ## What v0 does
 
-- **Formats**: folders with `song.ini` + `notes.mid` + `.ogg` / `.opus` / `.mp3` / `.wav` stems
-  (YARG.Core stem names: `song`, `guitar`, `bass`, `rhythm`, `keys`, `vocals`, `vocals_1/2`,
+- **Formats**: folders with `song.ini` + `notes.mid` (or `notes.chart`, converted: see "Clone Hero
+  charts") + `.ogg` / `.opus` / `.mp3` / `.wav` stems (YARG.Core stem names: `song`, `guitar`, `bass`, `rhythm`, `keys`, `vocals`, `vocals_1/2`,
   `drums`, `drums_1..4`, `crowd`). Scanned recursively, up to 8 levels deep, stopping at the first
   `song.ini`.
 - **Coverage of this library (measured** with a scan of `E:\GAMES\YARC\Songs`): 301 song folders;
-  283 have a `notes.mid` with `BEAT` and `EVENTS` tracks and load; 18 are `.chart`-only and are
-  skipped. Stems found: 1,846 `.ogg`, 13 `.mp3`.
+  283 have a `notes.mid` with `BEAT` and `EVENTS` tracks and load; the other 18 are `.chart`-only and
+  are converted (all 18 convert offline; none has been played). Stems found: 1,846 `.ogg`, 13 `.mp3`.
 - **Downloaded customs (Rock Band packages, `CON` / `LIVE`)** anywhere in the folder, usually named
   `..._rb3con` with no extension. The layer reads the Xbox 360 STFS container itself
   (`song_layer_formats.h`, no emulator dependencies) and adds each song in its `songs.dta`:
@@ -150,8 +150,11 @@ byte for byte.
   2+2+2; drums4 = kick 1, kit 2). The customs' songs.dta give 2, 5 and 6 channels for drums0, 2 and 3,
   and in 278 library songs the stems' own channel counts match all five layouts, so the first
   version, which made every stem stereo, gave 110 songs (drums1, 2 and 4) a drum channel count their
-  MIDI contradicts. A song whose stems still disagree with its layout is logged; a charted drum part
-  with no stems gets as many silent channels as its layout asks for. Any other charted part with no
+  MIDI contradicts. Stems named for the layout's split (`drums_1` kick, `drums_2` snare, `drums_3`
+  kit, with `drums_4` mixed into the kit) get its channel counts. Drum stems that fit no split, such
+  as a whole-kit `drums` beside split ones, are mixed into one stereo kit, and the MIDI's mix events
+  are rewritten to drums0 (they were only logged before). A charted drum part with no stems gets as
+  many silent channels as its layout asks for. Any other charted part with no
   stem gets one silent channel, because the game freezes when a part owns no channel
   (**relayed**, Onyx). Totals of 3 to 8 channels are padded to 9, because ffmpeg's libvorbis
   wrapper reorders those counts into speaker order and would scramble the instruments
@@ -162,6 +165,17 @@ byte for byte.
   RPCS3's bundled ffmpeg cannot do this: its native Vorbis encoder "only supports 2 channels"
   (**measured**), and it has no libvorbis (**measured**: encoders in the shipped `avcodec-61.dll` are
   vorbis, opus, aac, flac, mpeg4, pcm, h264_mf).
+- **Lead-in**: a folder song whose first note (any instrument or vocal part) comes less than 2.6 s in
+  gets whole seconds of silence first. That is Onyx's rule for its Rock Band builds (**relayed**: its
+  source says Magma asks for 2.45 s, "but even 2.571 can cause problems"). Every measured custom
+  starts at 2.669 s or later. The MIDI gets a 120 BPM measure of that length in front: every event
+  moves, the beats of that measure go into `BEAT`, and the song's own first tempo and signature are
+  restated where it now starts. The audio gets the same silence before every channel (`adelay`), and
+  the preview start moves too. Three of the 283 library MIDIs need it, all official Rock Band 1 songs
+  starting at 2.02-2.58 s, plus 6 of the 18 charts. **Tested offline**: on all 283 MIDIs, at 1 s and
+  at 2 s, every note-on and text event lands exactly that much later in seconds (8.36 M events, timed
+  by an independent tempo walk in the test). The negative control, expecting 0.1 s more, fails all
+  566 cases.
 - **Lipsync**: every custom carries a lipsync milo, and a song folder has none, so the layer writes
   `gen/<short>.milo_ps3` itself: one `CharLipSync` that moves nothing (`make_empty_lipsync_milo`).
   Its layout is taken from the 35 customs' milos, which a parser accounts for to the last byte (93
@@ -272,6 +286,63 @@ customs, with RPCS3's own `Crypto/aes.cpp`:
   MOGG channel and `tracks` stays below the count. The layer's proof-run entry agrees: 14 channels,
   14 of each, `tracks` on 0-11 with 12-13 left as backing.
 
+## Clone Hero charts (`notes.chart`)
+
+A song folder with `notes.chart` and no `notes.mid` is converted to Rock Band MIDI when the layer scans
+(`chart_to_midi` in `song_layer_formats.h`), and converted again once the stems are known, for the
+drum layout and the audio length. What Rock Band cannot show is mapped or dropped, and the log says
+so per song.
+
+- **Guitar** (`*Single`):
+  - HOPOs follow Clone Hero's rule as Moonscraper states it: one note within 65/192 of a beat of
+    the previous one, and not the same colours, so a note after a chord counts even when it is
+    in the chord. The forced flag flips it; a tap becomes a HOPO. Every note gets a force marker,
+    so the game's own HOPO rule never decides.
+  - Open notes become green, and the single notes that climb away from them move up a lane so the
+    passage keeps its shape; chords and orange notes stay. Open notes under a chord are dropped.
+  - Sustains are trimmed the way Onyx does it for Rock Band, which cannot hold one fret while
+    another is played: a chord holds as long as its longest note, ends 1/8 beat before the next one,
+    and is no sustain at all below 3/8 beat.
+- **Drums**:
+  - Unflagged yellow, blue and green are toms, so a chart that is not pro has all toms, as Onyx
+    writes for Rock Band.
+  - 5-lane charts follow Onyx's map: yellow cymbal, blue tom, green tom; orange becomes the green
+    cymbal, or the blue one beside a green tom.
+  - Fills, rolls, overdrive and 2x kick are kept.
+  - The mix event names the layout chosen from the stems.
+- **Missing difficulties** are copied from the nearest one, so Easy can be the Expert chart.
+  Onyx writes reductions instead; this does not, yet.
+- **Events**:
+  - `[music_start]` goes at the first note's measure, `[music_end]` at the measure after the last
+    note, and `[end]` at the last beat of the audio.
+  - Sections are written as `[section Name]`, the RB1/RB2 form. Onyx maps 2,545 names Rock Band
+    knows to `prc_` symbols, and so shows localized names; not embedded here.
+  - A chart without sections gets the ten 10% ones Rock Band has names for (`prc_ugc_section_10_N`).
+  - `BEAT` is generated, and `VENUE` gets the three events every custom opens with.
+- **Not converted**: bass, rhythm and keys tracks, lyrics (a `.chart` gives them no pitch), the
+  chart's `Offset`, and song.ini's `hopo_frequency`.
+
+**Compared with Onyx** (measured, 2026-12-17). The installed Onyx's own Rock Band 3 build of six of the
+charts (ITZY - ICY, Motive, If You Do, Hotel Room Service, NF - Fear, Psycho), compared in seconds:
+
+| Compared | Result |
+|---|---|
+| Lead-in timing | identical: +2 s on If You Do, +1 s on ICY, Hotel and Psycho |
+| Expert gems | identical on every chart |
+| HOPO decisions | identical (0 of 3,226 differ) |
+| Sustains | identical |
+| Drum tom/cymbal calls | 2 of 676 differ on Hotel |
+| Automatic sections | the same names |
+| Psycho's yellow drums | differ: Onyx imported that chart as 4-lane, this keeps Onyx's own 5-lane map |
+
+**Licence: decide before this goes further.** Onyx is GPL-3 (its `LICENSE.txt`) and this fork's files
+are GPL-2.0-only (README). The open-note pass (`shift_open_notes`) is a step-by-step translation of
+Onyx's `noOpenNotesNewAlgorithm`, read from its source, and GPL-3 code cannot be combined into a
+GPL-2.0-only program. The other Onyx-sourced items are rules and constants: the 2.6 s lead-in, the
+sustain thresholds, the 5-lane map, the section-name characters and the HOPO rule. The plain fallback
+is "an open note becomes green", which this converter had before. It is in `4a5b87cdc`, already on
+the public branch.
+
 ## Open risks
 
 1. **0x0A or 0x0B.** Not reached: the run crashed on the 0x0B entry before the 0x0A one was tried.
@@ -282,6 +353,11 @@ customs, with RPCS3's own `Crypto/aes.cpp`:
    preview), on its main thread, so the encode freezes the menu (36.7 s for a 5:24 song). Encoding
    ahead in the background is now required, not optional.
 5. **Plain MIDI as `.mid.edat`**: not reached.
+6. **Converted and padded MIDIs**: written by the layer's own MIDI writer, never played. The
+   charts' `VENUE` is three events; 65 library MIDIs have no `VENUE` at all and are served unchanged.
+   Whether the game needs one is **unverified**.
+7. **Mixed drum stems**: `amix` with `normalize=0` sums the stems at full level, which can exceed
+   full scale before encoding (NF - Fear's mixed kit peaks at -0.06 dB). Not heard.
 
 The proof is still: a layer song playing, with a log excerpt showing the MOGG and the MIDI opened.
 
@@ -297,8 +373,9 @@ The proof is still: a layer song playing, with a log excerpt showing the MOGG an
 - **Album art**: `album.png`/`.jpg` → `png_ps3` (DXT1 with mipmaps).
 - **Downloaded customs (`rb3con`, Xbox CON)**: done for 0x0A/0x0B MOGGs (see "What v0 does").
   Still open: album art (`png_xbox` -> `png_ps3`), and 0x0C/0x0D MOGGs (10 of the 35 here).
-- **Clone Hero charts**: `.chart` → MIDI, and generate `BEAT`/`EVENTS`/`[end]` for MIDIs without
-  them (the 18 skipped songs, and CH-only charts in general).
+- **Clone Hero charts**: `.chart` → MIDI is done (see "Clone Hero charts"). Still open: reductions
+  for missing difficulties, bass/rhythm/keys tracks, vocals from lyrics, and generating `BEAT` /
+  `EVENTS` for a `notes.mid` without them (none in this library).
 - A settings entry in the GUI's VFS tab.
 
 ## Prior art
