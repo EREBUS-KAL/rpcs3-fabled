@@ -130,6 +130,7 @@ struct cfg_root : cfg::node
 		cfg::_float<0, 1000> second_frame_limit{ this, "Second Frame Limit", 0, true }; // 0 disables its effect
 		cfg::_enum<msaa_level> antialiasing_level{ this, "MSAA", msaa_level::_auto };
 		cfg::_enum<shader_mode> shadermode{ this, "Shader Mode", shader_mode::async_with_interpreter };
+		cfg::_bool shader_interpreter_preload_background{ this, "Background Shader Interpreter Preload", false }; // Async with interpreter: build the interpreter's pipelines while the boot goes on, instead of waiting for them
 		cfg::_enum<gpu_preset_level> shader_precision{ this, "Shader Precision", gpu_preset_level::high };
 		cfg::_enum<vsync_mode> vsync{ this, "VSync Mode", vsync_mode::off, true };
 

@@ -221,6 +221,11 @@ private:
 	vk::shader_interpreter m_shader_interpreter;
 	rsx::bitmask_t<rsx::draw_state_t::group> m_interpreter_state;
 
+	// Builds the interpreter's pipelines during boot when "Background Shader Interpreter Preload" is on.
+	// Joined before the pipe compiler and the interpreter are torn down.
+	std::unique_ptr<named_thread<std::function<void()>>> m_interpreter_preload;
+	void join_interpreter_preload();
+
 #if defined(HAVE_X11) && defined(HAVE_VULKAN)
 	Display *m_display_handle = nullptr;
 #endif

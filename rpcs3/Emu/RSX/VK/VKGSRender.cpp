@@ -27,6 +27,7 @@
 
 #include "util/asm.hpp"
 #include <vulkan/vulkan_core.h>
+#include <chrono>
 
 namespace vk
 {
@@ -840,6 +841,7 @@ VKGSRender::~VKGSRender()
 	m_flush_requests.clear_pending_flag();
 
 	// Shaders
+	join_interpreter_preload();         // It queues work on the pipe compiler and writes the interpreter's caches
 	vk::destroy_pipe_compiler();        // Ensure no pending shaders being compiled
 	spirv::finalize_compiler_context(); // Shut down the glslang compiler
 	m_prog_buffer->clear();             // Delete shader objects
@@ -1349,9 +1351,29 @@ void VKGSRender::on_init()
 	vk::arm_device_loss_protection();
 }
 
+void VKGSRender::join_interpreter_preload()
+{
+	// named_thread's destructor aborts the preload's wait for the queue to drain and joins it
+	m_interpreter_preload.reset();
+}
+
 void VKGSRender::preload_shaders()
 {
-	if (g_cfg.video.shadermode == shader_mode::async_with_interpreter ||
+	if (g_cfg.video.shadermode == shader_mode::async_with_interpreter && g_cfg.video.shader_interpreter_preload_background)
+	{
+		// The interpreter only stands in for shaders that are still compiling, and the game draws nothing for
+		// several seconds after the shader cache has loaded, so its pipelines need not exist before the boot
+		// goes on. Building them on a thread lets the shader cache load and the PPU start up meanwhile. This is
+		// what holding the dialog's skip button already does: a draw that finds no pipeline yet links one inline.
+		m_interpreter_preload = std::make_unique<named_thread<std::function<void()>>>("VK Interpreter Preload", [this]()
+		{
+			const auto start = std::chrono::steady_clock::now();
+			m_shader_interpreter.preload(nullptr);
+			rsx_log.notice("Shader interpreter preload finished in the background in %u ms",
+				std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+		});
+	}
+	else if (g_cfg.video.shadermode == shader_mode::async_with_interpreter ||
 		g_cfg.video.shadermode == shader_mode::interpreter_only)
 	{
 		std::unique_ptr<rsx::shader_loading_dialog_native> dlg = RSX(m_ctx)->overlay_manager()
@@ -1461,6 +1483,7 @@ void VKGSRender::on_shutdown()
 	}
 
 	destroy_frame_context();
+	join_interpreter_preload();  // It queues work on the pipe compiler
 	vk::destroy_pipe_compiler(); // Ensure no pending shaders being compiled
 }
 
