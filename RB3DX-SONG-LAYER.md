@@ -123,7 +123,9 @@ byte for byte.
   `song.ini`.
 - **Coverage of this library (measured** with a scan of `E:\GAMES\YARC\Songs`): 301 song folders;
   283 have a `notes.mid` with `BEAT` and `EVENTS` tracks and load; the other 18 are `.chart`-only and
-  are converted (all 18 convert offline; none has been played). Stems found: 1,846 `.ogg`, 13 `.mp3`.
+  are converted (all 18 convert offline; none has been played). A `notes.mid` without `BEAT` or
+  `EVENTS` (none here; files from other tools can lack them) gets them made rather than being skipped
+  (see "Preparing a `notes.mid`"). Stems found: 1,846 `.ogg`, 13 `.mp3`.
 - **Downloaded customs (Rock Band packages, `CON` / `LIVE`)** anywhere in the folder, usually named
   `..._rb3con` with no extension. The layer reads the Xbox 360 STFS container itself
   (`song_layer_formats.h`, no emulator dependencies) and adds each song in its `songs.dta`:
@@ -195,6 +197,26 @@ byte for byte.
   192 songs, 22 of them to something other than 170 (250, 90, 95 or 92), which the game would
   otherwise judge natural HOPOs by. Difficulty ranks come from the `diff_*` keys in `song.ini`; the rank tables are
   **unverified** approximations.
+- **Preparing a `notes.mid`** (`prepare_notes_mid`, in this order; a file that needs none of it is
+  served byte for byte, as 214 of the 283 here are):
+  1. **Resolution.** A file at another resolution is rescaled to 480 ticks per beat, which every
+     measured custom uses (one library song is 960). Note-offs round up and everything else down,
+     so notes keep a length, and nothing passes the event before it. Tested on that song (2,524
+     notes, every event within one new tick) and on the 282 480-tick files (doubled and halved back
+     identical).
+  2. **`BEAT` / `EVENTS`**, only when missing, made as the chart converter makes them (`BEAT` from
+     the time signatures; `[crowd_normal]` and `[music_start]` at the first note's measure,
+     `[music_end]` at the measure after the last note, ten 10% practice sections, `[end]` at the
+     last beat within the audio). Measured by removing the official tracks from the library's MIDIs
+     and rebuilding them: `BEAT` is identical on 226 of 282 (the rest are authored at double time,
+     which the signatures do not show), and all 283 rebuilt `EVENTS` have their markers in order
+     and in range. Official charts put `[music_start]` a median 3 beats *after* their first gem
+     (257 of 281), so the game accepts gems before it. A file with no notes is still skipped.
+  3. **Drum layout**, when the stems fit no split of the MIDI's (see **Audio** above).
+  4. **Venue**, below.
+  5. **Lead-in**, below.
+
+  With nothing removed, the output equals the inline pipeline it replaced on all 283.
 - **Venue**: a `notes.mid` without a `VENUE` track (all 65 of them here are Rock Band 4 exports)
   gets the three events every measured custom opens with, at `[music_start]`. Magma adds a venue
   to a song without one and Onyx always writes one (**relayed**); whether the game needs it is
@@ -412,8 +434,8 @@ The proof is still: a layer song playing, with a log excerpt showing the MOGG an
 - **Downloaded customs (`rb3con`, Xbox CON)**: done for 0x0A/0x0B MOGGs (see "What v0 does").
   Still open: 0x0C/0x0D MOGGs (10 of the 35 here).
 - **Clone Hero charts**: `.chart` → MIDI is done, guitar, bass, keys and drums (see "Clone Hero
-  charts", including reduced difficulties). Still open: vocals from lyrics, and generating `BEAT` /
-  `EVENTS` for a `notes.mid` without them (none in this library).
+  charts", including reduced difficulties). `BEAT` / `EVENTS` are made for a `notes.mid` without
+  them. Still open: vocals from lyrics.
 - A settings entry in the GUI's VFS tab.
 
 ## Prior art
