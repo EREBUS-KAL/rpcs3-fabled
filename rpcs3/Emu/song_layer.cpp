@@ -1642,6 +1642,10 @@ namespace
 		return true;
 	}
 
+	// What holds a mix of several stems under full scale (see build_mogg); part of the recipe of every
+	// MOGG with such a mix, so a change here rebuilds those MOGGs and no others
+	constexpr std::string_view mix_limiter = "alimiter=limit=0.891:level=0:latency=1";
+
 	// What a song folder's MOGG is made from. It is rebuilt when any of this changes (a stem added,
 	// removed or newer, a channel count, the length, the MOGG version), not only when a stem gets newer.
 	std::string mogg_recipe(const layer_song& song)
@@ -1666,6 +1670,11 @@ namespace
 				fs::stat_t extra{};
 				fs::get_stat(path, extra);
 				recipe += fmt::format("  + %d %d %s\n", extra.size, extra.mtime, path);
+			}
+
+			if (!in.extra.empty())
+			{
+				recipe += fmt::format("  %s\n", mix_limiter);
 			}
 		}
 
@@ -1707,7 +1716,11 @@ namespace
 			}
 			else
 			{
-				// Several stems summed at full level into this input's channels
+				// Several stems summed at full level into this input's channels, then held under -1 dBFS.
+				// Summed stems go over full scale (the library's two mixed kits peak at +2.4 and +5.5 dB,
+				// 1,236 and 12,761 samples over after encoding), which a decoder to 16 bits clips. The
+				// limiter acts on those peaks only, and latency=1 keeps its lookahead from delaying the
+				// drums (that option needs ffmpeg 5 or newer)
 				std::string mix;
 
 				for (usz j = 0; j <= in.extra.size(); j++)
@@ -1717,7 +1730,7 @@ namespace
 					mix += fmt::format("[m%d_%d]", i, j);
 				}
 
-				graph += fmt::format("%samix=inputs=%d:duration=longest:normalize=0,aformat=sample_fmts=fltp:channel_layouts=%s", mix, in.extra.size() + 1, layout);
+				graph += fmt::format("%samix=inputs=%d:duration=longest:normalize=0,aformat=sample_fmts=fltp:channel_layouts=%s,%s", mix, in.extra.size() + 1, layout, mix_limiter);
 			}
 
 			// The lead-in: the same silence before every channel as the MIDI has before its first note

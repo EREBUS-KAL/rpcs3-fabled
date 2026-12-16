@@ -171,7 +171,13 @@ byte for byte.
   MIDI contradicts. Stems named for the layout's split (`drums_1` kick, `drums_2` snare, `drums_3`
   kit, with `drums_4` mixed into the kit) get its channel counts. Drum stems that fit no split, such
   as a whole-kit `drums` beside split ones, are mixed into one stereo kit, and the MIDI's mix events
-  are rewritten to drums0 (they were only logged before). A charted drum part with no stems gets as
+  are rewritten to drums0 (they were only logged before). A mixed kit is held under -1 dBFS by
+  ffmpeg's lookahead limiter (`alimiter`, with `latency=1` so it does not delay the drums; needs
+  ffmpeg 5 or newer): the library's two mixed kits (NF - Fear and NF - Home, `.chart` songs with
+  `drums` beside `drums_2` to `drums_4`) peak at +2.4 and +5.5 dB summed, and after encoding hold
+  1,236 and 12,761 samples over full scale without it and none with it. Over the first minute of
+  NF - Fear only the 37,816 limited samples differ from the plain sum at lag 0, and every sample
+  differs at a lag of one frame or more, so the limiter adds no delay. A charted drum part with no stems gets as
   many silent channels as its layout asks for. Any other charted part with no
   stem gets one silent channel, because the game freezes when a part owns no channel
   (**relayed**, Onyx). Totals of 3 to 8 channels are padded to 9, because ffmpeg's libvorbis
@@ -536,8 +542,10 @@ the public branch.
 5. **Plain MIDI as `.mid.edat`**: not reached.
 6. **Converted and padded MIDIs**: written by the layer's own MIDI writer, never played. A
    `VENUE` of three events (charts, and the 65 Rock Band 4 MIDIs) is enough for the game: **unverified**.
-7. **Mixed drum stems**: `amix` with `normalize=0` sums the stems at full level, which can exceed
-   full scale before encoding (NF - Fear's mixed kit peaks at -0.06 dB). Not heard.
+7. **Mixed drum stems**: summed at full level they went over full scale (+2.4 and +5.5 dB over
+   whole songs; the -0.06 dB first written here was measured on a 40-second excerpt). Now limited
+   to -1 dBFS (see **Audio**). Whether the game's decoder would have clipped them is not known; the
+   limited kits have not been heard.
 8. **Album art**: the `png_ps3` layout is relayed, not measured, and the game has not shown one.
 
 The proof is still: a layer song playing, with a log excerpt showing the MOGG and the MIDI opened.
