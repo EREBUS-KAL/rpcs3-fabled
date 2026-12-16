@@ -1095,6 +1095,217 @@ namespace song_layer::formats
 		return out;
 	}
 
+	// ---- Clone Hero .sng containers ----
+	//
+	// A .sng holds a song folder in one file. Layout from its published specification (mdsitton/SngFileFormat,
+	// MIT), which YARG's reader (YARG.Core IO/SngHandler, MIT) agrees with; all numbers are little-endian:
+	//   "SNGPKG", u32 version, 16 mask bytes;
+	//   metadata: u64 length (of what follows), u64 count, then count x (i32 length, key, i32 length, value);
+	//   file index: u64 length, u64 count, then count x (u8 length, name, u64 size, u64 offset from the
+	//   start of the .sng);
+	//   file data: u64 length, then each file's bytes, masked: byte i of a file is xored with
+	//   mask[i % 16] ^ (i & 0xFF).
+	// The metadata pairs are song.ini's keys and values; song.ini itself is not among the files.
+
+	struct sng_entry
+	{
+		std::string name;         // relative path, '/' between folders
+		std::uint64_t size = 0;
+		std::uint64_t offset = 0; // from the start of the .sng
+	};
+
+	struct sng_index
+	{
+		std::uint32_t version = 0;
+		std::array<std::uint8_t, 16> mask{};
+		std::vector<std::pair<std::string, std::string>> metadata;
+		std::vector<sng_entry> files;
+	};
+
+	// Reads a .sng's header, metadata and file index through `read(offset, destination, size)`, which
+	// returns false when those bytes are not there. Refuses anything that does not fit `file_size`, and
+	// file names that could leave the folder they are unpacked into (absolute, "..", a drive, a backslash).
+	inline bool parse_sng(const std::function<bool(std::uint64_t, void*, std::size_t)>& read, std::uint64_t file_size, sng_index& out, std::string* error = nullptr)
+	{
+		const auto fail = [&](const char* why)
+		{
+			if (error)
+			{
+				*error = why;
+			}
+
+			return false;
+		};
+
+		const auto u32le = [](const std::uint8_t* b) { return static_cast<std::uint32_t>(b[0] | b[1] << 8 | b[2] << 16 | static_cast<std::uint32_t>(b[3]) << 24); };
+		const auto u64le = [](const std::uint8_t* b)
+		{
+			std::uint64_t v = 0;
+
+			for (int i = 7; i >= 0; i--)
+			{
+				v = v << 8 | b[i];
+			}
+
+			return v;
+		};
+
+		out = {};
+		std::uint8_t head[6 + 4 + 16 + 8];
+
+		if (file_size < sizeof(head) || !read(0, head, sizeof(head)) || std::memcmp(head, "SNGPKG", 6) != 0)
+		{
+			return fail("not a .sng (no SNGPKG header)");
+		}
+
+		out.version = u32le(head + 6);
+		std::memcpy(out.mask.data(), head + 10, 16);
+
+		// Reads one section (its u64 length at `at`) into `body`, and returns where the next one starts
+		const auto section = [&](std::uint64_t at, std::vector<std::uint8_t>& body, std::uint64_t& next)
+		{
+			std::uint8_t len[8];
+
+			if (at + 8 > file_size || !read(at, len, 8))
+			{
+				return false;
+			}
+
+			const std::uint64_t length = u64le(len);
+
+			if (length < 8 || length > file_size - at - 8 || length > (std::uint64_t{1} << 30))
+			{
+				return false;
+			}
+
+			body.resize(static_cast<std::size_t>(length));
+			next = at + 8 + length;
+			return read(at + 8, body.data(), body.size());
+		};
+
+		std::vector<std::uint8_t> meta, index;
+		std::uint64_t index_at = 0, data_at = 0;
+
+		if (!section(26, meta, index_at))
+		{
+			return fail("its metadata section does not fit the file");
+		}
+
+		if (!section(index_at, index, data_at))
+		{
+			return fail("its file index does not fit the file");
+		}
+
+		// Metadata: u64 count, then length-prefixed key and value strings
+		{
+			const std::uint64_t count = u64le(meta.data());
+			std::size_t pos = 8;
+
+			const auto string = [&](std::string& s)
+			{
+				if (pos + 4 > meta.size())
+				{
+					return false;
+				}
+
+				const std::uint32_t n = u32le(meta.data() + pos);
+				pos += 4;
+
+				if (n > meta.size() - pos)
+				{
+					return false;
+				}
+
+				s.assign(reinterpret_cast<const char*>(meta.data() + pos), n);
+				pos += n;
+				return true;
+			};
+
+			for (std::uint64_t i = 0; i < count; i++)
+			{
+				std::string key, value;
+
+				if (!string(key) || !string(value))
+				{
+					return fail("its metadata is cut short");
+				}
+
+				out.metadata.emplace_back(std::move(key), std::move(value));
+			}
+		}
+
+		// File index: u64 count, then (u8 name length, name, u64 size, u64 offset)
+		{
+			const std::uint64_t count = u64le(index.data());
+			std::size_t pos = 8;
+
+			for (std::uint64_t i = 0; i < count; i++)
+			{
+				if (pos >= index.size())
+				{
+					return fail("its file index is cut short");
+				}
+
+				const std::size_t n = index[pos++];
+
+				if (n > index.size() - pos || index.size() - pos - n < 16)
+				{
+					return fail("its file index is cut short");
+				}
+
+				sng_entry e;
+				e.name.assign(reinterpret_cast<const char*>(index.data() + pos), n);
+				pos += n;
+				e.size = u64le(index.data() + pos);
+				e.offset = u64le(index.data() + pos + 8);
+				pos += 16;
+
+				if (e.offset > file_size || e.size > file_size - e.offset)
+				{
+					return fail("a file in it runs past its end");
+				}
+
+				const bool unsafe = e.name.empty() || e.name.front() == '/' || e.name.find('\\') != std::string::npos || e.name.find(':') != std::string::npos ||
+				                    e.name == ".." || e.name.starts_with("../") || e.name.find("/../") != std::string::npos || e.name.ends_with("/..");
+
+				if (unsafe)
+				{
+					return fail("a file name in it would leave the song's folder");
+				}
+
+				out.files.push_back(std::move(e));
+			}
+		}
+
+		return true;
+	}
+
+	// Unmasks `size` bytes of a file stored in a .sng, `position` being where in that file they start
+	inline void sng_unmask(std::uint8_t* data, std::size_t size, const std::array<std::uint8_t, 16>& mask, std::uint64_t position)
+	{
+		for (std::size_t k = 0; k < size; k++)
+		{
+			const std::uint64_t i = position + k;
+			data[k] ^= static_cast<std::uint8_t>(mask[i % 16] ^ (i & 0xFF));
+		}
+	}
+
+	// song.ini text for a .sng's metadata (line breaks inside a value become spaces)
+	inline std::string sng_song_ini(const sng_index& sng)
+	{
+		std::string out = "[song]\n";
+
+		for (const auto& [key, value] : sng.metadata)
+		{
+			std::string v = value;
+			std::replace(v.begin(), v.end(), '\r', ' ');
+			std::replace(v.begin(), v.end(), '\n', ' ');
+			out += key + " = " + v + "\n";
+		}
+
+		return out;
+	}
+
 	// ---- Album art ----
 	//
 	// A Rock Band image (png_xbox, png_ps3) is a 32-byte header followed by DXT blocks, largest image

@@ -1036,8 +1036,9 @@ namespace
 		return file && file.read_at(0, magic, 4) == 4 && (std::memcmp(magic, "CON ", 4) == 0 || std::memcmp(magic, "LIVE", 4) == 0);
 	}
 
-	// Collects folders holding a song.ini (YARG / Clone Hero songs) and Rock Band package files
-	void scan_folder(const std::string& root, const std::string& dir, const std::string& rel, u32 depth, std::vector<std::string>& out, std::vector<std::string>& packages)
+	// Collects folders holding a song.ini (YARG / Clone Hero songs), Clone Hero .sng files and Rock Band
+	// package files
+	void scan_folder(const std::string& root, const std::string& dir, const std::string& rel, u32 depth, std::vector<std::string>& out, std::vector<std::string>& packages, std::vector<std::string>& sngs)
 	{
 		if (depth > 8)
 		{
@@ -1065,6 +1066,10 @@ namespace
 			{
 				has_ini = true;
 			}
+			else if (entry.name.size() > 4 && fmt::to_lower(entry.name.substr(entry.name.size() - 4)) == ".sng")
+			{
+				sngs.push_back(dir + entry.name);
+			}
 			else if (may_be_package(entry.name) && is_package(root + dir + entry.name))
 			{
 				packages.push_back(dir + entry.name);
@@ -1079,8 +1084,107 @@ namespace
 
 		for (const std::string& sub : subdirs)
 		{
-			scan_folder(root, dir + sub + '/', rel.empty() ? sub : rel + '/' + sub, depth + 1, out, packages);
+			scan_folder(root, dir + sub + '/', rel.empty() ? sub : rel + '/' + sub, depth + 1, out, packages, sngs);
 		}
+	}
+
+	// Unpacks a Clone Hero .sng (see formats::parse_sng) into the folder `dst`: song.ini from its
+	// metadata, then each of its files. Skipped when `dst` already holds this .sng (a stamp records its
+	// size and time), and refused when the files would leave less than `free_floor` bytes free.
+	bool unpack_sng(const std::string& src, const std::string& dst, u64 free_floor)
+	{
+		fs::stat_t info{};
+
+		if (!fs::get_stat(src, info))
+		{
+			return false;
+		}
+
+		const std::string stamp_path = dst + ".sng-source";
+		const std::string stamp = fmt::format("%d %d\n", info.size, info.mtime);
+
+		if (const fs::file old(stamp_path); old && old.to_string() == stamp)
+		{
+			return true;
+		}
+
+		const fs::file file(src);
+		formats::sng_index index;
+		std::string error;
+
+		if (!file || !formats::parse_sng([&](u64 offset, void* buffer, usz size) { return file.read_at(offset, buffer, size) == size; }, file.size(), index, &error))
+		{
+			song_layer_log.notice("Skipped '%s': %s", src, file ? error : "it could not be opened");
+			return false;
+		}
+
+		u64 total = 0;
+
+		for (const formats::sng_entry& e : index.files)
+		{
+			total += e.size;
+		}
+
+		fs::create_path(dst);
+
+		if (fs::device_stat device{}; fs::statfs(dst, device) && device.avail_free < total + free_floor)
+		{
+			song_layer_log.warning("Skipped '%s': unpacking its %d MB would leave less than %d MB free (RPCS3_SONG_LAYER_FREE_MB)", src, total >> 20, free_floor >> 20);
+			return false;
+		}
+
+		fs::remove_all(dst, false);
+
+		if (!fs::write_file(dst + "song.ini", fs::rewrite, formats::sng_song_ini(index)))
+		{
+			song_layer_log.error("Could not write '%s' (%s)", dst + "song.ini", fs::g_tls_error);
+			return false;
+		}
+
+		std::vector<u8> buffer(1 << 20);
+
+		for (const formats::sng_entry& e : index.files)
+		{
+			const std::string path = dst + e.name;
+			fs::create_path(fs::get_parent_dir(path));
+			const fs::file out(path, fs::rewrite);
+
+			if (!out)
+			{
+				song_layer_log.error("Could not write '%s' (%s)", path, fs::g_tls_error);
+				return false;
+			}
+
+			for (u64 at = 0; at < e.size;)
+			{
+				const usz size = static_cast<usz>(std::min<u64>(buffer.size(), e.size - at));
+
+				if (file.read_at(e.offset + at, buffer.data(), size) != size)
+				{
+					song_layer_log.notice("Skipped '%s': it is shorter than its index says", src);
+					return false;
+				}
+
+				formats::sng_unmask(buffer.data(), size, index.mask, at);
+
+				if (out.write(buffer.data(), size) != size)
+				{
+					song_layer_log.error("Could not write '%s' (%s)", path, fs::g_tls_error);
+					return false;
+				}
+
+				at += size;
+			}
+		}
+
+		// The stamp goes last, so an unpacking cut short is redone next time
+		if (!fs::write_file(stamp_path, fs::rewrite, stamp))
+		{
+			return false;
+		}
+
+		song_layer_log.notice("Unpacked '%s' (%d files, %d MB)", src, index.files.size(), total >> 20);
+		return true;
 	}
 
 	std::string quote_arg(const std::string& arg)
@@ -1998,17 +2102,57 @@ void song_layer::on_boot(const std::string& title_id)
 
 	std::vector<std::string> folders;
 	std::vector<std::string> packages;
-	scan_folder(source, "", "", 0, folders, packages);
+	std::vector<std::string> sngs;
+	scan_folder(source, "", "", 0, folders, packages, sngs);
+
+	// Free space the layer keeps on the cache drive (RPCS3_SONG_LAYER_FREE_MB): .sng unpacking and
+	// background encoding both stop short of it
+	const u64 free_floor = env_u64("RPCS3_SONG_LAYER_FREE_MB", 4096) << 20;
+
+	// Song folders, and each .sng unpacked into the cache and read as one: the folder, and the path
+	// that names the song
+	std::vector<std::pair<std::string, std::string>> song_dirs;
+
+	for (const std::string& rel : folders)
+	{
+		song_dirs.emplace_back(rel.empty() ? source : source + rel + '/', rel);
+	}
+
+	{
+		const std::string sng_root = rpcs3::utils::get_cache_dir() + "songlayer/" + std::string(cache_format) + "/sng/";
+		std::set<std::string> unpacked;
+
+		for (const std::string& rel : sngs)
+		{
+			const std::string name = fmt::format("%08x", fnv1a(fmt::to_lower(rel)));
+
+			if (unpack_sng(source + rel, sng_root + name + '/', free_floor))
+			{
+				song_dirs.emplace_back(sng_root + name + '/', rel);
+				unpacked.insert(name);
+			}
+		}
+
+		// An unpacking whose .sng has left the song folder goes too
+		for (auto&& entry : fs::dir(sng_root))
+		{
+			if (entry.is_directory && entry.name != "." && entry.name != ".." && !unpacked.contains(entry.name))
+			{
+				fs::remove_all(sng_root + entry.name);
+				song_layer_log.notice("Removed the unpacked copy '%s' (its .sng is no longer in the song folder)", entry.name);
+			}
+		}
+	}
 
 	std::string songs_dta;
 	std::unordered_map<std::string, layer_song> songs;
 	usz skipped = 0;
 
-	for (const std::string& rel : folders)
+	for (const auto& [dir, rel] : song_dirs)
 	{
 		std::map<std::string, std::string> ini;
 		std::set<std::string> parts;
-		layer_song song = scan_song(rel.empty() ? source : source + rel + '/', rel, ini, parts);
+		layer_song song = scan_song(dir, rel, ini, parts);
 
 		if (song.short_name.empty())
 		{
@@ -2131,7 +2275,6 @@ void song_layer::on_boot(const std::string& title_id)
 	// Background encoding (RPCS3_SONG_LAYER_JOBS, 0 turns it off) and the MOGG cache limits
 	const u32 jobs = static_cast<u32>(std::min<u64>(env_u64("RPCS3_SONG_LAYER_JOBS", 2), 16));
 	const u64 cache_budget = env_u64("RPCS3_SONG_LAYER_CACHE_MB", 4096) << 20;
-	const u64 free_floor = env_u64("RPCS3_SONG_LAYER_FREE_MB", 4096) << 20;
 
 	std::vector<std::pair<std::string, std::string>> order; // sort key, short name
 
