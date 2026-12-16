@@ -33,6 +33,10 @@ namespace
 	// Folder name of the virtual pack inside USRDIR (Onyx names PS3 packs in upper-case alphanumerics too)
 	constexpr std::string_view pack_dir_name = "SONGLAYER";
 
+	// Cache folder generation: bump it whenever the MOGG encoding changes, so MOGGs built by an
+	// older build are rebuilt instead of reused (v2: small Ogg pages)
+	constexpr std::string_view cache_format = "v2";
+
 	// Rock Band 3 US / EU: the DLC scan opens USRDIR/<every folder>/songs (seen in the RPCS3 log as
 	// sys_fs_opendir on .../USRDIR/gen/songs, gen/songs_upgrades and gen/licenses)
 	constexpr std::array<std::string_view, 2> supported_titles{"BLUS30463", "BLES00986"};
@@ -992,7 +996,10 @@ namespace
 			args.insert(args.end(), {"-t", fmt::format("%.3f", seconds)});
 		}
 
-		args.insert(args.end(), {"-c:a", "libvorbis", "-q:a", "5", "-f", "ogg", ogg_path});
+		// Small Ogg pages: Rock Band 3 decodes on the SPU, and ffmpeg's default (one page per second,
+		// ~60 KB at 14 channels) crashed it on the first play (SPU "Unknown STOP code"). Customs that
+		// play measure 3-12 KB per page; 20 ms pages measure 2.8 KB median, 8.5 KB max.
+		args.insert(args.end(), {"-c:a", "libvorbis", "-q:a", "5", "-page_duration", "20000", "-f", "ogg", ogg_path});
 
 		song_layer_log.notice("Encoding '%s' from %d input(s) in '%s'", mogg_path, song.inputs.size(), song.source_dir);
 
@@ -1092,7 +1099,7 @@ void song_layer::on_boot(const std::string& title_id)
 	const std::string mode_text = fmt::to_lower(get_env_utf8("RPCS3_SONG_LAYER_MOGG"));
 	const mogg_mode mode = mode_text == "0a" ? mogg_mode::v0a : mode_text == "both" ? mogg_mode::both : mogg_mode::v0b;
 
-	const std::string pack_root = rpcs3::utils::get_cache_dir() + "songlayer/" + title_id + "/" + std::string(pack_dir_name) + "/";
+	const std::string pack_root = rpcs3::utils::get_cache_dir() + "songlayer/" + std::string(cache_format) + "/" + title_id + "/" + std::string(pack_dir_name) + "/";
 	const std::string songs_dir = pack_root + "songs/";
 
 	if (!fs::create_path(songs_dir))
