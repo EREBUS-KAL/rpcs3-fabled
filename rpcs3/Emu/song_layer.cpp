@@ -278,6 +278,34 @@ namespace
 		return end == found->second.c_str() ? fallback : value;
 	}
 
+	// A song.ini time in ms: `ms_key` when it holds a number, else `seconds_key` in seconds, else -1
+	s64 ini_ms(const std::map<std::string, std::string>& ini, const std::string& ms_key, const std::string& seconds_key)
+	{
+		if (const auto found = ini.find(ms_key); found != ini.end() && !found->second.empty())
+		{
+			char* end = nullptr;
+			const long long value = std::strtoll(found->second.c_str(), &end, 10);
+
+			if (end != found->second.c_str())
+			{
+				return value;
+			}
+		}
+
+		if (const auto found = ini.find(seconds_key); found != ini.end() && !found->second.empty())
+		{
+			char* end = nullptr;
+			const double seconds = std::strtod(found->second.c_str(), &end);
+
+			if (end != found->second.c_str() && std::isfinite(seconds))
+			{
+				return static_cast<s64>(std::clamp(seconds, -36000.0, 36000.0) * 1000.);
+			}
+		}
+
+		return -1;
+	}
+
 	// song.ini's delay in ms, as YARG reads it: `delay` when set and not 0, else `delay_seconds`
 	s64 ini_delay_ms(const std::map<std::string, std::string>& ini)
 	{
@@ -552,7 +580,25 @@ namespace
 		rank += fmt::format(" (band %d)", band_ranks[static_cast<usz>(std::clamp<s64>(ini_int(ini, "diff_band", 0), 0, 6))]);
 
 		const u32 vocal_parts = parts.contains("HARM3") ? 3 : parts.contains("HARM2") ? 2 : parts.contains("PART VOCALS") ? 1 : 0;
-		const s64 preview = std::max<s64>(0, ini_int(ini, "preview_start_time", static_cast<s64>((song.length_ms - song.lead_in_ms) / 3))) + song.audio_delay_ms;
+		// The preview window, as YARG reads it from song.ini (see formats::preview_window)
+		s64 preview_start = ini_ms(ini, "preview_start_time", "preview_start_seconds");
+		s64 preview_end = ini_ms(ini, "preview_end_time", "preview_end_seconds");
+
+		if (const std::string pair = ini_str(ini, "preview", ""); !pair.empty())
+		{
+			char* end = nullptr;
+			const long long first = std::strtoll(pair.c_str(), &end, 10);
+			char* end2 = nullptr;
+			const long long second = end != pair.c_str() ? std::strtoll(end, &end2, 10) : 0;
+
+			if (end != pair.c_str() && end2 && end2 != end)
+			{
+				preview_start = first;
+				preview_end = second;
+			}
+		}
+
+		const auto [preview, preview_until] = formats::preview_window(preview_start, preview_end, static_cast<s64>((song.length_ms - song.lead_in_ms) / 3), song.audio_delay_ms);
 		const u32 song_id = 1'700'000'000 + fnv1a(song.short_name) % 100'000'000;
 		const std::string name = ini_str(ini, "name", song.short_name) + (mark_0a ? " [0A]" : "");
 
@@ -592,7 +638,7 @@ namespace
 		out += "   (drum_bank sfx/kit01_bank.milo)\n";
 		out += "   (anim_tempo 32)\n";
 		out += "   (song_scroll_speed 2300)\n";
-		out += fmt::format("   (preview %d %d)\n", preview, preview + 30000);
+		out += fmt::format("   (preview %d %d)\n", preview, preview_until);
 		out += fmt::format("   (song_length %d)\n", song.length_ms);
 		out += fmt::format("   (rank%s)\n", rank);
 		out += fmt::format("   (genre %s)\n", rb3_genre(ini_str(ini, "genre", "")));
@@ -605,7 +651,8 @@ namespace
 		out += "   (rating 2)\n";
 		out += "   (game_origin ugc_plus)\n";
 		out += "   (encoding utf8)\n";
-		out += "   (tuning_offset_cents 0)\n";
+		// Vocal tuning in cents, as YARG reads it from song.ini (an Int16 there)
+		out += fmt::format("   (tuning_offset_cents %d)\n", std::clamp<s64>(ini_int(ini, "tuning_offset_cents", 0), -1200, 1200));
 		out += "   (guide_pitch_volume -3.0)\n";
 
 		if (const std::string album = ini_str(ini, "album", ""); !album.empty())

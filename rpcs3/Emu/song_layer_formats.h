@@ -2290,6 +2290,18 @@ namespace song_layer::formats
 		return delay_ms > 0 ? static_cast<std::uint32_t>((delay_ms + 999) / 1000) : 0;
 	}
 
+	// songs.dta's preview window, in ms of the song, from song.ini's as YARG reads them (YARG.Core
+	// SongMetadata.cs: a `preview` pair, else preview_start_time or preview_start_seconds and
+	// preview_end_time or preview_end_seconds). Positions are in the audio, so they move with it
+	// (`audio_delay` ms in). No start, or a negative one, takes `default_start`; no end, or one not
+	// after the start, gives Rock Band's usual 30 s.
+	inline std::pair<std::int64_t, std::int64_t> preview_window(std::int64_t start, std::int64_t end, std::int64_t default_start, std::int64_t audio_delay)
+	{
+		const std::int64_t from = start >= 0 ? start : std::max<std::int64_t>(0, default_start);
+		const std::int64_t to = end > from ? end : from + 30000;
+		return {from + audio_delay, to + audio_delay};
+	}
+
 	inline std::uint32_t audio_delay_ms(std::uint32_t lead_in_seconds_, std::int64_t delay_ms)
 	{
 		return static_cast<std::uint32_t>(std::max<std::int64_t>(0, std::int64_t{lead_in_seconds_} * 1000 - delay_ms));
