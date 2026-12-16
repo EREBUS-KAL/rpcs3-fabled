@@ -4,9 +4,9 @@ Goal: point RPCS3 at a folder of YARG / Clone Hero songs (`song.ini` + `notes.mi
 and have Rock Band 3 Deluxe list and play them as if they were an installed PS3 DLC pack. The user
 does not convert anything and nothing is copied into `dev_hdd0`.
 
-Status: **prototype, not yet proven in the game.** `song_layer.cpp`, `sys_fs.cpp` and the
-`VFS.cpp` change pass a local MSVC syntax check; the full build is CI's. It has not been run
-against the game yet. The questions only a game run can settle are listed under
+Status: **prototype, not yet proven in the game.** It builds: the fork's Windows CI run
+49812777834 at `a5163cf72` compiled `song_layer.cpp` and succeeded. It has not been run against
+the game yet. The questions only a game run can settle are listed under
 [Open risks](#open-risks-the-proof-run-settles).
 
 Evidence labels used below: **measured** (run or read on this machine, with the source named),
