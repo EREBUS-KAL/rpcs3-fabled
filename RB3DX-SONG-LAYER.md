@@ -267,23 +267,42 @@ byte for byte.
      hold it: the 172 with a green tom come back note for note (804,527 drum notes, no conflicts,
      other tracks byte-identical), the 111 without are left alone, and 4 hand cases pass. None here
      is 5-lane, so it is **unverified** on a real one.
-  5. **Missing difficulties.** A guitar, bass, keys or drums part with notes on some difficulties
+  5. **Clone Hero's guitar marks**, which Rock Band has not got, read as YARG reads a `notes.mid`
+     (MIT, read for behaviour): tap notes (note 104, or a Phase Shift tap sysex phrase on one
+     difficulty or all) and open notes (the note below green, 95 / 83 / 71 / 59, in a part with an
+     `ENHANCED_OPENS` text event, or every note inside a Phase Shift open sysex phrase). An open note
+     becomes green (an open beside other frets is dropped) and a tap a forced HOPO. Every note of such
+     a part then holds the HOPO or strum YARG gives it with a force marker of its own, so Rock Band's
+     rule never decides: a single note no further than the HOPO threshold after the previous one is a
+     natural HOPO unless that one has its fret (an open is a fret of its own, so a green after an open
+     is a HOPO; a note after a chord holding its fret is not, YARG's `ChordHopoCancellation`, which it
+     sets for every `.mid` and every Rock Band CON); a tap overrides all forcing and a HOPO marker wins
+     over a strum one; phrases and markers cover their start up to, not including, their end. The
+     marks themselves go. Keys get the open notes and no markers. None of the library's files has
+     any of these marks, and all 283 are left byte-identical. Tested on 13 hand cases and by turning
+     every official forced-HOPO marker in the library into a tap phrase on its difficulty (270 parts,
+     16,409 phrases): every one of 528,134 instants comes back with the HOPO or strum Rock Band read
+     before. Whether Rock Band 3 itself applies the chord exception is **unverified** (YARG reads Rock
+     Band songs that way); no real Clone Hero `.mid` with these marks has been tried.
+  6. **Missing difficulties.** A guitar, bass, keys or drums part with notes on some difficulties
      and not others gets the rest as the chart converter makes them: from the nearest difficulty it
      has (harder first), reduced by the measured rules in "Clone Hero charts" when that one is
-     harder, copied when it is easier. Guitar and bass HOPOs are read off the source as Rock Band
-     reads them (a force marker over the note, else the song's HOPO threshold), and each note made
-     gets a force marker of its own; drum gems keep their ticks, so the file's tom markers still
+     harder, copied when it is easier. Guitar and bass HOPOs are read off the source by the rule in
+     step 5 (a force marker over the note, else the HOPO threshold with the chord exception), and
+     each note made gets a force marker of its own; drum gems keep their ticks, so the file's tom markers still
      apply. One library song (a RhythmVerse custom) is Expert only on all three of its parts; what
      Rock Band 3 does with such a part is **unverified**, and this makes the question moot. Tested
      by removing Hard, Medium and Easy from every official part that has all four (768 parts in 256
      files): each comes back exactly as the reductions make it from the official Expert, with one
      force marker per guitar or bass note and every other event of the file unchanged; that song
-     comes back with four difficulties and its Expert as it was.
-  6. **Drum layout**, when the stems fit no split of the MIDI's (see **Audio** above).
-  7. **Venue**, below.
-  8. **Lead-in**, below (raised when song.ini's `delay` needs room).
+     comes back with four difficulties and its Expert as it was. With Expert removed instead, each
+     part's Expert is copied from Hard, and all 339,161 copied notes carry the HOPO or strum Rock Band
+     read on Hard (the first version of this step missed the chord exception on 201 of them).
+  7. **Drum layout**, when the stems fit no split of the MIDI's (see **Audio** above).
+  8. **Venue**, below.
+  9. **Lead-in**, below (raised when song.ini's `delay` needs room).
 
-  With nothing removed, the output equals the inline pipeline it replaced on all 283 (with step 5
+  With nothing removed, the output equals the inline pipeline it replaced on all 283 (with step 6
   added to that pipeline for the one song it changes). All of it at once (a copy of each library
   MIDI at 960 ticks, without `BEAT`, `EVENTS` or `VENUE`, star power on 103, a 1.5 s delay) serves
   all 283 with every playable note of the original, missing difficulties filled, within 3 ms of its
@@ -409,7 +428,8 @@ so per song.
   except that keys get no HOPO markers (Rock Band keys have none):
   - HOPOs follow Clone Hero's rule as Moonscraper and YARG state it: one note at most the
     threshold after the previous one, and not the same colours, so a note after a chord counts even
-    when it is in the chord. The forced flag flips it; a tap becomes a HOPO. The threshold is
+    when it is in the chord (YARG's `ChordHopoCancellation` is off for a `.chart` and on for a `.mid`:
+    see "Preparing a `notes.mid`", step 5). The forced flag flips it; a tap becomes a HOPO. The threshold is
     song.ini's, as YARG works it out (MIT, read for behaviour: `hopo_frequency`; else half a beat or
     a third for `eighthnote_hopo` true or false; else `hopofreq`'s 1/24 to 1/4 of a whole note; else
     a third of a beat; a `.chart` adds resolution/192 to all but `hopo_frequency`), which is 65/192 of

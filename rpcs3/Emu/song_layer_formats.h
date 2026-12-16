@@ -2442,7 +2442,41 @@ namespace song_layer::formats
 		double first_note_seconds = -1;
 		bool drums_lane5 = false; // PART DRUMS has a note on lane 5 (65, 77, 89 or 101): 5-lane drums
 		bool missing_difficulty = false; // PART GUITAR, BASS, KEYS or DRUMS has notes on some difficulties, not all
+		bool clone_hero_guitar = false;  // PART GUITAR, BASS or KEYS has taps (note 104), ENHANCED_OPENS or Phase Shift sysex
 	};
+
+	namespace detail
+	{
+		inline bool is_five_fret_part(std::string_view name)
+		{
+			return name == "PART GUITAR" || name == "PART BASS" || name == "PART KEYS";
+		}
+
+		// A Phase Shift phrase sysex, as YARG reads one (YARG.Core PhaseShiftSysEx.cs): the event's data is
+		// "PS\0", type 0 (phrase), difficulty (0 Easy to 3 Expert, 0xFF all), code (1 open notes, 4 taps
+		// on five-fret parts), value (1 start, 0 end), F7
+		struct ps_phrase
+		{
+			std::uint8_t difficulty = 0;
+			std::uint8_t code = 0;
+			bool start = false;
+		};
+
+		inline std::optional<ps_phrase> read_ps_sysex(const std::uint8_t* data, std::size_t size)
+		{
+			if (size != 8 || data[0] != 'P' || data[1] != 'S' || data[2] != 0 || data[3] != 0 || data[7] != 0xF7 || data[6] > 1)
+			{
+				return std::nullopt;
+			}
+
+			return ps_phrase{data[4], data[5], data[6] == 1};
+		}
+
+		inline bool is_enhanced_opens(std::string_view text)
+		{
+			return text == "ENHANCED_OPENS" || text == "[ENHANCED_OPENS]";
+		}
+	}
 
 	// Whether a part has notes on some of its four difficulties but not all, from which of its pitches
 	// have a note-on with a velocity
@@ -2517,6 +2551,7 @@ namespace song_layer::formats
 			std::uint32_t tick = 0;
 			std::uint8_t running = 0;
 			bool named = false;
+			bool clone_hero_marks = false; // a Phase Shift open or tap sysex, or ENHANCED_OPENS
 			std::string name;
 			int mix = -1;
 			std::array<std::uint32_t, 128> earliest; // first note-on with a velocity, per pitch
@@ -2582,9 +2617,22 @@ namespace song_layer::formats
 					const std::string_view text(reinterpret_cast<const char*>(p + i), data_length);
 					i += data_length;
 
+					if (b == 0xF0)
+					{
+						if (const auto ps = detail::read_ps_sysex(p + i - data_length, data_length); ps && (ps->code == 1 || ps->code == 4))
+						{
+							clone_hero_marks = true;
+						}
+					}
+
 					if (b != 0xFF)
 					{
 						continue;
+					}
+
+					if (type >= 0x01 && type <= 0x07 && type != 0x03 && detail::is_enhanced_opens(text))
+					{
+						clone_hero_marks = true;
 					}
 
 					if (type == 0x03 && !named)
@@ -2665,6 +2713,7 @@ namespace song_layer::formats
 				out.missing_difficulty |= part_misses_difficulty(name, played);
 			}
 
+			out.clone_hero_guitar |= detail::is_five_fret_part(name) && (clone_hero_marks || earliest[104] != UINT32_MAX);
 			out.names.push_back(std::move(name));
 		}
 
@@ -2701,6 +2750,26 @@ namespace song_layer::formats
 
 			out.drums_lane5 |= track.name() == "PART DRUMS" && (played[65] || played[77] || played[89] || played[101]);
 			out.missing_difficulty |= part_misses_difficulty(track.name(), played);
+
+			if (detail::is_five_fret_part(track.name()))
+			{
+				bool marks = played[104];
+
+				for (const midi_event& e : track.events)
+				{
+					if (e.status == 0xF0)
+					{
+						const auto ps = detail::read_ps_sysex(e.data.data(), e.data.size());
+						marks |= ps && (ps->code == 1 || ps->code == 4);
+					}
+					else if (e.status == 0xFF && e.meta_type >= 0x01 && e.meta_type <= 0x07 && e.meta_type != 0x03)
+					{
+						marks |= detail::is_enhanced_opens(std::string_view(reinterpret_cast<const char*>(e.data.data()), e.data.size()));
+					}
+				}
+
+				out.clone_hero_guitar |= marks;
+			}
 		}
 
 		return out;
@@ -3383,6 +3452,7 @@ namespace song_layer::formats
 	};
 
 	inline std::vector<std::string> fill_missing_difficulties(midi_file& midi, std::uint32_t hopo_threshold);
+	inline std::vector<std::string> read_clone_hero_guitar(midi_file& midi, std::uint32_t hopo_threshold);
 
 	inline prepared_midi prepare_notes_mid(const std::vector<std::uint8_t>& bytes, const midi_summary& summary, const prepare_options& options)
 	{
@@ -3400,7 +3470,7 @@ namespace song_layer::formats
 		const bool five_lane = options.five_lane > 0 || (options.five_lane < 0 && summary.drums_lane5);
 
 		if (summary.division == 480 && !structure_missing && drum_layout < 0 && !venue_missing && !out.lead_in && !options.legacy_star_power && !five_lane &&
-			!summary.missing_difficulty)
+			!summary.missing_difficulty && !summary.clone_hero_guitar)
 		{
 			return out;
 		}
@@ -3439,6 +3509,14 @@ namespace song_layer::formats
 			{
 				out.log.push_back("song.ini's multiplier_note is 103 (Guitar Hero's layout), so " + std::to_string(moved) +
 					" star power phrase(s) moved from note 103 to Rock Band's 116, and the parts have no solos, as YARG reads them");
+			}
+		}
+
+		if (summary.clone_hero_guitar)
+		{
+			for (const std::string& line : read_clone_hero_guitar(midi, options.hopo_threshold))
+			{
+				out.log.push_back(line);
 			}
 		}
 
@@ -4217,12 +4295,318 @@ namespace song_layer::formats
 		}
 	}
 
+	namespace detail
+	{
+		inline bool is_note_event(const midi_event& e)
+		{
+			return ((e.status & 0xF0) == 0x80 || (e.status & 0xF0) == 0x90) && e.data.size() == 2;
+		}
+
+		using made_notes = std::map<std::uint8_t, std::map<std::uint32_t, std::uint32_t>>; // pitch -> tick -> length
+
+		// Takes out of a part the events `drop` names and puts in the notes made, each ending before the next
+		// on its pitch; sorted by tick alone, so everything else keeps its order, with the track's name first
+		// and its end last
+		inline void replace_part_notes(midi_track& track, const std::function<bool(const midi_event&)>& drop, const made_notes& made)
+		{
+			std::vector<midi_event> kept;
+			midi_event end_of_track;
+			bool has_end = false;
+
+			for (midi_event& e : track.events)
+			{
+				if (e.status == 0xFF && e.meta_type == 0x2F)
+				{
+					end_of_track = std::move(e);
+					has_end = true;
+				}
+				else if (!drop(e))
+				{
+					kept.push_back(std::move(e));
+				}
+			}
+
+			for (const auto& [pitch, list] : made)
+			{
+				for (auto it = list.begin(); it != list.end(); ++it)
+				{
+					const auto next = std::next(it);
+					const std::uint32_t length = std::max<std::uint32_t>(1, next == list.end() ? it->second : std::min(it->second, next->first - it->first));
+					midi_event on;
+					on.tick = it->first;
+					on.status = 0x90;
+					on.data = {pitch, 100};
+					midi_event off = on;
+					off.tick = it->first + length;
+					off.status = 0x80;
+					off.data[1] = 0;
+					kept.push_back(std::move(on));
+					kept.push_back(std::move(off));
+				}
+			}
+
+			const bool named = !kept.empty() && kept.front().status == 0xFF && kept.front().meta_type == 0x03 && kept.front().tick == 0;
+			std::stable_sort(kept.begin() + (named ? 1 : 0), kept.end(), [](const midi_event& x, const midi_event& y) { return x.tick < y.tick; });
+
+			if (has_end)
+			{
+				end_of_track.tick = std::max(end_of_track.tick, kept.empty() ? 0u : kept.back().tick);
+				kept.push_back(std::move(end_of_track));
+			}
+
+			track.events = std::move(kept);
+		}
+	}
+
+	// Clone Hero's guitar marks, which Rock Band has not got, read as YARG reads a notes.mid (YARG.Core
+	// MidReader.cs and MidReader.ProcessLists.cs, MIT, read for behaviour) and written as Rock Band notes:
+	// - Open notes: with an ENHANCED_OPENS text event in the part, the note below each difficulty's green
+	//   (95, 83, 71, 59); and every note inside a Phase Shift open sysex phrase. Each becomes green, the
+	//   chart converter's plain rule; an open beside other frets is dropped.
+	// - Taps: note 104 (every difficulty) and Phase Shift tap sysex phrases. Rock Band has no taps, so each
+	//   becomes a forced HOPO.
+	// Every note's kind is decided as YARG decides it and then held by a force marker of its own (base + 5
+	// HOPO, base + 6 strum), so Rock Band's rule never decides: a single note no further than the HOPO
+	// threshold after the previous note is a natural HOPO unless that note has its fret (an open is a fret
+	// of its own); sysex phrases apply first, a tap overrides all forcing, and a forced HOPO marker wins
+	// over a forced strum one. Phrases and markers cover their start tick up to, not including, their end.
+	// Keys get the open notes and no markers (Rock Band's keys have no HOPOs). The marks themselves go:
+	// note 104, the open and tap sysex events, ENHANCED_OPENS. Returns one log line per part read.
+	inline std::vector<std::string> read_clone_hero_guitar(midi_file& midi, std::uint32_t hopo_threshold)
+	{
+		static constexpr std::uint8_t bases[4]{96, 84, 72, 60}; // Expert first
+		std::vector<std::string> log;
+		using spans = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+
+		const auto covered = [](const spans& list, std::uint32_t at)
+		{
+			return std::any_of(list.begin(), list.end(), [&](const auto& s) { return s.first <= at && at < std::max(s.second, s.first + 1); });
+		};
+
+		const auto text_of = [](const midi_event& e)
+		{
+			return std::string_view(reinterpret_cast<const char*>(e.data.data()), e.data.size());
+		};
+
+		const auto is_text = [](const midi_event& e)
+		{
+			return e.status == 0xFF && e.meta_type >= 0x01 && e.meta_type <= 0x07 && e.meta_type != 0x03;
+		};
+
+		const auto ps_mark = [](const midi_event& e)
+		{
+			const auto ps = e.status == 0xF0 ? detail::read_ps_sysex(e.data.data(), e.data.size()) : std::nullopt;
+			return ps && (ps->code == 1 || ps->code == 4) ? ps : std::nullopt;
+		};
+
+		for (midi_track& track : midi.tracks)
+		{
+			const std::string_view name = track.name();
+
+			if (!detail::is_five_fret_part(name))
+			{
+				continue;
+			}
+
+			const bool keys = name == "PART KEYS";
+			bool enhanced = false;
+			bool marked = false;
+
+			for (const midi_event& e : track.events)
+			{
+				enhanced |= is_text(e) && detail::is_enhanced_opens(text_of(e));
+				marked |= ps_mark(e).has_value() || ((e.status & 0xF0) == 0x90 && e.data.size() == 2 && e.data[0] == 104 && e.data[1]);
+			}
+
+			if (!enhanced && !marked)
+			{
+				continue;
+			}
+
+			struct hit
+			{
+				std::uint8_t mask = 0; // frets in bits 0 to 4, an open note in bit 5
+				std::uint32_t length[6]{};
+			};
+
+			std::map<std::uint32_t, hit> hits[4];
+			spans taps;          // note 104
+			spans phrases[4][2]; // per difficulty: Phase Shift opens, taps
+			spans forced[4][2];  // per difficulty: HOPO, strum markers
+			std::map<std::uint8_t, std::vector<std::uint32_t>> open;
+			std::map<std::pair<std::uint8_t, std::uint8_t>, std::uint32_t> open_phrases;
+
+			const auto take = [&](std::uint8_t pitch, std::uint32_t at, std::uint32_t end)
+			{
+				if (pitch == 104)
+				{
+					taps.emplace_back(at, end);
+					return;
+				}
+
+				for (int d = 0; d < 4; d++)
+				{
+					const int lane = pitch - bases[d];
+
+					if ((lane >= 0 && lane <= 4) || (enhanced && lane == -1))
+					{
+						const int bit = lane < 0 ? 5 : lane;
+						hit& h = hits[d][at];
+						h.mask |= static_cast<std::uint8_t>(1 << bit);
+						h.length[bit] = std::max(h.length[bit], end - at);
+					}
+					else if (lane == 5 || lane == 6)
+					{
+						forced[d][lane - 5].emplace_back(at, end);
+					}
+				}
+			};
+
+			for (const midi_event& e : track.events)
+			{
+				if (const auto ps = ps_mark(e))
+				{
+					const auto key = std::make_pair(ps->difficulty, ps->code);
+
+					if (ps->start)
+					{
+						open_phrases.try_emplace(key, e.tick);
+					}
+					else if (const auto it = open_phrases.find(key); it != open_phrases.end())
+					{
+						for (int d = 0; d < 4; d++)
+						{
+							if (ps->difficulty == 0xFF || ps->difficulty == 3 - d)
+							{
+								phrases[d][ps->code == 1 ? 0 : 1].emplace_back(it->second, e.tick);
+							}
+						}
+
+						open_phrases.erase(it);
+					}
+
+					continue;
+				}
+
+				const int hi = e.status & 0xF0;
+
+				if ((hi != 0x80 && hi != 0x90) || e.data.size() != 2)
+				{
+					continue;
+				}
+
+				if (hi == 0x90 && e.data[1])
+				{
+					open[e.data[0]].push_back(e.tick);
+				}
+				else if (auto& q = open[e.data[0]]; !q.empty())
+				{
+					take(e.data[0], q.front(), e.tick);
+					q.erase(q.begin());
+				}
+			}
+
+			for (const auto& [pitch, q] : open)
+			{
+				for (const std::uint32_t at : q)
+				{
+					take(pitch, at, at);
+				}
+			}
+
+			detail::made_notes made;
+			std::set<std::uint8_t> cleared{104};
+			std::size_t tapped = 0, opens = 0, dropped = 0;
+
+			for (int d = 0; d < 4; d++)
+			{
+				for (int p = bases[d] - (enhanced ? 1 : 0); p <= bases[d] + 6; p++)
+				{
+					cleared.insert(static_cast<std::uint8_t>(p));
+				}
+
+				// Phase Shift open phrases first: every note in one is an open note
+				for (auto& [at, h] : hits[d])
+				{
+					if (covered(phrases[d][0], at) && (h.mask & 0x1F))
+					{
+						h.length[5] = *std::max_element(std::begin(h.length), std::end(h.length));
+						h.mask = 0x20;
+					}
+				}
+
+				std::uint8_t previous = 0;
+				std::uint32_t previous_at = 0;
+
+				for (auto it = hits[d].begin(); it != hits[d].end(); ++it)
+				{
+					const auto& [at, h] = *it;
+					const bool single = (h.mask & (h.mask - 1)) == 0;
+					bool hopo = it != hits[d].begin() && single && (previous & h.mask) == 0 && at - previous_at <= hopo_threshold;
+					const bool tap = covered(phrases[d][1], at) || covered(taps, at);
+
+					if (tap || covered(forced[d][0], at))
+					{
+						hopo = true;
+					}
+					else if (covered(forced[d][1], at))
+					{
+						hopo = false;
+					}
+
+					tapped += tap;
+					previous = h.mask;
+					previous_at = at;
+
+					for (int f = 0; f < 5; f++)
+					{
+						if (h.mask >> f & 1)
+						{
+							made[static_cast<std::uint8_t>(bases[d] + f)][at] = std::max<std::uint32_t>(1, h.length[f]);
+						}
+					}
+
+					if (h.mask & 0x20)
+					{
+						if (h.mask & 0x1F)
+						{
+							dropped++;
+						}
+						else
+						{
+							opens++;
+							made[bases[d]][at] = std::max<std::uint32_t>(1, h.length[5]);
+						}
+					}
+
+					if (!keys)
+					{
+						const auto next = std::next(it);
+						made[static_cast<std::uint8_t>(bases[d] + (hopo ? 5 : 6))][at] = std::clamp<std::uint32_t>(next == hits[d].end() ? 60 : next->first - at, 1, 60);
+					}
+				}
+			}
+
+			detail::replace_part_notes(track, [&](const midi_event& e)
+			{
+				return (detail::is_note_event(e) && cleared.contains(e.data[0])) || ps_mark(e).has_value() || (is_text(e) && detail::is_enhanced_opens(text_of(e)));
+			}, made);
+
+			log.push_back(std::string(name) + ": Clone Hero's marks read as YARG reads them: " + std::to_string(tapped) + " tap note(s) made forced HOPOs, " +
+				std::to_string(opens) + " open note(s) made green, " + std::to_string(dropped) + " open note(s) beside other frets dropped" +
+				(keys ? "" : "; every note holds its HOPO or strum with a marker"));
+		}
+
+		return log;
+	}
+
 	// A part whose notes.mid lacks a difficulty (Clone Hero charts are often Expert only; one library song
 	// is) gets it as the chart converter makes one: from the nearest difficulty it has, harder first at
 	// equal distance, reduced by the measured rules (see "Reduced difficulties") when that one is harder
 	// and copied when it is easier. Guitar and bass HOPOs on the source are read as Rock Band reads them:
 	// a force marker (base + 5 HOPO, base + 6 strum) over the note, else one note within the song's
-	// hopo_threshold of the previous and not the same frets. Each guitar or bass note made gets a force
+	// hopo_threshold of the previous that shares no fret with it (so not one after a chord that holds its
+	// fret: YARG's ChordHopoCancellation, which it sets for every .mid). Each guitar or bass note made gets a force
 	// marker of its own, as on the chart path, so the game's rule never decides for it; keys have none.
 	// Drum gems keep their place, so the file's tom markers still say tom or cymbal for them. Leftover
 	// markers on an empty difficulty go. Returns one log line per part filled.
@@ -4312,7 +4696,7 @@ namespace song_layer::formats
 				continue;
 			}
 
-			std::map<std::uint8_t, std::map<std::uint32_t, std::uint32_t>> made; // pitch -> tick -> length
+			detail::made_notes made;
 			std::vector<std::string> filled;
 			std::set<std::uint8_t> cleared;
 
@@ -4404,7 +4788,7 @@ namespace song_layer::formats
 						}
 					}
 
-					g.hopo = it != hits[from].begin() && g.frets.size() == 1 && at - previous_at <= hopo_threshold && colours != previous;
+					g.hopo = it != hits[from].begin() && g.frets.size() == 1 && at - previous_at <= hopo_threshold && (previous & colours) == 0;
 
 					if (covered(forced[from][0], at))
 					{
@@ -4441,56 +4825,8 @@ namespace song_layer::formats
 				}
 			}
 
-			// Out with what was on the empty difficulties (markers with no notes), in with the notes made,
-			// each ending before the next on its pitch; sorted by tick alone, so the rest keeps its order
-			std::vector<midi_event> kept;
-			midi_event end_of_track;
-			bool has_end = false;
-
-			for (midi_event& e : track.events)
-			{
-				const int hi = e.status & 0xF0;
-
-				if (e.status == 0xFF && e.meta_type == 0x2F)
-				{
-					end_of_track = std::move(e);
-					has_end = true;
-				}
-				else if (!((hi == 0x80 || hi == 0x90) && e.data.size() == 2 && cleared.contains(e.data[0])))
-				{
-					kept.push_back(std::move(e));
-				}
-			}
-
-			for (const auto& [pitch, list] : made)
-			{
-				for (auto it = list.begin(); it != list.end(); ++it)
-				{
-					const auto next = std::next(it);
-					const std::uint32_t length = std::max<std::uint32_t>(1, next == list.end() ? it->second : std::min(it->second, next->first - it->first));
-					midi_event on;
-					on.tick = it->first;
-					on.status = 0x90;
-					on.data = {pitch, 100};
-					midi_event off = on;
-					off.tick = it->first + length;
-					off.status = 0x80;
-					off.data[1] = 0;
-					kept.push_back(std::move(on));
-					kept.push_back(std::move(off));
-				}
-			}
-
-			const bool named = !kept.empty() && kept.front().status == 0xFF && kept.front().meta_type == 0x03 && kept.front().tick == 0;
-			std::stable_sort(kept.begin() + (named ? 1 : 0), kept.end(), [](const midi_event& x, const midi_event& y) { return x.tick < y.tick; });
-
-			if (has_end)
-			{
-				end_of_track.tick = std::max(end_of_track.tick, kept.empty() ? 0u : kept.back().tick);
-				kept.push_back(std::move(end_of_track));
-			}
-
-			track.events = std::move(kept);
+			// Out with what was on the empty difficulties (markers with no notes), in with the notes made
+			detail::replace_part_notes(track, [&](const midi_event& e) { return detail::is_note_event(e) && cleared.contains(e.data[0]); }, made);
 			std::string list;
 
 			for (const std::string& f : filled)
