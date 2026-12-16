@@ -225,12 +225,8 @@ namespace
 			return result;
 		}
 
-		std::string text = file.to_string();
-
-		if (text.starts_with("\xEF\xBB\xBF"))
-		{
-			text.erase(0, 3);
-		}
+		// UTF-16, UTF-8 or Latin-1, as YARG reads it
+		const std::string text = formats::text_to_utf8(file.to_string());
 
 		bool in_song = false;
 

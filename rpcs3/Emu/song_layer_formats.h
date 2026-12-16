@@ -1098,6 +1098,127 @@ namespace song_layer::formats
 
 	// ---- Text from song.ini ----
 
+	// song.ini's bytes as UTF-8 text, decoded as YARG decodes them (YARG.Core, MIT, read for behaviour:
+	// YARGTextReader.cs): UTF-16 when it starts with a UTF-16 byte-order mark (either order), else UTF-8
+	// (a UTF-8 mark dropped), and Latin-1 when the bytes are not valid UTF-8. YARG switches to Latin-1
+	// at the first string that fails; this decides for the whole file, which differs only for a file
+	// mixing valid multi-byte UTF-8 with invalid bytes.
+	inline bool valid_utf8(std::string_view text)
+	{
+		for (std::size_t i = 0; i < text.size();)
+		{
+			const auto c = static_cast<std::uint8_t>(text[i]);
+			const std::size_t n = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+
+			if (!n || i + n > text.size())
+			{
+				return false;
+			}
+
+			std::uint32_t code = n == 1 ? c : c & (0x7F >> n);
+
+			for (std::size_t k = 1; k < n; k++)
+			{
+				const auto b = static_cast<std::uint8_t>(text[i + k]);
+
+				if ((b & 0xC0) != 0x80)
+				{
+					return false;
+				}
+
+				code = code << 6 | (b & 0x3F);
+			}
+
+			// overlong forms, surrogates and values past Unicode are invalid, as a strict decoder has them
+			if ((n == 2 && code < 0x80) || (n == 3 && code < 0x800) || (n == 4 && code < 0x10000) || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF))
+			{
+				return false;
+			}
+
+			i += n;
+		}
+
+		return true;
+	}
+
+	inline void append_utf8(std::string& out, std::uint32_t code)
+	{
+		if (code < 0x80)
+		{
+			out += static_cast<char>(code);
+		}
+		else if (code < 0x800)
+		{
+			out += static_cast<char>(0xC0 | code >> 6);
+			out += static_cast<char>(0x80 | (code & 0x3F));
+		}
+		else if (code < 0x10000)
+		{
+			out += static_cast<char>(0xE0 | code >> 12);
+			out += static_cast<char>(0x80 | (code >> 6 & 0x3F));
+			out += static_cast<char>(0x80 | (code & 0x3F));
+		}
+		else
+		{
+			out += static_cast<char>(0xF0 | code >> 18);
+			out += static_cast<char>(0x80 | (code >> 12 & 0x3F));
+			out += static_cast<char>(0x80 | (code >> 6 & 0x3F));
+			out += static_cast<char>(0x80 | (code & 0x3F));
+		}
+	}
+
+	inline std::string text_to_utf8(std::string_view bytes)
+	{
+		std::string out;
+
+		if (bytes.size() >= 2 && ((bytes[0] == '\xFF' && bytes[1] == '\xFE') || (bytes[0] == '\xFE' && bytes[1] == '\xFF')))
+		{
+			const bool little = bytes[0] == '\xFF';
+
+			for (std::size_t i = 2; i + 1 < bytes.size(); i += 2)
+			{
+				const auto unit = [&](std::size_t at)
+				{
+					const auto a = static_cast<std::uint8_t>(bytes[at]), b = static_cast<std::uint8_t>(bytes[at + 1]);
+					return static_cast<std::uint32_t>(little ? a | b << 8 : a << 8 | b);
+				};
+
+				std::uint32_t code = unit(i);
+
+				if (code >= 0xD800 && code <= 0xDBFF && i + 3 < bytes.size() && unit(i + 2) >= 0xDC00 && unit(i + 2) <= 0xDFFF)
+				{
+					code = 0x10000 + ((code - 0xD800) << 10) + (unit(i + 2) - 0xDC00);
+					i += 2;
+				}
+				else if (code >= 0xD800 && code <= 0xDFFF)
+				{
+					code = 0xFFFD; // a lone surrogate, as .NET decodes one
+				}
+
+				append_utf8(out, code);
+			}
+
+			return out;
+		}
+
+		if (bytes.starts_with("\xEF\xBB\xBF"))
+		{
+			bytes.remove_prefix(3);
+		}
+
+		if (valid_utf8(bytes))
+		{
+			return std::string(bytes);
+		}
+
+		for (const char c : bytes)
+		{
+			append_utf8(out, static_cast<std::uint8_t>(c));
+		}
+
+		return out;
+	}
+
 	// Clone Hero and YARG show song.ini text with TextMeshPro rich-text tags (<color=#f00>, <b>...); Rock
 	// Band would show the tags. Stripped as YARG strips them (YARG.Core, MIT, read for behaviour:
 	// RichTextUtils.StripRichTextTags): each span from a '<' to the next '>' goes when it starts with
