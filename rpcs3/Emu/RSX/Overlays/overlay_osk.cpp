@@ -714,6 +714,22 @@ namespace rsx
 
 			bool play_cursor_sound = true;
 
+			// rpcs3-fabled: a guitar has strum up/down and five frets but no sideways d-pad, so with
+			// "Guitar on-screen keyboard navigation" strum steps through the keys in reading order
+			// (the left/right walks below cross row ends) and the orange fret (L1) moves a row down.
+			// All three wrap at the grid's edges, so every key is reachable. The L1 caret move is given up.
+			bool guitar_wrap = false;
+			if (g_cfg.io.osk_guitar_navigation)
+			{
+				switch (button_press)
+				{
+				case pad_button::dpad_down: button_press = pad_button::dpad_right; guitar_wrap = true; break;
+				case pad_button::dpad_up: button_press = pad_button::dpad_left; guitar_wrap = true; break;
+				case pad_button::L1: button_press = pad_button::dpad_down; guitar_wrap = true; break;
+				default: break;
+				}
+			}
+
 			switch (button_press)
 			{
 			case pad_button::L1:
@@ -732,14 +748,18 @@ namespace rsx
 			case pad_button::ls_right:
 			{
 				u32 current_index = (selected_y * num_columns) + selected_x;
-				while (true)
+				for (u32 steps = 0; steps < grid_size; steps++)
 				{
 					const auto current = get_cell_geometry(current_index);
 					current_index = current.first + current.second;
 
 					if (current_index >= grid_size)
 					{
-						break;
+						if (!guitar_wrap)
+						{
+							break;
+						}
+						current_index = 0; // rpcs3-fabled: guitar navigation wraps from the last key to the first
 					}
 
 					if (m_grid[get_cell_geometry(current_index).first].enabled)
@@ -755,21 +775,25 @@ namespace rsx
 			case pad_button::ls_left:
 			{
 				u32 current_index = (selected_y * num_columns) + selected_x;
-				while (current_index > 0)
+				for (u32 steps = 0; steps < grid_size; steps++)
 				{
 					const auto current = get_cell_geometry(current_index);
 					if (current.first)
 					{
 						current_index = current.first - 1;
-
-						if (m_grid[get_cell_geometry(current_index).first].enabled)
-						{
-							update_selection_by_index(current_index);
-							break;
-						}
+					}
+					else if (guitar_wrap && grid_size)
+					{
+						current_index = grid_size - 1; // rpcs3-fabled: guitar navigation wraps from the first key to the last
 					}
 					else
 					{
+						break;
+					}
+
+					if (m_grid[get_cell_geometry(current_index).first].enabled)
+					{
+						update_selection_by_index(current_index);
 						break;
 					}
 				}
@@ -780,12 +804,16 @@ namespace rsx
 			case pad_button::ls_down:
 			{
 				u32 current_index = (selected_y * num_columns) + selected_x;
-				while (true)
+				for (u32 steps = 0; steps < num_rows; steps++)
 				{
 					current_index += num_columns;
 					if (current_index >= grid_size)
 					{
-						break;
+						if (!guitar_wrap || !num_columns)
+						{
+							break;
+						}
+						current_index %= num_columns; // rpcs3-fabled: guitar navigation wraps from the bottom row to the top
 					}
 
 					if (m_grid[get_cell_geometry(current_index).first].enabled)

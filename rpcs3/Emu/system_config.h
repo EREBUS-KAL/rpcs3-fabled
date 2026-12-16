@@ -309,6 +309,7 @@ struct cfg_root : cfg::node
 		cfg::uint<0, 100'000> pad_sleep{this, "Pad handler sleep (microseconds)", 1'000, true};
 		cfg::uint<100, 1'000> usb_instrument_response{this, "Emulated USB instrument response time (microseconds)", 1'000, true}; // Emulated interrupt transfer completion time for rhythm game instruments
 		cfg::_bool keyboard_dialogs_only{this, "Keyboard for system dialogs only", false}; // rpcs3-fabled: the keyboard types into RPCS3's own dialogs (native OSK); the game sees no keyboard
+		cfg::_bool osk_guitar_navigation{this, "Guitar on-screen keyboard navigation", false, true}; // rpcs3-fabled: for instruments with no sideways d-pad. Strum steps through the OSK keys in reading order, the orange fret (L1) moves a row down; both wrap
 		cfg::_bool santroller_mode_switch{this, "Santroller mode switch", false}; // rpcs3-fabled: opt-in. Asks 1209:2882 instruments to switch to PS3 mode; Ardwiino firmware (same ids) stops sending input when asked
 		cfg::_bool background_input_enabled{this, "Background input enabled", true, true};
 		cfg::_bool show_move_cursor{this, "Show move cursor", false, true};
