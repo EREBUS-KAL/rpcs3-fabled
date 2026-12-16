@@ -95,7 +95,7 @@ namespace
 	{
 		std::string path;   // empty: silent mono
 		std::string owner;  // instrument key, "backing" or "crowd"
-		u32 channels = 2;   // stems are forced to stereo, silence is mono
+		u32 channels = 2;   // a stem keeps mono if it is mono, else stereo; silence is mono
 	};
 
 	struct layer_song
@@ -362,6 +362,30 @@ namespace
 		return 0;
 	}
 
+	// 1 for a mono stem, else 2 (also when the header is not recognised: ffmpeg then makes it stereo).
+	// Rock Band's drum layouts give the kick and snare mono or stereo channels, and the stems exported
+	// from Rock Band songs keep those counts, so forcing every stem to stereo broke the drum layout.
+	u32 stem_channels(const std::string& path)
+	{
+		const fs::file file(path);
+
+		if (!file)
+		{
+			return 2;
+		}
+
+		std::vector<u8> head(static_cast<usz>(std::min<u64>(file.size(), 0x10000)));
+		file.read_at(0, head.data(), head.size());
+
+		if (const usz skip = formats::id3v2_size(head.data(), head.size()); skip && skip < file.size())
+		{
+			head.resize(static_cast<usz>(std::min<u64>(file.size() - skip, 0x10000)));
+			file.read_at(skip, head.data(), head.size());
+		}
+
+		return formats::audio_channels(head.data(), head.size()) == 1 ? 1 : 2;
+	}
+
 	std::string find_stem(const std::map<std::string, std::string>& files, std::string_view stem)
 	{
 		for (const std::string_view ext : audio_extensions)
@@ -551,6 +575,39 @@ namespace
 		return out;
 	}
 
+	// The MIDI's drum mix event fixes how many channels the game expects for the drums. Without drum
+	// stems the part gets that many silent channels; with stems that add up differently it is logged.
+	void check_drum_layout(layer_song& song, const std::string& dir, bool has_stems)
+	{
+		const fs::file file(song.midi_path);
+		const std::vector<u8> data = file ? file.to_vector<u8>() : std::vector<u8>{};
+		formats::midi_file midi;
+		const int mix = formats::parse_midi(data.data(), data.size(), midi) ? formats::midi_drum_mix(midi) : -1;
+		const int expected = formats::drum_mix_channels(mix);
+
+		if (!has_stems)
+		{
+			for (int i = 0; i < std::max(expected, 1); i++)
+			{
+				song.inputs.push_back({"", "drum", 1});
+			}
+
+			return;
+		}
+
+		u32 channels = 0;
+
+		for (const audio_input& in : song.inputs)
+		{
+			channels += in.owner == "drum" ? in.channels : 0;
+		}
+
+		if (expected > 0 && channels != static_cast<u32>(expected))
+		{
+			song_layer_log.warning("'%s': notes.mid asks for drum layout drums%d (%d channels), the drum stems have %d", dir, mix, expected, channels);
+		}
+	}
+
 	// Builds the song (inputs, length) from one source folder; empty short_name means skipped
 	layer_song scan_song(const std::string& dir, const std::string& rel_path, std::map<std::string, std::string>& ini, std::set<std::string>& parts)
 	{
@@ -592,7 +649,7 @@ namespace
 			if (const std::string file = find_stem(files, stem); !file.empty() && !used.contains(file))
 			{
 				used.insert(file);
-				song.inputs.push_back({dir + file, std::string(owner), 2});
+				song.inputs.push_back({dir + file, std::string(owner), stem_channels(dir + file)});
 				length = std::max(length, ogg_duration(dir + file));
 				return true;
 			}
@@ -619,7 +676,11 @@ namespace
 				any = add_stem("rhythm", "bass");
 			}
 
-			if (!any)
+			if (inst.dta == "drum")
+			{
+				check_drum_layout(song, dir, any);
+			}
+			else if (!any)
 			{
 				song.inputs.push_back({"", std::string(inst.dta), 1});
 			}
@@ -1099,6 +1160,27 @@ namespace
 		return true;
 	}
 
+	// What a song folder's MOGG is made from. It is rebuilt when any of this changes (a stem added,
+	// removed or newer, a channel count, the length, the MOGG version), not only when a stem gets newer.
+	std::string mogg_recipe(const layer_song& song)
+	{
+		std::string recipe = fmt::format("%s %s %d\n", cache_format, song.mogg_0a ? "0a" : "0b", song.length_ms);
+
+		for (const audio_input& in : song.inputs)
+		{
+			fs::stat_t stem{};
+
+			if (!in.path.empty())
+			{
+				fs::get_stat(in.path, stem);
+			}
+
+			recipe += fmt::format("%s %d %d %d %s\n", in.owner, in.channels, stem.size, stem.mtime, in.path);
+		}
+
+		return recipe;
+	}
+
 	bool build_mogg(const layer_song& song, const std::string& mogg_path, bool background)
 	{
 		if (!song.package_path.empty())
@@ -1205,6 +1287,7 @@ namespace
 		}
 
 		fs::remove_file(log_path);
+		fs::write_file(mogg_path + ".recipe", fs::rewrite, mogg_recipe(song));
 		song_layer_log.success("Built '%s' (%d bytes, version 0x%02x)", mogg_path, mogg.size(), song.mogg_0a ? 0x0A : 0x0B);
 		return true;
 	}
@@ -1224,20 +1307,12 @@ namespace
 			return fs::get_stat(song.package_path, package) && package.mtime <= mogg.mtime;
 		}
 
-		for (const audio_input& in : song.inputs)
-		{
-			fs::stat_t stem{};
-
-			if (!in.path.empty() && fs::get_stat(in.path, stem) && stem.mtime > mogg.mtime)
-			{
-				return false;
-			}
-		}
-
-		return true;
+		// songs.dta is written from the same inputs, so a MOGG made from anything else would not match it
+		const fs::file recipe(mogg_path + ".recipe");
+		return recipe && recipe.to_string() == mogg_recipe(song);
 	}
 
-	// Builds a song's MOGG if it is missing or older than one of its stems. Returns its path, or
+	// Builds a song's MOGG if it is missing or was made from other inputs. Returns its path, or
 	// empty if the song is unknown or the build failed. built: set when this call encoded it.
 	std::string ensure_mogg(const std::string& short_name, bool background, bool* built = nullptr)
 	{
@@ -1344,6 +1419,7 @@ namespace
 
 			if (m.path != keep && fs::remove_file(m.path))
 			{
+				fs::remove_file(m.path + ".recipe");
 				total -= m.size;
 				song_layer_log.notice("Evicted '%s' (%d MB) to keep the cache under %d MB", m.path, m.size >> 20, budget >> 20);
 			}

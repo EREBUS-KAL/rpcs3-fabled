@@ -1202,4 +1202,427 @@ namespace song_layer::formats
 		out.insert(out.end(), raw.begin(), raw.end());
 		return out;
 	}
+
+	// ---- Audio file headers ----
+
+	// Bytes an ID3v2 tag takes at the start of an MP3 (0 when there is none)
+	inline std::size_t id3v2_size(const std::uint8_t* p, std::size_t size)
+	{
+		if (size < 10 || std::memcmp(p, "ID3", 3) != 0 || ((p[6] | p[7] | p[8] | p[9]) & 0x80))
+		{
+			return 0;
+		}
+
+		const std::size_t body = std::size_t{p[6]} << 21 | std::size_t{p[7]} << 14 | std::size_t{p[8]} << 7 | p[9];
+		return 10 + body + ((p[5] & 0x10) ? 10 : 0);
+	}
+
+	namespace detail
+	{
+		struct mp3_frame
+		{
+			std::size_t length = 0;
+			std::uint32_t channels = 0;
+			std::uint32_t key = 0; // version, layer and sample rate bits, equal in every frame of a stream
+		};
+
+		// An MPEG audio layer III frame header at p[at]
+		inline bool mp3_frame_at(const std::uint8_t* p, std::size_t size, std::size_t at, mp3_frame& out)
+		{
+			if (at + 4 > size)
+			{
+				return false;
+			}
+
+			const std::uint32_t h = std::uint32_t{p[at]} << 24 | std::uint32_t{p[at + 1]} << 16 | std::uint32_t{p[at + 2]} << 8 | p[at + 3];
+			const std::uint32_t version = (h >> 19) & 3; // 0: MPEG 2.5, 1: reserved, 2: MPEG 2, 3: MPEG 1
+			const std::uint32_t layer = (h >> 17) & 3;   // 1: layer III
+			const std::uint32_t bitrate_index = (h >> 12) & 15;
+			const std::uint32_t rate_index = (h >> 10) & 3;
+
+			if ((h & 0xFFE00000) != 0xFFE00000 || version == 1 || layer != 1 || bitrate_index == 0 || bitrate_index == 15 || rate_index == 3)
+			{
+				return false;
+			}
+
+			constexpr std::uint32_t rates[3]{44100, 48000, 32000};
+			constexpr std::uint32_t kbps_v1[15]{0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320};
+			constexpr std::uint32_t kbps_v2[15]{0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160};
+			const std::uint32_t rate = rates[rate_index] >> (version == 3 ? 0 : version == 2 ? 1 : 2);
+			const std::uint32_t kbps = version == 3 ? kbps_v1[bitrate_index] : kbps_v2[bitrate_index];
+
+			out.length = (version == 3 ? 144000 : 72000) * kbps / rate + ((h >> 9) & 1);
+			out.channels = ((h >> 6) & 3) == 3 ? 1 : 2;
+			out.key = h & 0xFFFE0C00;
+			return out.length >= 4;
+		}
+	}
+
+	// Channel count of an audio file from its first bytes (Ogg Vorbis, Ogg Opus, WAV, or MP3 with any
+	// ID3v2 tag already skipped); 0 when the header is not recognised. An MP3 frame counts only when the
+	// next frame header follows it, so stray sync bits do not.
+	inline std::uint32_t audio_channels(const std::uint8_t* p, std::size_t size)
+	{
+		if (size >= 28 && std::memcmp(p, "OggS", 4) == 0)
+		{
+			const std::size_t body = 27 + std::size_t{p[26]};
+
+			if (body + 12 <= size && p[body] == 1 && std::memcmp(p + body + 1, "vorbis", 6) == 0)
+			{
+				return p[body + 11];
+			}
+
+			if (body + 10 <= size && std::memcmp(p + body, "OpusHead", 8) == 0)
+			{
+				return p[body + 9];
+			}
+
+			return 0;
+		}
+
+		if (size >= 12 && std::memcmp(p, "RIFF", 4) == 0 && std::memcmp(p + 8, "WAVE", 4) == 0)
+		{
+			for (std::size_t at = 12; at + 8 <= size;)
+			{
+				const std::uint32_t length = get_le32(p + at + 4);
+
+				if (std::memcmp(p + at, "fmt ", 4) == 0)
+				{
+					return at + 12 <= size ? std::uint32_t{p[at + 10]} | std::uint32_t{p[at + 11]} << 8 : 0;
+				}
+
+				at += 8 + std::size_t{length} + (length & 1);
+			}
+
+			return 0;
+		}
+
+		for (std::size_t at = 0; at + 4 <= size; at++)
+		{
+			detail::mp3_frame frame, next;
+
+			if (detail::mp3_frame_at(p, size, at, frame) && detail::mp3_frame_at(p, size, at + frame.length, next) && next.key == frame.key)
+			{
+				return frame.channels;
+			}
+		}
+
+		return 0;
+	}
+
+	// ---- Standard MIDI files ----
+
+	struct midi_event
+	{
+		std::uint32_t tick = 0;
+		std::uint8_t status = 0;        // 0xFF meta, 0xF0 / 0xF7 sysex, otherwise a channel status byte
+		std::uint8_t meta_type = 0;
+		std::vector<std::uint8_t> data; // meta or sysex payload, or the channel event's data bytes
+
+		std::string_view text() const
+		{
+			return {reinterpret_cast<const char*>(data.data()), data.size()};
+		}
+	};
+
+	struct midi_track
+	{
+		std::vector<midi_event> events; // in tick order
+
+		std::string_view name() const
+		{
+			for (const midi_event& e : events)
+			{
+				if (e.status == 0xFF && e.meta_type == 0x03)
+				{
+					return e.text();
+				}
+			}
+
+			return {};
+		}
+	};
+
+	struct midi_file
+	{
+		std::uint16_t format = 1;
+		std::uint16_t division = 480;
+		std::vector<midi_track> tracks;
+	};
+
+	// Parses a format 0 or 1 MIDI file with a ticks-per-beat division; running status is expanded
+	inline bool parse_midi(const std::uint8_t* p, std::size_t size, midi_file& out, std::string* error = nullptr)
+	{
+		const auto fail = [&](const char* why)
+		{
+			if (error)
+			{
+				*error = why;
+			}
+
+			return false;
+		};
+
+		const auto be32 = [&](std::size_t at) { return std::uint32_t{p[at]} << 24 | std::uint32_t{p[at + 1]} << 16 | std::uint32_t{p[at + 2]} << 8 | p[at + 3]; };
+
+		if (size < 14 || std::memcmp(p, "MThd", 4) != 0 || be32(4) < 6)
+		{
+			return fail("no MThd header");
+		}
+
+		out = {};
+		out.format = static_cast<std::uint16_t>(p[8] << 8 | p[9]);
+		out.division = static_cast<std::uint16_t>(p[12] << 8 | p[13]);
+
+		if (out.format > 1 || out.division == 0 || out.division & 0x8000)
+		{
+			return fail("not a format 0/1 file with ticks per beat");
+		}
+
+		for (std::size_t pos = 8 + std::size_t{be32(4)}; pos + 8 <= size;)
+		{
+			const std::size_t length = be32(pos + 4);
+			const std::size_t body = pos + 8;
+
+			if (body + length > size)
+			{
+				return fail("track runs past the end of the file");
+			}
+
+			pos = body + length;
+
+			if (std::memcmp(p + body - 8, "MTrk", 4) != 0)
+			{
+				continue;
+			}
+
+			midi_track& track = out.tracks.emplace_back();
+			const std::size_t end = body + length;
+			std::size_t i = body;
+			std::uint32_t tick = 0;
+			std::uint8_t running = 0;
+
+			const auto vlq = [&](std::uint32_t& value)
+			{
+				value = 0;
+
+				for (int n = 0; n < 4; n++)
+				{
+					if (i >= end)
+					{
+						return false;
+					}
+
+					const std::uint8_t b = p[i++];
+					value = value << 7 | (b & 0x7F);
+
+					if (!(b & 0x80))
+					{
+						return true;
+					}
+				}
+
+				return false;
+			};
+
+			while (i < end)
+			{
+				std::uint32_t delta = 0;
+
+				if (!vlq(delta) || i >= end)
+				{
+					return fail("bad delta time");
+				}
+
+				tick += delta;
+				midi_event e;
+				e.tick = tick;
+				std::uint8_t b = p[i];
+
+				if (b == 0xFF || b == 0xF0 || b == 0xF7)
+				{
+					e.status = b;
+					i++;
+
+					if (b == 0xFF)
+					{
+						if (i >= end)
+						{
+							return fail("truncated meta event");
+						}
+
+						e.meta_type = p[i++];
+					}
+
+					std::uint32_t data_length = 0;
+
+					if (!vlq(data_length) || i + data_length > end)
+					{
+						return fail("truncated meta or sysex event");
+					}
+
+					e.data.assign(p + i, p + i + data_length);
+					i += data_length;
+					const bool end_of_track = b == 0xFF && e.meta_type == 0x2F;
+					track.events.push_back(std::move(e));
+
+					if (end_of_track)
+					{
+						break;
+					}
+
+					continue;
+				}
+
+				if (b & 0x80)
+				{
+					running = b;
+					i++;
+				}
+				else if (!running)
+				{
+					return fail("data byte with no running status");
+				}
+
+				e.status = running;
+				const std::size_t count = (running & 0xF0) == 0xC0 || (running & 0xF0) == 0xD0 ? 1 : 2;
+
+				if (running >= 0xF0 || i + count > end)
+				{
+					return fail("bad channel event");
+				}
+
+				e.data.assign(p + i, p + i + count);
+				i += count;
+				track.events.push_back(std::move(e));
+			}
+		}
+
+		return true;
+	}
+
+	// Writes the file back out (no running status); each track ends with one end-of-track event
+	inline std::vector<std::uint8_t> write_midi(const midi_file& midi)
+	{
+		std::vector<std::uint8_t> out;
+
+		const auto be32 = [&](std::uint32_t v)
+		{
+			for (int i = 3; i >= 0; i--)
+			{
+				out.push_back(static_cast<std::uint8_t>(v >> (8 * i)));
+			}
+		};
+
+		const auto vlq = [&](std::uint32_t v)
+		{
+			std::uint8_t bytes[5];
+			int n = 0;
+
+			do
+			{
+				bytes[n++] = static_cast<std::uint8_t>(v & 0x7F);
+				v >>= 7;
+			}
+			while (v);
+
+			while (n--)
+			{
+				out.push_back(static_cast<std::uint8_t>(bytes[n] | (n ? 0x80 : 0)));
+			}
+		};
+
+		out.insert(out.end(), {'M', 'T', 'h', 'd', 0, 0, 0, 6});
+		out.push_back(0);
+		out.push_back(static_cast<std::uint8_t>(midi.format));
+		out.push_back(static_cast<std::uint8_t>(midi.tracks.size() >> 8));
+		out.push_back(static_cast<std::uint8_t>(midi.tracks.size()));
+		out.push_back(static_cast<std::uint8_t>(midi.division >> 8));
+		out.push_back(static_cast<std::uint8_t>(midi.division));
+
+		for (const midi_track& track : midi.tracks)
+		{
+			out.insert(out.end(), {'M', 'T', 'r', 'k', 0, 0, 0, 0});
+			const std::size_t length_at = out.size() - 4;
+			std::uint32_t tick = 0;
+
+			for (const midi_event& e : track.events)
+			{
+				if (e.status == 0xFF && e.meta_type == 0x2F)
+				{
+					continue;
+				}
+
+				vlq(e.tick - tick);
+				tick = e.tick;
+				out.push_back(e.status);
+
+				if (e.status == 0xFF)
+				{
+					out.push_back(e.meta_type);
+				}
+
+				if (e.status >= 0xF0)
+				{
+					vlq(static_cast<std::uint32_t>(e.data.size()));
+				}
+
+				out.insert(out.end(), e.data.begin(), e.data.end());
+			}
+
+			// End of track at the last event's tick, or at the original end-of-track tick if later
+			std::uint32_t end_tick = tick;
+
+			if (!track.events.empty() && track.events.back().status == 0xFF && track.events.back().meta_type == 0x2F)
+			{
+				end_tick = std::max(end_tick, track.events.back().tick);
+			}
+
+			vlq(end_tick - tick);
+			out.insert(out.end(), {0xFF, 0x2F, 0x00});
+
+			const std::size_t length = out.size() - length_at - 4;
+
+			for (int i = 0; i < 4; i++)
+			{
+				out[length_at + i] = static_cast<std::uint8_t>(length >> (8 * (3 - i)));
+			}
+		}
+
+		return out;
+	}
+
+	// The drum audio layout a Rock Band MIDI asks for: N of its first "[mix <difficulty> drumsN...]"
+	// event in PART DRUMS, or -1. Every measured song uses one N for all difficulties.
+	inline int midi_drum_mix(const midi_file& midi)
+	{
+		for (const midi_track& track : midi.tracks)
+		{
+			if (track.name() != "PART DRUMS")
+			{
+				continue;
+			}
+
+			for (const midi_event& e : track.events)
+			{
+				const std::string_view text = e.status == 0xFF && e.meta_type == 0x01 ? e.text() : std::string_view{};
+
+				if (text.size() >= 13 && text.substr(0, 5) == "[mix " && text[6] == ' ' && text.substr(7, 5) == "drums" && text[12] >= '0' && text[12] <= '4')
+				{
+					return text[12] - '0';
+				}
+			}
+		}
+
+		return -1;
+	}
+
+	// Channels a drum layout gives the drum part: kit only (0); kick, snare, kit with the kick and snare
+	// mono (1), the kick mono (2), or all stereo (3); kick mono and kit (4). 0, 2 and 3 are the counts in
+	// the measured customs' songs.dta; all five match the stems' own channel counts in 278 library songs.
+	inline int drum_mix_channels(int mix)
+	{
+		constexpr int channels[5]{2, 4, 5, 6, 3};
+		return mix >= 0 && mix <= 4 ? channels[mix] : -1;
+	}
 }

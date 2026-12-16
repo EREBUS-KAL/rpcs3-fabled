@@ -143,9 +143,16 @@ byte for byte.
     as Ogg from start to end), and its DTA fixes changed exactly the three values in all 35 entries.
     Negative controls: one altered expected hash is reported as a difference; with the rating fix
     switched off, exactly the 5 unrated songs fail.
-- **Audio**: one MOGG per song, built by an external ffmpeg with libvorbis. Every stem becomes
-  stereo, in Onyx's channel order (drums, bass, guitar, vocals, keys, backing, crowd); a charted part
-  with no stem gets one silent channel, because the game freezes when a part owns no channel
+- **Audio**: one MOGG per song, built by an external ffmpeg with libvorbis. A mono stem stays mono
+  and any other becomes stereo, in Onyx's channel order (drums, bass, guitar, vocals, keys, backing,
+  crowd). This matters for drums: the MIDI's `[mix N drumsX]` event tells the game how many drum
+  channels there are (drums0 = kit 2; drums1 = kick 1, snare 1, kit 2; drums2 = 1+2+2; drums3 =
+  2+2+2; drums4 = kick 1, kit 2). The customs' songs.dta give 2, 5 and 6 channels for drums0, 2 and 3,
+  and in 278 library songs the stems' own channel counts match all five layouts, so the first
+  version, which made every stem stereo, gave 110 songs (drums1, 2 and 4) a drum channel count their
+  MIDI contradicts. A song whose stems still disagree with its layout is logged; a charted drum part
+  with no stems gets as many silent channels as its layout asks for. Any other charted part with no
+  stem gets one silent channel, because the game freezes when a part owns no channel
   (**relayed**, Onyx). Totals of 3 to 8 channels are padded to 9, because ffmpeg's libvorbis
   wrapper reorders those counts into speaker order and would scramble the instruments
   (**unverified**, recalled, not measured).
@@ -212,7 +219,9 @@ custom uses 3-12 KB pages (libogg's default flushes near 4 KB). The game decodes
 local store is 256 KB, so an oversized page is a plausible overflow. **unverified** as the
 mechanism; the size difference itself is measured. `aad75b6bd` passes `-page_duration 20000`
 (median 2.8 KB, max 8.5 KB over the whole song) and moves the cache to `songlayer/v2/` so old MOGGs
-are rebuilt.
+are rebuilt. Since then each built MOGG has a `.recipe` file beside it (inputs, their channel counts,
+sizes and times, the length, the MOGG version); a MOGG whose recipe differs is rebuilt, so adding or
+removing a stem no longer leaves a MOGG that disagrees with songs.dta.
 
 **Pre-flight check**, to run before any further game run: `mogg_preflight.py <customs folder>
 <layer .mogg>...` (kept with the test environment, outside the repo) compares layer MOGGs with the
