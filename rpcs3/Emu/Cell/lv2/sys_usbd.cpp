@@ -4,6 +4,7 @@
 #include "sys_sync.h"
 
 #include <queue>
+#include <thread>
 #include "Emu/System.h"
 #include "Emu/system_config.h"
 #include "Emu/IdManager.h"
@@ -172,6 +173,7 @@ private:
 
 	void send_message(u32 message, u32 tr_id);
 	void perform_scan();
+	void probe_santroller(libusb_device* dev, u64 usb_id);
 
 private:
 	// Counters for device IDs, transfer IDs and pipe IDs
@@ -301,6 +303,11 @@ private:
 
 	libusb_context* ctx = nullptr;
 
+	// Santroller mode-switch probes (see probe_santroller). Only touched by perform_scan, which runs in the
+	// constructor and then on this thread, never concurrently.
+	std::set<u64> santroller_probed;
+	std::vector<std::thread> santroller_probes;
+
 #if SYS_USBD_HOTPLUG_SUPPORTED
 	libusb_hotplug_callback_handle callback_handle {};
 #endif
@@ -351,6 +358,46 @@ static void LIBUSB_CALL log_cb(libusb_context* /*ctx*/, enum libusb_log_level le
 	}
 }
 #endif
+
+// Santroller devices (and the older Ardwiino firmware that shares 1209:2882) are asked to switch into a
+// RPCS3/PS3-compatible mode. Firmware that does not implement the request never answers it, and on Windows the
+// HID backend cannot cancel the pending I/O when the 5 s timeout fires, so libusb_control_transfer blocks for
+// about 20 s per device. Run inline, that held up every boot by 20 s per instrument plugged in, before RSX had
+// even started. The request is fire-and-forget (the result was never checked), so it runs on a worker that holds
+// its own device reference, once per device per session; the destructor joins the workers before libusb_exit.
+void usb_handler_thread::probe_santroller(libusb_device* dev, u64 usb_id)
+{
+	if (!santroller_probed.emplace(usb_id).second)
+	{
+		return;
+	}
+
+	sys_usbd.success("Found device: Santroller");
+
+	libusb_ref_device(dev);
+	santroller_probes.emplace_back([dev]()
+	{
+		// Send the device a specific control transfer so that it jumps to a RPCS3 compatible mode
+		libusb_device_handle* lusb_handle;
+		if (libusb_open(dev, &lusb_handle) == LIBUSB_SUCCESS)
+		{
+#ifdef __linux__
+			libusb_set_auto_detach_kernel_driver(lusb_handle, true);
+			libusb_claim_interface(lusb_handle, 2);
+#endif
+			if (const int res = libusb_control_transfer(lusb_handle, +LIBUSB_ENDPOINT_IN | +LIBUSB_REQUEST_TYPE_CLASS | +LIBUSB_RECIPIENT_INTERFACE, 0x01, 0x03f2, 2, nullptr, 0, 5000); res < 0)
+			{
+				sys_usbd.notice("Santroller mode switch request not answered (%s); the device keeps its current mode", libusb_error_name(res));
+			}
+			libusb_close(lusb_handle);
+		}
+		else
+		{
+			sys_usbd.error("Unable to open Santroller device, make sure Santroller isn't open in the background.");
+		}
+		libusb_unref_device(dev);
+	});
+}
 
 void usb_handler_thread::perform_scan()
 {
@@ -413,22 +460,7 @@ void usb_handler_thread::perform_scan()
 
 		if (desc.idVendor == 0x1209 && (desc.idProduct == 0x2882 || desc.idProduct == 0x2883))
 		{
-			sys_usbd.success("Found device: Santroller");
-			// Send the device a specific control transfer so that it jumps to a RPCS3 compatible mode
-			libusb_device_handle* lusb_handle;
-			if (libusb_open(dev, &lusb_handle) == LIBUSB_SUCCESS)
-			{
-#ifdef __linux__
-				libusb_set_auto_detach_kernel_driver(lusb_handle, true);
-				libusb_claim_interface(lusb_handle, 2);
-#endif
-				libusb_control_transfer(lusb_handle, +LIBUSB_ENDPOINT_IN | +LIBUSB_REQUEST_TYPE_CLASS | +LIBUSB_RECIPIENT_INTERFACE, 0x01, 0x03f2, 2, nullptr, 0, 5000);
-				libusb_close(lusb_handle);
-			}
-			else
-			{
-				sys_usbd.error("Unable to open Santroller device, make sure Santroller isn't open in the background.");
-			}
+			probe_santroller(dev, usb_id);
 		}
 	}
 
@@ -633,6 +665,13 @@ usb_handler_thread::usb_handler_thread()
 
 usb_handler_thread::~usb_handler_thread()
 {
+	// Pending Santroller probes hold libusb device references: let them finish before tearing libusb down
+	for (std::thread& probe : santroller_probes)
+	{
+		if (probe.joinable())
+			probe.join();
+	}
+
 	// Ensures shared_ptr<usb_device> are all cleared before terminating libusb
 	handled_devices.clear();
 	open_pipes.clear();
