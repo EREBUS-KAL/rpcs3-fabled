@@ -203,9 +203,10 @@ byte for byte.
   leaves it out to test that.
 - **songs.dta**: fields follow Onyx's RB3 import: `version 30`, `format 10`, `rating 2` (Unrated is
   locked on PS3, per Onyx), `game_origin ugc_plus`, `song_id` from a hash of the folder path.
-  `hopo_threshold` is song.ini's `hopo_frequency`, else 170: the official exports here set it on
-  192 songs, 22 of them to something other than 170 (250, 90, 95 or 92), which the game would
-  otherwise judge natural HOPOs by. Difficulty ranks come from the `diff_*` keys in `song.ini`; the rank tables are
+  `hopo_threshold` is song.ini's `hopo_frequency` (rescaled to 480ths of a beat), else
+  `eighthnote_hopo` or `hopofreq` worked out as YARG does (see "Clone Hero charts"), else 170: the
+  official exports here set `hopo_frequency` on 192 songs, 22 of them to something other than 170
+  (250, 90, 95 or 92), which the game would otherwise judge natural HOPOs by. Difficulty ranks come from the `diff_*` keys in `song.ini`; the rank tables are
   **unverified** approximations.
 - **Preparing a `notes.mid`** (`prepare_notes_mid`, in this order; a file that needs none of it is
   served byte for byte, as 214 of the 283 here are):
@@ -222,9 +223,16 @@ byte for byte.
      which the signatures do not show), and all 283 rebuilt `EVENTS` have their markers in order
      and in range. Official charts put `[music_start]` a median 3 beats *after* their first gem
      (257 of 281), so the game accepts gems before it. A file with no notes is still skipped.
-  3. **Drum layout**, when the stems fit no split of the MIDI's (see **Audio** above).
-  4. **Venue**, below.
-  5. **Lead-in**, below.
+  3. **Star power on note 103**, when song.ini's `multiplier_note` is 103 (Guitar Hero's layout).
+     YARG (MIT, read for behaviour) then reads star power from 103 in every part and drops the
+     parts' solos; Rock Band reads 103 as a solo and overdrive from 116, so each part's 116 notes go
+     and its 103 notes move to 116 (`VENUE` is left alone: 103 there is a look). Tested by turning
+     all 283 library MIDIs into that layout: each comes back equal to the ordinary preparation of
+     the original apart from its solos, with all 13,046 phrases on 116. None here sets 103, so it
+     is **unverified** on a real one.
+  4. **Drum layout**, when the stems fit no split of the MIDI's (see **Audio** above).
+  5. **Venue**, below.
+  6. **Lead-in**, below (raised when song.ini's `delay` needs room).
 
   With nothing removed, the output equals the inline pipeline it replaced on all 283.
 - **Venue**: a `notes.mid` without a `VENUE` track (all 65 of them here are Rock Band 4 exports)
@@ -346,10 +354,16 @@ so per song.
 
 - **Guitar, bass and keys** (`*Single`, `*DoubleBass`, `*Keyboard`), all under the same rules,
   except that keys get no HOPO markers (Rock Band keys have none):
-  - HOPOs follow Clone Hero's rule as Moonscraper states it: one note within 65/192 of a beat of
-    the previous one, and not the same colours, so a note after a chord counts even when it is
-    in the chord. The forced flag flips it; a tap becomes a HOPO. Every note gets a force marker,
-    so the game's own HOPO rule never decides.
+  - HOPOs follow Clone Hero's rule as Moonscraper and YARG state it: one note at most the
+    threshold after the previous one, and not the same colours, so a note after a chord counts even
+    when it is in the chord. The forced flag flips it; a tap becomes a HOPO. The threshold is
+    song.ini's, as YARG works it out (MIT, read for behaviour: `hopo_frequency`; else half a beat or
+    a third for `eighthnote_hopo` true or false; else `hopofreq`'s 1/24 to 1/4 of a whole note; else
+    a third of a beat; a `.chart` adds resolution/192 to all but `hopo_frequency`), which is 65/192 of
+    a beat by default. Tested against 17 values worked from YARG's expressions; every chart here is
+    at 192 or 480 per beat, where the default equals the converter's earlier rule, and all 36
+    outputs are unchanged. Every note gets a force marker, so the game's own HOPO rule never
+    decides.
   - Open notes become green, and the single notes that climb away from them move up a lane so the
     passage keeps its shape; chords and orange notes stay. Open notes under a chord are dropped.
   - Sustains are trimmed the way Onyx does it for Rock Band, which cannot hold one fret while
@@ -388,8 +402,7 @@ so per song.
   - `BEAT` is generated, and `VENUE` gets the three events every custom opens with.
 - **Not converted**: rhythm, co-op lead and six-fret tracks (Rock Band has no part for them, and
   the log says so), lyrics (a `.chart` gives them no pitch), the chart's `Offset` (YARG ignores it too;
-  song.ini's `delay` is applied, see above), and song.ini's `hopo_frequency` (every converted note carries a force marker, so it would not matter on guitar
-  and bass). No chart in this library has bass or keys: the test copies each chart's guitar
+  song.ini's `delay` is applied, see above). No chart in this library has bass or keys: the test copies each chart's guitar
   sections as bass and keys and checks the tracks come out equal, minus the markers on keys.
 
 **Compared with Onyx** (measured, 2026-12-17). The installed Onyx's own Rock Band 3 build of six of the
