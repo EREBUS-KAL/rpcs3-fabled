@@ -955,6 +955,7 @@ namespace
 			options.audio_seconds = chart_audio_seconds;
 			options.min_lead_in = formats::delay_lead_in(delay_ms);
 			options.legacy_star_power = ini_int(ini, "multiplier_note", 116) == 103; // as YARG reads it (see move_legacy_star_power)
+			options.five_lane = ini.contains("five_lane_drums") ? ini_bool(ini, "five_lane_drums") : -1;
 			formats::prepared_midi prepared = formats::prepare_notes_mid(midi_bytes, summary, options);
 
 			if (!prepared.skip.empty())
