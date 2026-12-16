@@ -1736,6 +1736,28 @@ namespace song_layer::formats
 			return tempos;
 		}
 
+		// Seconds from the start to a tick, given the tempo events sorted by tick (120 BPM before the first)
+		inline double tick_seconds(const std::vector<std::pair<std::uint32_t, std::uint32_t>>& tempos, std::uint32_t division, std::uint32_t target)
+		{
+			double seconds = 0;
+			std::uint32_t tick = 0;
+			std::uint32_t micros = 500000;
+
+			for (const auto& [at, value] : tempos)
+			{
+				if (at >= target)
+				{
+					break;
+				}
+
+				seconds += static_cast<double>(at - tick) * micros / division / 1e6;
+				tick = at;
+				micros = value;
+			}
+
+			return seconds + static_cast<double>(target - tick) * micros / division / 1e6;
+		}
+
 		// The pitches that are notes to play in a Rock Band track (not markers or animations)
 		inline bool is_playable_note(std::string_view track, std::uint8_t pitch)
 		{
@@ -1782,29 +1804,223 @@ namespace song_layer::formats
 			}
 		}
 
-		if (first == UINT32_MAX)
-		{
-			return -1;
-		}
+		return first == UINT32_MAX ? -1 : detail::tick_seconds(detail::midi_tempos(midi), midi.division, first);
+	}
 
-		const auto tempos = detail::midi_tempos(midi);
-		double seconds = 0;
-		std::uint32_t tick = 0;
-		std::uint32_t micros = 500000;
+	// What the layer needs from a notes.mid that it may serve unchanged: each track's name (the first
+	// name event in it, "" for none), the drum layout (as midi_drum_mix) and the first note's time (as
+	// midi_first_note_seconds). Read straight from the bytes, without building the events, under the
+	// same rules as parse_midi, which it fails on exactly when parse_midi does.
+	struct midi_summary
+	{
+		std::vector<std::string> names;
+		int drum_mix = -1;
+		double first_note_seconds = -1;
+	};
 
-		for (const auto& [at, value] : tempos)
+	inline bool summarize_midi(const std::uint8_t* p, std::size_t size, midi_summary& out, std::string* error = nullptr)
+	{
+		const auto fail = [&](const char* why)
 		{
-			if (at >= first)
+			if (error)
 			{
-				break;
+				*error = why;
 			}
 
-			seconds += static_cast<double>(at - tick) * micros / midi.division / 1e6;
-			tick = at;
-			micros = value;
+			return false;
+		};
+
+		const auto be32 = [&](std::size_t at) { return std::uint32_t{p[at]} << 24 | std::uint32_t{p[at + 1]} << 16 | std::uint32_t{p[at + 2]} << 8 | p[at + 3]; };
+
+		if (size < 14 || std::memcmp(p, "MThd", 4) != 0 || be32(4) < 6)
+		{
+			return fail("no MThd header");
 		}
 
-		return seconds + static_cast<double>(first - tick) * micros / midi.division / 1e6;
+		out = {};
+		const std::uint16_t format = static_cast<std::uint16_t>(p[8] << 8 | p[9]);
+		const std::uint16_t division = static_cast<std::uint16_t>(p[12] << 8 | p[13]);
+
+		if (format > 1 || division == 0 || division & 0x8000)
+		{
+			return fail("not a format 0/1 file with ticks per beat");
+		}
+
+		std::vector<std::pair<std::uint32_t, std::uint32_t>> tempos;
+		std::uint32_t first = UINT32_MAX;
+
+		for (std::size_t pos = 8 + std::size_t{be32(4)}; pos + 8 <= size;)
+		{
+			const std::size_t length = be32(pos + 4);
+			const std::size_t body = pos + 8;
+
+			if (body + length > size)
+			{
+				return fail("track runs past the end of the file");
+			}
+
+			pos = body + length;
+
+			if (std::memcmp(p + body - 8, "MTrk", 4) != 0)
+			{
+				continue;
+			}
+
+			const std::size_t end = body + length;
+			std::size_t i = body;
+			std::uint32_t tick = 0;
+			std::uint8_t running = 0;
+			bool named = false;
+			std::string name;
+			int mix = -1;
+			std::array<std::uint32_t, 128> earliest; // first note-on with a velocity, per pitch
+			earliest.fill(UINT32_MAX);
+
+			const auto vlq = [&](std::uint32_t& value)
+			{
+				value = 0;
+
+				for (int n = 0; n < 4; n++)
+				{
+					if (i >= end)
+					{
+						return false;
+					}
+
+					const std::uint8_t b = p[i++];
+					value = value << 7 | (b & 0x7F);
+
+					if (!(b & 0x80))
+					{
+						return true;
+					}
+				}
+
+				return false;
+			};
+
+			while (i < end)
+			{
+				std::uint32_t delta = 0;
+
+				if (!vlq(delta) || i >= end)
+				{
+					return fail("bad delta time");
+				}
+
+				tick += delta;
+				const std::uint8_t b = p[i];
+
+				if (b == 0xFF || b == 0xF0 || b == 0xF7)
+				{
+					i++;
+					std::uint8_t type = 0;
+
+					if (b == 0xFF)
+					{
+						if (i >= end)
+						{
+							return fail("truncated meta event");
+						}
+
+						type = p[i++];
+					}
+
+					std::uint32_t data_length = 0;
+
+					if (!vlq(data_length) || i + data_length > end)
+					{
+						return fail("truncated meta or sysex event");
+					}
+
+					const std::string_view text(reinterpret_cast<const char*>(p + i), data_length);
+					i += data_length;
+
+					if (b != 0xFF)
+					{
+						continue;
+					}
+
+					if (type == 0x03 && !named)
+					{
+						name = text;
+						named = true;
+					}
+					else if (type == 0x51 && data_length == 3)
+					{
+						tempos.emplace_back(tick, std::uint32_t{p[i - 3]} << 16 | std::uint32_t{p[i - 2]} << 8 | p[i - 1]);
+					}
+					else if (type == 0x01 && mix < 0 && text.size() >= 13 && text.substr(0, 5) == "[mix " && text[6] == ' ' && text.substr(7, 5) == "drums" && text[12] >= '0' && text[12] <= '4')
+					{
+						mix = text[12] - '0';
+					}
+					else if (type == 0x2F)
+					{
+						break;
+					}
+
+					continue;
+				}
+
+				if (b & 0x80)
+				{
+					running = b;
+					i++;
+				}
+				else if (!running)
+				{
+					return fail("data byte with no running status");
+				}
+
+				const std::size_t count = (running & 0xF0) == 0xC0 || (running & 0xF0) == 0xD0 ? 1 : 2;
+
+				if (running >= 0xF0 || i + count > end)
+				{
+					return fail("bad channel event");
+				}
+
+				if ((running & 0xF0) == 0x90 && p[i + 1] && (p[i] & 0x7F) == p[i])
+				{
+					earliest[p[i]] = std::min(earliest[p[i]], tick);
+				}
+
+				i += count;
+			}
+
+			for (std::uint32_t pitch = 0; pitch < 128; pitch++)
+			{
+				if (earliest[pitch] < first && detail::is_playable_note(name, static_cast<std::uint8_t>(pitch)))
+				{
+					first = earliest[pitch];
+				}
+			}
+
+			if (out.drum_mix < 0 && name == "PART DRUMS")
+			{
+				out.drum_mix = mix;
+			}
+
+			out.names.push_back(std::move(name));
+		}
+
+		std::stable_sort(tempos.begin(), tempos.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+		out.first_note_seconds = first == UINT32_MAX ? -1 : detail::tick_seconds(tempos, division, first);
+		return true;
+	}
+
+	// The same summary of a MIDI already parsed
+	inline midi_summary summarize_midi(const midi_file& midi)
+	{
+		midi_summary out;
+
+		for (const midi_track& track : midi.tracks)
+		{
+			out.names.emplace_back(track.name());
+		}
+
+		out.drum_mix = midi_drum_mix(midi);
+		out.first_note_seconds = midi_first_note_seconds(midi);
+		return out;
 	}
 
 	// Whole seconds of lead-in that put the first note at least 2.6 s in. This is Onyx's rule for its

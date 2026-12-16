@@ -652,10 +652,14 @@ namespace
 
 		ini = read_song_ini(dir + files.at("song.ini"));
 
-		// The chart as Rock Band MIDI. A notes.chart (used only without a notes.mid) is converted here,
-		// and again below once the stems say which drum layout to name and how long the audio runs.
+		// The chart as Rock Band MIDI. A notes.mid is only summarized (track names, drum layout, first
+		// note) and parsed in full only if it has to change; a notes.chart (used only without a
+		// notes.mid) is converted here, and again below once the stems say which drum layout to name
+		// and how long the audio runs.
 		formats::midi_file midi;
+		formats::midi_summary summary;
 		formats::chart_options chart_options;
+		std::vector<u8> midi_bytes;
 		std::string chart_text;
 		bool midi_changed = false;
 
@@ -663,10 +667,10 @@ namespace
 		{
 			song.midi_path = dir + mid->second;
 			const fs::file file(song.midi_path);
-			const std::vector<u8> data = file ? file.to_vector<u8>() : std::vector<u8>{};
+			midi_bytes = file ? file.to_vector<u8>() : std::vector<u8>{};
 			std::string error;
 
-			if (!formats::parse_midi(data.data(), data.size(), midi, &error))
+			if (!formats::summarize_midi(midi_bytes.data(), midi_bytes.size(), summary, &error))
 			{
 				song_layer_log.notice("Skipped '%s': notes.mid could not be read (%s)", dir, error);
 				return {};
@@ -687,12 +691,13 @@ namespace
 			}
 
 			midi = std::move(converted.midi);
+			summary = formats::summarize_midi(midi);
 			midi_changed = true;
 		}
 
-		for (const formats::midi_track& track : midi.tracks)
+		for (const std::string& name : summary.names)
 		{
-			if (const std::string_view name = track.name(); !name.empty())
+			if (!name.empty())
 			{
 				parts.emplace(name);
 			}
@@ -728,7 +733,7 @@ namespace
 
 			if (inst.dta == "drum")
 			{
-				const int layout = chart_text.empty() ? formats::midi_drum_mix(midi) : chart_options.drum_mix;
+				const int layout = chart_text.empty() ? summary.drum_mix : chart_options.drum_mix;
 
 				if (const int chosen = add_drum_inputs(song, files, dir, used, layout, !chart_text.empty()); chosen >= 0 && chosen != layout)
 				{
@@ -795,20 +800,35 @@ namespace
 			chart_options.audio_seconds = audio_seconds;
 			formats::chart_result converted = formats::chart_to_midi(chart_text, chart_options);
 			midi = std::move(converted.midi);
+			summary.first_note_seconds = formats::midi_first_note_seconds(midi);
 			length = std::max(length, converted.end_seconds);
 			song_layer_log.notice("'%s': notes.chart converted to Rock Band MIDI%s%s", dir, converted.notes.empty() ? "" : ": ", fmt::merge(converted.notes, "; "));
 		}
-		else if (drum_layout >= 0)
+
+		// Rock Band needs time before the first note: whole seconds of silence until it is 2.6 s in
+		const double first_note = summary.first_note_seconds;
+		const u32 lead_in = formats::lead_in_seconds(first_note);
+
+		if (chart_text.empty() && (drum_layout >= 0 || lead_in))
+		{
+			// This notes.mid changes, so now it is parsed in full
+			std::string error;
+
+			if (!formats::parse_midi(midi_bytes.data(), midi_bytes.size(), midi, &error))
+			{
+				song_layer_log.notice("Skipped '%s': notes.mid could not be read (%s)", dir, error);
+				return {};
+			}
+		}
+
+		if (chart_text.empty() && drum_layout >= 0)
 		{
 			formats::set_drum_mix(midi, drum_layout);
 			midi_changed = true;
 			song_layer_log.notice("'%s': the drum stems fit no split of notes.mid's drum layout, so they play as one stereo kit and the MIDI now says drums%d", dir, drum_layout);
 		}
 
-		// Rock Band needs time before the first note: whole seconds of silence until it is 2.6 s in
-		const double first_note = formats::midi_first_note_seconds(midi);
-
-		if (const u32 lead_in = formats::lead_in_seconds(first_note))
+		if (lead_in)
 		{
 			formats::pad_midi_start(midi, lead_in);
 			song.lead_in_ms = lead_in * 1000;
