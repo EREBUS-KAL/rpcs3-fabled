@@ -35,6 +35,27 @@
 extern char** environ;
 #endif
 
+// stb_image's implementation is compiled in stb_image.cpp; stb_dxt's is compiled here, its only user.
+// Their own warnings are silenced the way stb_image.cpp does it (not rpcs3 code).
+#define STB_DXT_IMPLEMENTATION
+#ifdef _MSC_VER
+#pragma warning(push, 0)
+#include <stb_image.h>
+#include <stb_dxt.h>
+#pragma warning(pop)
+#else
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wall"
+#pragma GCC diagnostic ignored "-Wextra"
+#pragma GCC diagnostic ignored "-Wold-style-cast"
+#pragma GCC diagnostic ignored "-Wcast-qual"
+#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#include <stb_image.h>
+#include <stb_dxt.h>
+#pragma GCC diagnostic pop
+#endif
+
 LOG_CHANNEL(song_layer_log, "SongLayer");
 
 namespace
@@ -109,6 +130,8 @@ namespace
 		std::string midi_path;     // notes.mid, served byte for byte unless midi_data is set
 		std::vector<u8> midi_data; // the MIDI served instead: a converted notes.chart, or notes.mid with a lead-in or another drum layout
 		u32 lead_in_ms = 0;        // silence added before the song, in the MIDI and the audio alike
+		std::string art_path;      // a song folder's album.png / album.jpg
+		bool album_art = false;    // gen/<short>_keep.png_ps3 was written for this entry
 		std::vector<audio_input> inputs;
 		std::string dta;
 		std::string sort_key; // lower-case title, for the background encode order
@@ -537,7 +560,7 @@ namespace
 		out += fmt::format("   (vocal_gender %s)\n", fmt::to_lower(ini_str(ini, "vocal_gender", "male")) == "female" ? "female" : "male");
 		out += "   (version 30)\n";
 		out += "   (format 10)\n";
-		out += "   (album_art FALSE)\n";
+		out += fmt::format("   (album_art %s)\n", song.album_art ? "TRUE" : "FALSE");
 		out += fmt::format("   (year_released %d)\n", std::clamp<s64>(ini_int(ini, "year", 2000), 1900, 2100));
 		// Unrated (4) is locked on PS3 (Onyx forces 2 there), so ship "Supervision Recommended"
 		out += "   (rating 2)\n";
@@ -656,6 +679,15 @@ namespace
 		}
 
 		ini = read_song_ini(dir + files.at("song.ini"));
+
+		for (const char* name : {"album.png", "album.jpg", "album.jpeg"})
+		{
+			if (const auto art = files.find(name); art != files.end())
+			{
+				song.art_path = dir + art->second;
+				break;
+			}
+		}
 
 		// The chart as Rock Band MIDI. A notes.mid is only summarized (track names, drum layout, first
 		// note) and parsed in full only if it has to change; a notes.chart (used only without a
@@ -1115,6 +1147,82 @@ namespace
 	}
 
 	// Writes a file from a package to dst unless dst is already there, the same size and newer than the package
+	// A song folder's album.png / album.jpg as the game's png_ps3 (256x256 DXT1, encoded by stb_dxt),
+	// rebuilt when the picture is newer than it. False, writing nothing, if the picture cannot be read.
+	bool write_album_art(const std::string& src, const std::string& dst)
+	{
+		fs::stat_t from{}, to{};
+
+		if (!fs::get_stat(src, from) || from.size > 64 * 1024 * 1024)
+		{
+			song_layer_log.warning("Album art '%s' is missing or over 64 MB; the default cover is shown", src);
+			return false;
+		}
+
+		if (fs::get_stat(dst, to) && to.size == 43720 && to.mtime >= from.mtime)
+		{
+			return true;
+		}
+
+		const fs::file file(src);
+		const std::vector<u8> data = file ? file.to_vector<u8>() : std::vector<u8>{};
+		int width = 0, height = 0, channels = 0;
+		u8* rgb = data.empty() ? nullptr : stbi_load_from_memory(data.data(), ::narrow<int>(data.size()), &width, &height, &channels, 3);
+
+		if (!rgb)
+		{
+			song_layer_log.warning("Could not decode album art '%s' (%s); the default cover is shown", src, data.empty() ? "unreadable" : stbi_failure_reason());
+			return false;
+		}
+
+		const std::vector<u8> art = formats::make_png_ps3(rgb, static_cast<u32>(width), static_cast<u32>(height), [](const u8* pixels, u8* block)
+		{
+			stb_compress_dxt_block(block, pixels, 0, STB_DXT_HIGHQUAL);
+		});
+
+		stbi_image_free(rgb);
+
+		if (art.empty() || !fs::write_file(dst, fs::rewrite, art))
+		{
+			song_layer_log.error("Could not write '%s' (%s)", dst, fs::g_tls_error);
+			return false;
+		}
+
+		return true;
+	}
+
+	// A package's png_xbox album art as png_ps3, rewritten when the package is newer. False if the
+	// package's file cannot be read or has a header no measured custom has.
+	bool extract_art_if_stale(formats::stfs_reader& reader, const formats::stfs_entry& entry, const std::string& dst, s64 package_mtime)
+	{
+		if (fs::stat_t info{}; fs::get_stat(dst, info) && info.size == entry.size && info.mtime >= package_mtime)
+		{
+			return true;
+		}
+
+		std::vector<u8> data;
+
+		if (!reader.read(entry, data))
+		{
+			song_layer_log.error("Could not read '%s' from a package (%s)", entry.path, reader.error());
+			return false;
+		}
+
+		if (!formats::png_xbox_to_ps3(data))
+		{
+			song_layer_log.warning("'%s' is not an image layout seen in customs; the default cover is shown", entry.path);
+			return false;
+		}
+
+		if (!fs::write_file(dst, fs::rewrite, data))
+		{
+			song_layer_log.error("Could not write '%s' (%s)", dst, fs::g_tls_error);
+			return false;
+		}
+
+		return true;
+	}
+
 	bool extract_if_stale(formats::stfs_reader& reader, const formats::stfs_entry& entry, const std::string& dst, s64 package_mtime)
 	{
 		if (fs::stat_t info{}; fs::get_stat(dst, info) && info.size == entry.size && info.mtime >= package_mtime)
@@ -1223,6 +1331,16 @@ namespace
 				continue;
 			}
 
+			// The album art: the Xbox file with every 16-bit word swapped is the PS3 one (relayed, Onyx)
+			const std::string art_dst = dir + "gen/" + folder + "_keep.png_ps3";
+			const formats::stfs_entry* art = reader.find(base + "gen/" + folder + "_keep.png_xbox");
+			const bool has_art = art && extract_art_if_stale(reader, *art, art_dst, package_mtime);
+
+			if (!has_art)
+			{
+				fs::remove_file(art_dst);
+			}
+
 			std::vector<std::string> fixes;
 
 			// Numeric song ids only: the layer's own songs use numbers too (PS3 behaviour with text
@@ -1251,10 +1369,10 @@ namespace
 				return "2";
 			});
 
-			// The album art (png_xbox) is not converted yet: show the default cover
+			// Without usable art the game shows the default cover
 			fixed = formats::edit_dta_values(std::move(fixed), "album_art", [&](std::string_view value) -> std::string
 			{
-				if (value == "FALSE" || value == "0")
+				if (has_art || value == "FALSE" || value == "0")
 				{
 					return {};
 				}
@@ -1834,6 +1952,14 @@ void song_layer::on_boot(const std::string& title_id)
 						continue;
 					}
 				}
+			}
+
+			const std::string art_path = dir + "gen/" + variant.short_name + "_keep.png_ps3";
+			variant.album_art = !variant.art_path.empty() && write_album_art(variant.art_path, art_path);
+
+			if (!variant.album_art)
+			{
+				fs::remove_file(art_path);
 			}
 
 			const std::string milo_path = dir + "gen/" + variant.short_name + ".milo_ps3";

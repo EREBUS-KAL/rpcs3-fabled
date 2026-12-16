@@ -1093,6 +1093,162 @@ namespace song_layer::formats
 		return out;
 	}
 
+	// ---- Album art ----
+	//
+	// A Rock Band image (png_xbox, png_ps3) is a 32-byte header followed by DXT blocks, largest image
+	// first, then its mipmaps. The header, measured on the 35 customs' png_xbox files: u8 version (1),
+	// u8 bits per pixel (4 for DXT1, 8 for DXT5), u32 LE format (8 DXT1, 0x18 DXT5), u8 mipmap count,
+	// u16 LE width, u16 LE height, u16 LE bytes per line, then zeros. The PS3 file has the same header
+	// and the blocks in DDS order, the Xbox one every 16-bit word byte-swapped (relayed from Onyx's
+	// source, not measured: no png_ps3 file is at hand).
+	inline constexpr std::size_t art_header_size = 32;
+
+	// Converts a png_xbox to a png_ps3 in place; false (unchanged) if the header is not one seen in customs
+	inline bool png_xbox_to_ps3(std::vector<std::uint8_t>& data)
+	{
+		if (data.size() < art_header_size + 8 || (data.size() - art_header_size) % 2 || data[0] != 1 ||
+			!((data[1] == 4 && data[2] == 0x08) || (data[1] == 8 && data[2] == 0x18)) || data[3] || data[4] || data[5])
+		{
+			return false;
+		}
+
+		for (std::size_t i = art_header_size; i + 1 < data.size(); i += 2)
+		{
+			std::swap(data[i], data[i + 1]);
+		}
+
+		return true;
+	}
+
+	namespace detail
+	{
+		// Area-averaging resize of an RGB image (3 bytes per pixel) to size x size, for both directions
+		inline std::vector<float> resize_rgb(const std::uint8_t* rgb, std::uint32_t width, std::uint32_t height, std::uint32_t size)
+		{
+			// Each output pixel along an axis covers [i * n / size, (i + 1) * n / size) of the input
+			const auto weights = [size](std::uint32_t n)
+			{
+				std::vector<std::vector<std::pair<std::uint32_t, float>>> w(size);
+
+				for (std::uint32_t i = 0; i < size; i++)
+				{
+					const double a = static_cast<double>(i) * n / size, b = static_cast<double>(i + 1) * n / size;
+
+					for (std::uint32_t j = static_cast<std::uint32_t>(a); j < n && j < b; j++)
+					{
+						const double overlap = std::min<double>(b, j + 1) - std::max<double>(a, j);
+
+						if (overlap > 0)
+						{
+							w[i].emplace_back(j, static_cast<float>(overlap / (b - a)));
+						}
+					}
+				}
+
+				return w;
+			};
+
+			const auto wx = weights(width), wy = weights(height);
+			std::vector<float> rows(static_cast<std::size_t>(height) * size * 3);
+
+			for (std::uint32_t y = 0; y < height; y++)
+			{
+				for (std::uint32_t x = 0; x < size; x++)
+				{
+					for (const auto& [j, w] : wx[x])
+					{
+						for (int c = 0; c < 3; c++)
+						{
+							rows[(static_cast<std::size_t>(y) * size + x) * 3 + c] += w * rgb[(static_cast<std::size_t>(y) * width + j) * 3 + c];
+						}
+					}
+				}
+			}
+
+			std::vector<float> out(static_cast<std::size_t>(size) * size * 3);
+
+			for (std::uint32_t y = 0; y < size; y++)
+			{
+				for (const auto& [j, w] : wy[y])
+				{
+					for (std::uint32_t i = 0; i < size * 3; i++)
+					{
+						out[static_cast<std::size_t>(y) * size * 3 + i] += w * rows[static_cast<std::size_t>(j) * size * 3 + i];
+					}
+				}
+			}
+
+			return out;
+		}
+	}
+
+	// A png_ps3 from an RGB image (3 bytes per pixel, any size): 256x256 DXT1 with mipmaps down to 4x4,
+	// 43,720 bytes, laid out as Onyx writes its PS3 art (relayed) and as two of the customs' png_xbox
+	// files are sized (measured); the header is the customs' DXT1 one byte for byte. encode_block turns 16
+	// RGBA pixels (reading order, 64 bytes) into one 8-byte DXT1 block in DDS order (the layer passes
+	// stb_dxt's encoder).
+	inline std::vector<std::uint8_t> make_png_ps3(const std::uint8_t* rgb, std::uint32_t width, std::uint32_t height, const std::function<void(const std::uint8_t* rgba, std::uint8_t* block)>& encode_block)
+	{
+		constexpr std::uint32_t size = 256;
+		std::vector<std::uint8_t> out{0x01, 0x04, 0x08, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x01, 0x80};
+		out.resize(art_header_size);
+
+		if (!rgb || !width || !height || !encode_block)
+		{
+			return {};
+		}
+
+		std::vector<float> level = detail::resize_rgb(rgb, width, height, size);
+
+		for (std::uint32_t s = size; s >= 4; s /= 2)
+		{
+			for (std::uint32_t by = 0; by < s; by += 4)
+			{
+				for (std::uint32_t bx = 0; bx < s; bx += 4)
+				{
+					std::uint8_t px[64];
+
+					for (std::uint32_t i = 0; i < 16; i++)
+					{
+						for (int c = 0; c < 3; c++)
+						{
+							px[i * 4 + c] = static_cast<std::uint8_t>(std::clamp(std::lround(level[((static_cast<std::size_t>(by) + i / 4) * s + bx + i % 4) * 3 + c]), 0L, 255L));
+						}
+
+						px[i * 4 + 3] = 255;
+					}
+
+					const std::size_t at = out.size();
+					out.resize(at + 8);
+					encode_block(px, out.data() + at);
+				}
+			}
+
+			if (s > 4)
+			{
+				// The next mipmap: each pixel the mean of a 2x2 square
+				const std::uint32_t half = s / 2;
+				std::vector<float> next(static_cast<std::size_t>(half) * half * 3);
+
+				for (std::uint32_t y = 0; y < half; y++)
+				{
+					for (std::uint32_t x = 0; x < half; x++)
+					{
+						for (int c = 0; c < 3; c++)
+						{
+							const auto at = [&](std::uint32_t yy, std::uint32_t xx) { return level[(static_cast<std::size_t>(yy) * s + xx) * 3 + c]; };
+							next[(static_cast<std::size_t>(y) * half + x) * 3 + c] = (at(2 * y, 2 * x) + at(2 * y, 2 * x + 1) + at(2 * y + 1, 2 * x) + at(2 * y + 1, 2 * x + 1)) / 4;
+						}
+					}
+				}
+
+				level = std::move(next);
+			}
+		}
+
+		return out;
+	}
+
 	// ---- Lipsync milo ----
 
 	namespace detail
