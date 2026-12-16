@@ -119,6 +119,9 @@ class spu_runtime
 	// Debug module output location
 	std::string m_cache_path;
 
+	// Compiled SPU object cache folder (empty when off), one per build/CPU/config fingerprint
+	std::string m_obj_cache_path;
+
 public:
 	// Trampoline to spu_recompiler_base::dispatch
 	static const spu_function_t tr_dispatch;
@@ -142,6 +145,11 @@ public:
 	const std::string& get_cache_path() const
 	{
 		return m_cache_path;
+	}
+
+	const std::string& get_obj_cache_path() const
+	{
+		return m_obj_cache_path;
 	}
 
 	// Rebuild ubertrampoline for given identifier (first instruction)

@@ -4226,6 +4226,10 @@ public:
 			print_ir();
 		}
 
+		// Object cache file name prefix: the module name (m_hash) covers the entry point and the instruction
+		// words but not where the program starts, and the same words placed elsewhere compile differently.
+		const std::string obj_cache_prefix = m_spurt->get_obj_cache_path().empty() ? std::string{} : fmt::format("%slb%05x-", m_spurt->get_obj_cache_path(), func.lower_bound);
+
 #if defined(__APPLE__)
 		// Apple Silicon W^X: enter write mode for JIT memory and pair
 		// it with an RAII guard so execute mode is restored on every
@@ -4256,6 +4260,10 @@ public:
 					// Testing only
 					added = m_jit.try_add(std::move(_module), m_spurt->get_cache_path() + "llvm/", llvm_error);
 				}
+				else if (!m_spurt->get_obj_cache_path().empty())
+				{
+					added = m_jit.try_add(std::move(_module), obj_cache_prefix, llvm_error);
+				}
 				else
 				{
 					added = m_jit.try_add(std::move(_module), llvm_error);
@@ -4278,6 +4286,10 @@ public:
 					// Testing only
 					m_jit.add(std::move(_module), m_spurt->get_cache_path() + "llvm/");
 				}
+				else if (!m_spurt->get_obj_cache_path().empty())
+				{
+					m_jit.add(std::move(_module), obj_cache_prefix);
+				}
 				else
 				{
 					m_jit.add(std::move(_module));
@@ -4290,6 +4302,10 @@ public:
 			{
 				// Testing only
 				m_jit.add(std::move(_module), m_spurt->get_cache_path() + "llvm/");
+			}
+			else if (!m_spurt->get_obj_cache_path().empty())
+			{
+				m_jit.add(std::move(_module), obj_cache_prefix);
 			}
 			else
 			{
@@ -4727,12 +4743,26 @@ public:
 		std::string llvm_log;
 		raw_string_ostream out(llvm_log);
 
-		fmt::append(llvm_log, "LLVM IR (interpreter):\n");
-		out << *_module; // print IR
-		out << "\n\n";
+		// Printing the interpreter's IR costs a boot-time pass over a large module: only for debugging or a failure
+		const auto print_interpreter_ir = [&]()
+		{
+			fmt::append(llvm_log, "LLVM IR (interpreter):\n");
+			out << *_module; // print IR
+			out << "\n\n";
+		};
+
+		if (g_cfg.core.spu_debug)
+		{
+			print_interpreter_ir();
+		}
 
 		if (verifyModule(*_module, &out))
 		{
+			if (!g_cfg.core.spu_debug)
+			{
+				print_interpreter_ir();
+			}
+
 			out.flush();
 			spu_log.error("LLVM: Verification failed:\n%s", llvm_log);
 
@@ -4748,6 +4778,10 @@ public:
 		{
 			// Testing only
 			m_jit.add(std::move(_module), m_spurt->get_cache_path() + "llvm/");
+		}
+		else if (!m_spurt->get_obj_cache_path().empty())
+		{
+			m_jit.add(std::move(_module), m_spurt->get_obj_cache_path());
 		}
 		else
 		{

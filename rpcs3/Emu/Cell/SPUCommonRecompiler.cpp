@@ -9,6 +9,8 @@
 #include "Emu/IdManager.h"
 #include "Emu/localized_string.h"
 #include "Crypto/sha1.h"
+#include "Emu/Cell/lv2/sys_time.h"
+#include "rpcs3_version.h"
 #include "Utilities/StrUtil.h"
 #include "Utilities/JIT.h"
 #include "util/init_mutex.hpp"
@@ -21,6 +23,7 @@
 #include "SPUInterpreter.h"
 #include "SPUDisAsm.h"
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <optional>
 #include <unordered_set>
@@ -836,6 +839,8 @@ void spu_cache::initialize(bool build_existing_cache)
 {
 	jit_write_guard jit_guard;
 
+	const auto build_start = std::chrono::steady_clock::now();
+
 	spu_runtime::g_interpreter = spu_runtime::g_gateway;
 
 	if (g_cfg.core.spu_decoder == spu_decoder_type::_static || g_cfg.core.spu_decoder == spu_decoder_type::dynamic)
@@ -1311,7 +1316,7 @@ void spu_cache::initialize(bool build_existing_cache)
 
 	if ((g_cfg.core.spu_decoder == spu_decoder_type::asmjit || g_cfg.core.spu_decoder == spu_decoder_type::llvm) && !func_list.empty())
 	{
-		spu_log.success("SPU Runtime: Built %u functions.", func_list.size());
+		spu_log.success("SPU Runtime: Built %u functions in %u ms.", func_list.size(), static_cast<u32>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - build_start).count()));
 	}
 
 	// Initialize global cache instance
@@ -1378,6 +1383,39 @@ spu_runtime::spu_runtime()
 		fs::write_file(m_cache_path + "spu.log", fs::rewrite);
 		fs::write_file(m_cache_path + "spu-ir.log", fs::rewrite);
 	}
+#ifdef LLVM_AVAILABLE
+	else if (g_cfg.core.spu_llvm_object_cache && g_cfg.core.spu_decoder == spu_decoder_type::llvm)
+	{
+		// Compiled objects are found again by module name (the SPU program's hash), so the folder must change
+		// whenever anything else that shapes the generated code does: the build, the host CPU, the settings
+		// codegen reads, and the host address of g_timebase_offs, which the code holds as a constant.
+		std::string key = rpcs3::get_verbose_version();
+		fmt::append(key, "\n%s\n%s\n", jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()), utils::get_cpu_brand());
+		key += g_cfg.core.to_string();
+		key += g_cfg.savestate.to_string();
+		fmt::append(key, "\nstrict=%s\ntimebase=%#x\n", g_cfg.video.strict_rendering_mode.to_string(), reinterpret_cast<u64>(&g_timebase_offs));
+
+		sha1_context ctx;
+		u8 output[20];
+		sha1_starts(&ctx);
+		sha1_update(&ctx, reinterpret_cast<const u8*>(key.data()), key.size());
+		sha1_finish(&ctx, output);
+
+		u64 id = 0;
+		std::memcpy(&id, output, sizeof(id));
+		const std::string dir = fmt::format("%sspu-obj-%s/", m_cache_path, fmt::base57(id));
+
+		if (fs::create_path(dir))
+		{
+			m_obj_cache_path = dir;
+			spu_log.notice("SPU LLVM object cache: %s", dir);
+		}
+		else
+		{
+			spu_log.error("SPU LLVM object cache: could not create %s (%s)", dir, fs::g_tls_error);
+		}
+	}
+#endif
 }
 
 spu_item* spu_runtime::add_empty(spu_program&& data)
