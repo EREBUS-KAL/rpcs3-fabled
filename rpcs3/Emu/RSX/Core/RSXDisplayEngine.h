@@ -3,6 +3,7 @@
 #include <util/types.hpp>
 #include <util/atomic.hpp>
 #include <deque>
+#include <vector>
 
 #include "Emu/RSX/Common/bitfield.hpp"
 #include "Emu/RSX/gcm_enums.h"
@@ -70,7 +71,13 @@ namespace rsx
 		// Savestates: pause after this many flips once loaded
 		u32 m_pause_after_x_flips = 0;
 
+		// rpcs3-fabled: "Log frame pacing". Host time between presented guest frames, summarised every 5 s
+		u64 m_pacing_last_us = 0;
+		u64 m_pacing_window_start_us = 0;
+		std::vector<u32> m_pacing_intervals_us;
+
 		void handle_emu_flip(u32 buffer);
+		void track_frame_pacing(u64 now_us);
 
 	public:
 		void init(thread* pump, display_output* output);

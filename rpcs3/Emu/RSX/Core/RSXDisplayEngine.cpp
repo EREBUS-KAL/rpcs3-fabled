@@ -277,6 +277,11 @@ namespace rsx
 
 		last_host_flip_timestamp = get_system_time();
 
+		if (presented && info.emu_flip && g_cfg.video.log_frame_pacing)
+		{
+			track_frame_pacing(last_host_flip_timestamp);
+		}
+
 		if (presented)
 		{
 			renderer->post_present();
@@ -287,6 +292,53 @@ namespace rsx
 		{
 			m_pump->request_renderer_update();
 		}
+	}
+
+	// rpcs3-fabled: the window title shows frames per second, which hides judder inside a second.
+	// This logs the spread of present-to-present intervals instead. "Late" is relative to the median
+	// interval, so it means the same on a 48 Hz panel and a 60 Hz TV.
+	void display_engine::track_frame_pacing(u64 now_us)
+	{
+		const u64 last_us = std::exchange(m_pacing_last_us, now_us);
+
+		// A gap of over a second is a load or a pause, not a frame: start a new window
+		if (!last_us || now_us - last_us > 1'000'000)
+		{
+			m_pacing_intervals_us.clear();
+			m_pacing_window_start_us = now_us;
+			return;
+		}
+
+		m_pacing_intervals_us.push_back(static_cast<u32>(now_us - last_us));
+
+		const u64 window_us = now_us - m_pacing_window_start_us;
+
+		if (window_us < 5'000'000)
+		{
+			return;
+		}
+
+		auto& v = m_pacing_intervals_us;
+		std::sort(v.begin(), v.end());
+
+		const usz n = v.size();
+		const u32 median = v[n / 2];
+		u64 sum = 0;
+		usz late = 0;      // over 1.5x the median: a frame held at least one extra refresh
+		usz very_late = 0; // over 2.5x the median
+
+		for (const u32 x : v)
+		{
+			sum += x;
+			late += x * 2 > median * 3;
+			very_late += x * 2 > median * 5;
+		}
+
+		perf_log.notice("Frame pacing: %u frames in %.2f s (%.2f fps) | interval mean %.2f ms, p50 %.2f, p99 %.2f, max %.2f | late (>1.5x p50) %u, very late (>2.5x p50) %u",
+			n, window_us / 1e6, n * 1e6 / window_us, sum / 1000. / n, median / 1000., v[std::min(n - 1, n * 99 / 100)] / 1000., v[n - 1] / 1000., late, very_late);
+
+		v.clear();
+		m_pacing_window_start_us = now_us;
 	}
 
 	void display_engine::post_vblank_event(u64 post_event_time)
