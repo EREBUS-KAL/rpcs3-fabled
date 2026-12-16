@@ -17,6 +17,7 @@
 #include <iterator>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -2440,7 +2441,27 @@ namespace song_layer::formats
 		int drum_mix = -1;
 		double first_note_seconds = -1;
 		bool drums_lane5 = false; // PART DRUMS has a note on lane 5 (65, 77, 89 or 101): 5-lane drums
+		bool missing_difficulty = false; // PART GUITAR, BASS, KEYS or DRUMS has notes on some difficulties, not all
 	};
+
+	// Whether a part has notes on some of its four difficulties but not all, from which of its pitches
+	// have a note-on with a velocity
+	inline bool part_misses_difficulty(std::string_view name, const std::array<bool, 128>& played)
+	{
+		if (name != "PART GUITAR" && name != "PART BASS" && name != "PART KEYS" && name != "PART DRUMS")
+		{
+			return false;
+		}
+
+		int count = 0;
+
+		for (const int base : {60, 72, 84, 96})
+		{
+			count += played[base] || played[base + 1] || played[base + 2] || played[base + 3] || played[base + 4];
+		}
+
+		return count > 0 && count < 4;
+	}
 
 	inline bool summarize_midi(const std::uint8_t* p, std::size_t size, midi_summary& out, std::string* error = nullptr)
 	{
@@ -2633,6 +2654,17 @@ namespace song_layer::formats
 				}
 			}
 
+			{
+				std::array<bool, 128> played{};
+
+				for (std::size_t pitch = 0; pitch < 128; pitch++)
+				{
+					played[pitch] = earliest[pitch] != UINT32_MAX;
+				}
+
+				out.missing_difficulty |= part_misses_difficulty(name, played);
+			}
+
 			out.names.push_back(std::move(name));
 		}
 
@@ -2657,16 +2689,18 @@ namespace song_layer::formats
 
 		for (const midi_track& track : midi.tracks)
 		{
-			if (track.name() == "PART DRUMS")
+			std::array<bool, 128> played{};
+
+			for (const midi_event& e : track.events)
 			{
-				for (const midi_event& e : track.events)
+				if ((e.status & 0xF0) == 0x90 && e.data.size() == 2 && e.data[1] && e.data[0] < 128)
 				{
-					if ((e.status & 0xF0) == 0x90 && e.data.size() == 2 && e.data[1] && (e.data[0] == 65 || e.data[0] == 77 || e.data[0] == 89 || e.data[0] == 101))
-					{
-						out.drums_lane5 = true;
-					}
+					played[e.data[0]] = true;
 				}
 			}
+
+			out.drums_lane5 |= track.name() == "PART DRUMS" && (played[65] || played[77] || played[89] || played[101]);
+			out.missing_difficulty |= part_misses_difficulty(track.name(), played);
 		}
 
 		return out;
@@ -3345,7 +3379,10 @@ namespace song_layer::formats
 		std::uint32_t min_lead_in = 0;   // raises the lead-in when a positive song.ini delay needs room (delay_lead_in)
 		bool legacy_star_power = false;  // song.ini's multiplier_note is 103 (move_legacy_star_power)
 		int five_lane = -1;              // song.ini's five_lane_drums: 1 or 0, or -1 when it is not set and lane 5 decides
+		std::uint32_t hopo_threshold = 170; // songs.dta's, in 480ths of a beat: reads the HOPOs of a part being reduced
 	};
+
+	inline std::vector<std::string> fill_missing_difficulties(midi_file& midi, std::uint32_t hopo_threshold);
 
 	inline prepared_midi prepare_notes_mid(const std::vector<std::uint8_t>& bytes, const midi_summary& summary, const prepare_options& options)
 	{
@@ -3362,7 +3399,8 @@ namespace song_layer::formats
 		// As YARG decides it (SongEntry.IniBase.cs: song.ini's five_lane_drums when set, else a note on lane 5)
 		const bool five_lane = options.five_lane > 0 || (options.five_lane < 0 && summary.drums_lane5);
 
-		if (summary.division == 480 && !structure_missing && drum_layout < 0 && !venue_missing && !out.lead_in && !options.legacy_star_power && !five_lane)
+		if (summary.division == 480 && !structure_missing && drum_layout < 0 && !venue_missing && !out.lead_in && !options.legacy_star_power && !five_lane &&
+			!summary.missing_difficulty)
 		{
 			return out;
 		}
@@ -3410,6 +3448,14 @@ namespace song_layer::formats
 			{
 				out.log.push_back("PART DRUMS is 5-lane, mapped to Rock Band's pro drums as YARG plays it (orange to the green cymbal, " + std::to_string(mapped.moved) +
 					" beside a green to the blue one); " + std::to_string(mapped.dropped) + " green(s) dropped, " + std::to_string(mapped.conflicts) + " tick(s) where a tom marker overrules a cymbal");
+			}
+		}
+
+		if (summary.missing_difficulty)
+		{
+			for (const std::string& line : fill_missing_difficulties(midi, options.hopo_threshold))
+			{
+				out.log.push_back(line);
 			}
 		}
 
@@ -4169,6 +4215,293 @@ namespace song_layer::formats
 
 			return {opens, shifted};
 		}
+	}
+
+	// A part whose notes.mid lacks a difficulty (Clone Hero charts are often Expert only; one library song
+	// is) gets it as the chart converter makes one: from the nearest difficulty it has, harder first at
+	// equal distance, reduced by the measured rules (see "Reduced difficulties") when that one is harder
+	// and copied when it is easier. Guitar and bass HOPOs on the source are read as Rock Band reads them:
+	// a force marker (base + 5 HOPO, base + 6 strum) over the note, else one note within the song's
+	// hopo_threshold of the previous and not the same frets. Each guitar or bass note made gets a force
+	// marker of its own, as on the chart path, so the game's rule never decides for it; keys have none.
+	// Drum gems keep their place, so the file's tom markers still say tom or cymbal for them. Leftover
+	// markers on an empty difficulty go. Returns one log line per part filled.
+	inline std::vector<std::string> fill_missing_difficulties(midi_file& midi, std::uint32_t hopo_threshold)
+	{
+		static constexpr std::uint8_t bases[4]{96, 84, 72, 60}; // Expert first, as the reductions count
+		static constexpr std::string_view names[4]{"Expert", "Hard", "Medium", "Easy"};
+		std::vector<std::string> log;
+
+		for (midi_track& track : midi.tracks)
+		{
+			const std::string_view name = track.name();
+			const bool drums = name == "PART DRUMS";
+			const bool keys = name == "PART KEYS";
+
+			if (!drums && !keys && name != "PART GUITAR" && name != "PART BASS")
+			{
+				continue;
+			}
+
+			struct hit
+			{
+				bool lane[5]{};
+				std::uint32_t length[5]{};
+			};
+
+			std::map<std::uint32_t, hit> hits[4];
+			std::vector<std::pair<std::uint32_t, std::uint32_t>> forced[4][2]; // per difficulty: HOPO, strum spans
+			std::map<std::uint8_t, std::vector<std::uint32_t>> open;
+
+			const auto take = [&](std::uint8_t pitch, std::uint32_t at, std::uint32_t end)
+			{
+				for (int d = 0; d < 4; d++)
+				{
+					if (pitch >= bases[d] && pitch <= bases[d] + 4)
+					{
+						hit& h = hits[d][at];
+						h.lane[pitch - bases[d]] = true;
+						h.length[pitch - bases[d]] = std::max(h.length[pitch - bases[d]], end - at);
+					}
+					else if (!drums && (pitch == bases[d] + 5 || pitch == bases[d] + 6))
+					{
+						forced[d][pitch - bases[d] - 5].emplace_back(at, end);
+					}
+				}
+			};
+
+			for (const midi_event& e : track.events)
+			{
+				const int hi = e.status & 0xF0;
+
+				if ((hi != 0x80 && hi != 0x90) || e.data.size() != 2)
+				{
+					continue;
+				}
+
+				if (hi == 0x90 && e.data[1])
+				{
+					open[e.data[0]].push_back(e.tick);
+				}
+				else if (auto& q = open[e.data[0]]; !q.empty())
+				{
+					take(e.data[0], q.front(), e.tick);
+					q.erase(q.begin());
+				}
+			}
+
+			for (const auto& [pitch, q] : open)
+			{
+				for (const std::uint32_t at : q)
+				{
+					take(pitch, at, at);
+				}
+			}
+
+			bool has[4]{};
+			int count = 0;
+
+			for (int d = 0; d < 4; d++)
+			{
+				has[d] = !hits[d].empty();
+				count += has[d];
+			}
+
+			if (count == 0 || count == 4)
+			{
+				continue;
+			}
+
+			std::map<std::uint8_t, std::map<std::uint32_t, std::uint32_t>> made; // pitch -> tick -> length
+			std::vector<std::string> filled;
+			std::set<std::uint8_t> cleared;
+
+			const auto covered = [](const std::vector<std::pair<std::uint32_t, std::uint32_t>>& spans, std::uint32_t at)
+			{
+				return std::any_of(spans.begin(), spans.end(), [&](const auto& s) { return s.first <= at && at < std::max(s.second, s.first + 1); });
+			};
+
+			for (int d = 0; d < 4; d++)
+			{
+				if (has[d])
+				{
+					continue;
+				}
+
+				int from = -1;
+
+				for (int step = 1; step < 4 && from < 0; step++)
+				{
+					for (const int candidate : {d - step, d + step})
+					{
+						if (from < 0 && candidate >= 0 && candidate < 4 && has[candidate])
+						{
+							from = candidate;
+						}
+					}
+				}
+
+				filled.push_back(std::string(names[d]) + (from < d ? " reduced from " : " copied from ") + std::string(names[from]));
+
+				for (int p = bases[d]; p <= bases[d] + (drums ? 4 : 6); p++)
+				{
+					cleared.insert(static_cast<std::uint8_t>(p));
+				}
+
+				if (drums)
+				{
+					std::vector<detail::drum_instant> instants;
+
+					for (const auto& [at, h] : hits[from])
+					{
+						detail::drum_instant x;
+						x.at = at;
+
+						for (int l = 0; l < 5; l++)
+						{
+							x.lane[l] = h.lane[l];
+						}
+
+						instants.push_back(x);
+					}
+
+					if (from < d)
+					{
+						instants = detail::reduce_drums(instants, d);
+					}
+
+					for (const detail::drum_instant& x : instants)
+					{
+						for (int l = 0; l < 5; l++)
+						{
+							if (x.lane[l])
+							{
+								made[static_cast<std::uint8_t>(bases[d] + l)][x.at] = std::max<std::uint32_t>(1, hits[from][x.at].length[l]);
+							}
+						}
+					}
+
+					continue;
+				}
+
+				std::vector<detail::guitar_instant> instants;
+				std::uint8_t previous = 0;
+				std::uint32_t previous_at = 0;
+
+				for (auto it = hits[from].begin(); it != hits[from].end(); ++it)
+				{
+					const auto& [at, h] = *it;
+					detail::guitar_instant g;
+					std::uint8_t colours = 0;
+
+					for (int f = 0; f < 5; f++)
+					{
+						if (h.lane[f])
+						{
+							colours |= static_cast<std::uint8_t>(1 << f);
+							g.frets.push_back(f);
+							g.length = std::max(g.length, h.length[f]);
+						}
+					}
+
+					g.hopo = it != hits[from].begin() && g.frets.size() == 1 && at - previous_at <= hopo_threshold && colours != previous;
+
+					if (covered(forced[from][0], at))
+					{
+						g.hopo = true;
+					}
+					else if (covered(forced[from][1], at))
+					{
+						g.hopo = false;
+					}
+
+					g.at = at;
+					g.next = std::next(it) != hits[from].end() ? std::next(it)->first : at + 60;
+					previous = colours;
+					previous_at = at;
+					instants.push_back(std::move(g));
+				}
+
+				if (from < d)
+				{
+					instants = detail::reduce_five_fret(instants, d);
+				}
+
+				for (const detail::guitar_instant& g : instants)
+				{
+					for (const int f : g.frets)
+					{
+						made[static_cast<std::uint8_t>(bases[d] + f)][g.at] = std::max<std::uint32_t>(1, g.length);
+					}
+
+					if (!keys)
+					{
+						made[static_cast<std::uint8_t>(bases[d] + (g.hopo ? 5 : 6))][g.at] = std::clamp<std::uint32_t>(g.next - g.at, 1, 60);
+					}
+				}
+			}
+
+			// Out with what was on the empty difficulties (markers with no notes), in with the notes made,
+			// each ending before the next on its pitch; sorted by tick alone, so the rest keeps its order
+			std::vector<midi_event> kept;
+			midi_event end_of_track;
+			bool has_end = false;
+
+			for (midi_event& e : track.events)
+			{
+				const int hi = e.status & 0xF0;
+
+				if (e.status == 0xFF && e.meta_type == 0x2F)
+				{
+					end_of_track = std::move(e);
+					has_end = true;
+				}
+				else if (!((hi == 0x80 || hi == 0x90) && e.data.size() == 2 && cleared.contains(e.data[0])))
+				{
+					kept.push_back(std::move(e));
+				}
+			}
+
+			for (const auto& [pitch, list] : made)
+			{
+				for (auto it = list.begin(); it != list.end(); ++it)
+				{
+					const auto next = std::next(it);
+					const std::uint32_t length = std::max<std::uint32_t>(1, next == list.end() ? it->second : std::min(it->second, next->first - it->first));
+					midi_event on;
+					on.tick = it->first;
+					on.status = 0x90;
+					on.data = {pitch, 100};
+					midi_event off = on;
+					off.tick = it->first + length;
+					off.status = 0x80;
+					off.data[1] = 0;
+					kept.push_back(std::move(on));
+					kept.push_back(std::move(off));
+				}
+			}
+
+			const bool named = !kept.empty() && kept.front().status == 0xFF && kept.front().meta_type == 0x03 && kept.front().tick == 0;
+			std::stable_sort(kept.begin() + (named ? 1 : 0), kept.end(), [](const midi_event& x, const midi_event& y) { return x.tick < y.tick; });
+
+			if (has_end)
+			{
+				end_of_track.tick = std::max(end_of_track.tick, kept.empty() ? 0u : kept.back().tick);
+				kept.push_back(std::move(end_of_track));
+			}
+
+			track.events = std::move(kept);
+			std::string list;
+
+			for (const std::string& f : filled)
+			{
+				list += (list.empty() ? "" : ", ") + f;
+			}
+
+			log.push_back(std::string(name) + " had no notes on some difficulties: " + list);
+		}
+
+		return log;
 	}
 
 	// Converts a .chart to a Rock Band MIDI at 480 ticks per beat: TEMPO TRACK, PART GUITAR, PART BASS and

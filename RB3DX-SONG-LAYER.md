@@ -267,14 +267,27 @@ byte for byte.
      hold it: the 172 with a green tom come back note for note (804,527 drum notes, no conflicts,
      other tracks byte-identical), the 111 without are left alone, and 4 hand cases pass. None here
      is 5-lane, so it is **unverified** on a real one.
-  5. **Drum layout**, when the stems fit no split of the MIDI's (see **Audio** above).
-  6. **Venue**, below.
-  7. **Lead-in**, below (raised when song.ini's `delay` needs room).
+  5. **Missing difficulties.** A guitar, bass, keys or drums part with notes on some difficulties
+     and not others gets the rest as the chart converter makes them: from the nearest difficulty it
+     has (harder first), reduced by the measured rules in "Clone Hero charts" when that one is
+     harder, copied when it is easier. Guitar and bass HOPOs are read off the source as Rock Band
+     reads them (a force marker over the note, else the song's HOPO threshold), and each note made
+     gets a force marker of its own; drum gems keep their ticks, so the file's tom markers still
+     apply. One library song (a RhythmVerse custom) is Expert only on all three of its parts; what
+     Rock Band 3 does with such a part is **unverified**, and this makes the question moot. Tested
+     by removing Hard, Medium and Easy from every official part that has all four (768 parts in 256
+     files): each comes back exactly as the reductions make it from the official Expert, with one
+     force marker per guitar or bass note and every other event of the file unchanged; that song
+     comes back with four difficulties and its Expert as it was.
+  6. **Drum layout**, when the stems fit no split of the MIDI's (see **Audio** above).
+  7. **Venue**, below.
+  8. **Lead-in**, below (raised when song.ini's `delay` needs room).
 
-  With nothing removed, the output equals the inline pipeline it replaced on all 283. All of it at
-  once (a copy of each library MIDI at 960 ticks, without `BEAT`, `EVENTS` or `VENUE`, star power
-  on 103, a 1.5 s delay) serves all 283 with every playable note of the original within 3 ms of
-  its place plus the lead-in (2,789,246 notes), star power back on 116 and the structure whole.
+  With nothing removed, the output equals the inline pipeline it replaced on all 283 (with step 5
+  added to that pipeline for the one song it changes). All of it at once (a copy of each library
+  MIDI at 960 ticks, without `BEAT`, `EVENTS` or `VENUE`, star power on 103, a 1.5 s delay) serves
+  all 283 with every playable note of the original, missing difficulties filled, within 3 ms of its
+  place plus the lead-in (2,793,410 notes), star power back on 116 and the structure whole.
 - **Venue**: a `notes.mid` without a `VENUE` track (all 65 of them here are Rock Band 4 exports)
   gets the three events every measured custom opens with, at `[music_start]`. Magma adds a venue
   to a song without one and Onyx always writes one (**relayed**); whether the game needs it is
