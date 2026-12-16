@@ -365,6 +365,9 @@ static void LIBUSB_CALL log_cb(libusb_context* /*ctx*/, enum libusb_log_level le
 // about 20 s per device. Run inline, that held up every boot by 20 s per instrument plugged in, before RSX had
 // even started. The request is fire-and-forget (the result was never checked), so it runs on a worker that holds
 // its own device reference, once per device per session; the destructor joins the workers before libusb_exit.
+// The whole request is opt-in (Input/Output: Santroller mode switch, off by default in this fork): an Ardwiino
+// guitar in XInput mode was measured going from 1000 input reports a second to none, for good, within a second of
+// RPCS3 reaching it here. With the option off RPCS3 never opens these devices, and they are used through XInput.
 void usb_handler_thread::probe_santroller(libusb_device* dev, u64 usb_id)
 {
 	if (!santroller_probed.emplace(usb_id).second)
@@ -374,20 +377,37 @@ void usb_handler_thread::probe_santroller(libusb_device* dev, u64 usb_id)
 
 	sys_usbd.success("Found device: Santroller");
 
+	libusb_device_descriptor desc{};
+	const u8 product_index = libusb_get_device_descriptor(dev, &desc) == LIBUSB_SUCCESS ? desc.iProduct : 0;
+
 	libusb_ref_device(dev);
-	santroller_probes.emplace_back([dev]()
+	santroller_probes.emplace_back([dev, product_index]()
 	{
 		// Send the device a specific control transfer so that it jumps to a RPCS3 compatible mode
 		libusb_device_handle* lusb_handle;
 		if (libusb_open(dev, &lusb_handle) == LIBUSB_SUCCESS)
 		{
-#ifdef __linux__
-			libusb_set_auto_detach_kernel_driver(lusb_handle, true);
-			libusb_claim_interface(lusb_handle, 2);
-#endif
-			if (const int res = libusb_control_transfer(lusb_handle, +LIBUSB_ENDPOINT_IN | +LIBUSB_REQUEST_TYPE_CLASS | +LIBUSB_RECIPIENT_INTERFACE, 0x01, 0x03f2, 2, nullptr, 0, 5000); res < 0)
+			// Ardwiino, the older firmware that shares 1209:2882, has its configuration interface at interface 2 and
+			// stops sending input once this probe reaches it, until it is unplugged (measured; whether the open or the
+			// request does it was not separated). Second guard for when the option is on: skip the request for it.
+			unsigned char product[128]{};
+			const int len = product_index ? libusb_get_string_descriptor_ascii(lusb_handle, product_index, product, sizeof(product) - 1) : 0;
+			const std::string name(reinterpret_cast<const char*>(product), len > 0 ? static_cast<usz>(len) : 0);
+
+			if (name.find("Ardwiino") != std::string::npos)
 			{
-				sys_usbd.notice("Santroller mode switch request not answered (%s); the device keeps its current mode", libusb_error_name(res));
+				sys_usbd.notice("Santroller-ID device reports itself as '%s': not sending the mode switch request (Ardwiino firmware stops responding to it)", name);
+			}
+			else
+			{
+#ifdef __linux__
+				libusb_set_auto_detach_kernel_driver(lusb_handle, true);
+				libusb_claim_interface(lusb_handle, 2);
+#endif
+				if (const int res = libusb_control_transfer(lusb_handle, +LIBUSB_ENDPOINT_IN | +LIBUSB_REQUEST_TYPE_CLASS | +LIBUSB_RECIPIENT_INTERFACE, 0x01, 0x03f2, 2, nullptr, 0, 5000); res < 0)
+				{
+					sys_usbd.notice("Santroller mode switch request not answered (%s); the device keeps its current mode", libusb_error_name(res));
+				}
 			}
 			libusb_close(lusb_handle);
 		}
@@ -460,7 +480,14 @@ void usb_handler_thread::perform_scan()
 
 		if (desc.idVendor == 0x1209 && (desc.idProduct == 0x2882 || desc.idProduct == 0x2883))
 		{
-			probe_santroller(dev, usb_id);
+			if (g_cfg.io.santroller_mode_switch)
+			{
+				probe_santroller(dev, usb_id);
+			}
+			else if (santroller_probed.emplace(usb_id).second)
+			{
+				sys_usbd.notice("Found a Santroller-ID device (%04x:%04x): not asking it to switch modes (Input/Output: Santroller mode switch is off)", desc.idVendor, desc.idProduct);
+			}
 		}
 	}
 
