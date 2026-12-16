@@ -3,6 +3,7 @@
 // Song layer file formats with no emulator dependencies, so they can be tested on their own:
 // - reading files out of an Xbox 360 STFS package (the CON / LIVE files Rock Band customs ship in)
 // - splitting and editing Rock Band DTA text
+// - building MOGGs: the seek map, 0x0B counter-mode encryption (the AES block function is passed in)
 
 #include <algorithm>
 #include <array>
@@ -12,6 +13,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace song_layer::formats
@@ -509,5 +511,581 @@ namespace song_layer::formats
 		}
 
 		return entry;
+	}
+
+	// ---- MOGG (Rock Band's multichannel Ogg Vorbis container) ----
+
+	// One seek-table entry per 20000 samples, at 0x8000-byte steps through the Ogg data
+	constexpr std::uint32_t mogg_chunk_size = 20000;
+	constexpr std::uint32_t mogg_seek_increment = 0x8000;
+
+	// Version 0x0B MOGG: AES-128 in counter mode over the Ogg data, with this public key (Onyx,
+	// onyx-moggcrypt/cbits/keys.h ctrKey0B)
+	constexpr std::array<std::uint8_t, 16> mogg_0b_key{0x37, 0xB2, 0xE2, 0xB9, 0x1C, 0x74, 0xFA, 0x9E, 0x38, 0x81, 0x08, 0xEA, 0x36, 0x23, 0xDB, 0xE4};
+
+	inline std::uint32_t get_le32(const std::uint8_t* p)
+	{
+		return p[0] | (p[1] << 8) | (p[2] << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+	}
+
+	inline std::uint64_t get_le64(const std::uint8_t* p)
+	{
+		return get_le32(p) | (static_cast<std::uint64_t>(get_le32(p + 4)) << 32);
+	}
+
+	inline void put_le32(std::uint8_t* p, std::uint32_t v)
+	{
+		for (int i = 0; i < 4; i++)
+		{
+			p[i] = static_cast<std::uint8_t>(v >> (8 * i));
+		}
+	}
+
+	inline void put_le64(std::uint8_t* p, std::uint64_t v)
+	{
+		put_le32(p, static_cast<std::uint32_t>(v));
+		put_le32(p + 4, static_cast<std::uint32_t>(v >> 32));
+	}
+
+	// Ogg page checksum: CRC-32 with polynomial 0x04C11DB7, MSB first, no reflection, initial value 0,
+	// over the page with its checksum field zeroed (RFC 3533)
+	inline std::uint32_t ogg_crc(std::uint32_t crc, const std::uint8_t* data, std::size_t size)
+	{
+		static const std::array<std::uint32_t, 256> table = []
+		{
+			std::array<std::uint32_t, 256> t{};
+
+			for (std::uint32_t i = 0; i < 256; i++)
+			{
+				std::uint32_t r = i << 24;
+
+				for (int k = 0; k < 8; k++)
+				{
+					r = (r & 0x80000000u) ? (r << 1) ^ 0x04C11DB7u : (r << 1);
+				}
+
+				t[i] = r;
+			}
+
+			return t;
+		}();
+
+		for (std::size_t i = 0; i < size; i++)
+		{
+			crc = (crc << 8) ^ table[((crc >> 24) ^ data[i]) & 0xFF];
+		}
+
+		return crc;
+	}
+
+	inline std::uint32_t ogg_page_crc(const std::uint8_t* page, std::size_t size)
+	{
+		std::uint8_t header[27];
+		std::memcpy(header, page, 27);
+		std::memset(header + 22, 0, 4);
+		return ogg_crc(ogg_crc(0, header, 27), page + 27, size - 27);
+	}
+
+	struct ogg_page_ref
+	{
+		std::size_t offset = 0;        // in the Ogg data
+		std::size_t size = 0;          // header and body
+		std::int64_t granule = -1;     // as stored
+		std::int64_t last_packet = -1; // the last packet that ends on this page, -1 if none does
+	};
+
+	// The pages and packets of a single Vorbis stream. Each audio packet's block size comes from its mode
+	// (setup header) and the two block sizes (identification header); a decoder outputs (previous block +
+	// this block) / 4 samples per packet after the first. end_sample[k] is the number of samples a
+	// decoder has output once it has decoded packet k, counting from the start of the stream.
+	struct vorbis_layout
+	{
+		std::vector<ogg_page_ref> pages;
+		std::vector<std::uint32_t> block_size; // per packet; 0 for the three header packets
+		std::vector<std::uint64_t> end_sample; // per packet; 0 for the header packets
+		std::uint32_t channels = 0;
+		std::uint32_t sample_rate = 0;
+		std::string error;
+	};
+
+	namespace detail
+	{
+		// The block flag of each mode, read from the end of the setup header: the mode table is its last
+		// section, and each mode is 41 bits (block flag, 16-bit window type 0, 16-bit transform type 0,
+		// 8-bit mapping), preceded by a 6-bit count. The same backwards search as ffmpeg's vorbis_parser.
+		inline std::vector<bool> vorbis_mode_block_flags(const std::vector<std::uint8_t>& setup)
+		{
+			std::size_t last = setup.size();
+
+			while (last > 0 && setup[last - 1] == 0)
+			{
+				last--;
+			}
+
+			if (last == 0)
+			{
+				return {};
+			}
+
+			int top = 7;
+
+			while (!((setup[last - 1] >> top) & 1))
+			{
+				top--;
+			}
+
+			const std::int64_t framing = static_cast<std::int64_t>(last - 1) * 8 + top;
+
+			const auto bit = [&](std::int64_t i) -> std::uint32_t
+			{
+				return (setup[static_cast<std::size_t>(i >> 3)] >> (i & 7)) & 1;
+			};
+
+			const auto field = [&](std::int64_t i, int n) -> std::uint32_t
+			{
+				std::uint32_t v = 0;
+
+				for (int k = 0; k < n; k++)
+				{
+					v |= bit(i + k) << k;
+				}
+
+				return v;
+			};
+
+			std::int64_t modes = 0;
+
+			for (std::int64_t n = 1; n <= 64; n++)
+			{
+				const std::int64_t start = framing - 41 * n;
+
+				if (start - 6 < 7 * 8 || field(start + 1, 16) != 0 || field(start + 17, 16) != 0)
+				{
+					break;
+				}
+
+				if (field(start - 6, 6) + 1 == n)
+				{
+					modes = n;
+				}
+			}
+
+			std::vector<bool> flags;
+
+			for (std::int64_t k = modes; k > 0; k--)
+			{
+				flags.push_back(bit(framing - 41 * k) != 0);
+			}
+
+			return flags;
+		}
+	}
+
+	inline vorbis_layout parse_vorbis(const std::vector<std::uint8_t>& ogg)
+	{
+		vorbis_layout out;
+		std::vector<std::uint8_t> packet; // whole for the header packets; only the first byte after them
+		std::size_t packet_size = 0;
+		bool in_packet = false;
+		std::uint32_t serial = 0;
+		std::uint32_t block_sizes[2]{};
+		std::vector<bool> block_flags;
+		std::uint32_t mode_bits = 0;
+		std::uint64_t position = 0;
+		std::size_t pos = 0;
+
+		const auto fail = [&](std::string why)
+		{
+			out.error = std::move(why) + " (at byte " + std::to_string(pos) + ")";
+			return std::move(out);
+		};
+
+		while (pos < ogg.size())
+		{
+			if (pos + 27 > ogg.size() || std::memcmp(ogg.data() + pos, "OggS", 4) != 0 || ogg[pos + 4] != 0)
+			{
+				return fail("not an Ogg page");
+			}
+
+			const std::uint8_t flags = ogg[pos + 5];
+			const std::uint8_t segments = ogg[pos + 26];
+
+			if (pos + 27 + segments > ogg.size())
+			{
+				return fail("truncated page");
+			}
+
+			std::size_t body = 0;
+
+			for (std::uint32_t i = 0; i < segments; i++)
+			{
+				body += ogg[pos + 27 + i];
+			}
+
+			const std::size_t page_size = 27 + segments + body;
+
+			if (pos + page_size > ogg.size())
+			{
+				return fail("truncated page");
+			}
+
+			if (ogg_page_crc(ogg.data() + pos, page_size) != get_le32(ogg.data() + pos + 22))
+			{
+				return fail("page checksum mismatch");
+			}
+
+			if (out.pages.empty())
+			{
+				serial = get_le32(ogg.data() + pos + 14);
+			}
+			else if (get_le32(ogg.data() + pos + 14) != serial)
+			{
+				return fail("more than one logical stream");
+			}
+
+			if (((flags & 1) != 0) != in_packet)
+			{
+				return fail("packet continuation mismatch");
+			}
+
+			ogg_page_ref page;
+			page.offset = pos;
+			page.size = page_size;
+			page.granule = static_cast<std::int64_t>(get_le64(ogg.data() + pos + 6));
+
+			std::size_t data = pos + 27 + segments;
+
+			for (std::uint32_t i = 0; i < segments; i++)
+			{
+				const std::uint8_t lace = ogg[pos + 27 + i];
+				const std::size_t index = out.block_size.size();
+
+				if (index < 3)
+				{
+					packet.insert(packet.end(), ogg.begin() + data, ogg.begin() + data + lace);
+				}
+				else if (packet.empty() && lace)
+				{
+					packet.push_back(ogg[data]);
+				}
+
+				packet_size += lace;
+				data += lace;
+				in_packet = true;
+
+				if (lace == 255)
+				{
+					continue;
+				}
+
+				// A packet ends here
+				if (index == 0)
+				{
+					if (packet.size() < 30 || packet[0] != 1 || std::memcmp(packet.data() + 1, "vorbis", 6) != 0)
+					{
+						return fail("no Vorbis identification header");
+					}
+
+					out.channels = packet[11];
+					out.sample_rate = get_le32(packet.data() + 12);
+					block_sizes[0] = 1u << (packet[28] & 0xF);
+					block_sizes[1] = 1u << (packet[28] >> 4);
+
+					if (block_sizes[0] < 64 || block_sizes[0] > block_sizes[1] || block_sizes[1] > 8192)
+					{
+						return fail("bad Vorbis block sizes");
+					}
+				}
+				else if (index == 1)
+				{
+					if (packet.size() < 7 || packet[0] != 3 || std::memcmp(packet.data() + 1, "vorbis", 6) != 0)
+					{
+						return fail("no Vorbis comment header");
+					}
+				}
+				else if (index == 2)
+				{
+					if (packet.size() < 7 || packet[0] != 5 || std::memcmp(packet.data() + 1, "vorbis", 6) != 0)
+					{
+						return fail("no Vorbis setup header");
+					}
+
+					block_flags = detail::vorbis_mode_block_flags(packet);
+
+					if (block_flags.empty())
+					{
+						return fail("Vorbis mode table not found");
+					}
+
+					while ((std::size_t{1} << mode_bits) < block_flags.size())
+					{
+						mode_bits++;
+					}
+				}
+
+				std::uint32_t size = 0;
+
+				if (index >= 3)
+				{
+					if (packet_size == 0 || (packet[0] & 1) != 0)
+					{
+						return fail("not a Vorbis audio packet");
+					}
+
+					const std::uint32_t mode = (packet[0] >> 1) & ((1u << mode_bits) - 1);
+
+					if (mode >= block_flags.size())
+					{
+						return fail("Vorbis packet with an unknown mode");
+					}
+
+					size = block_sizes[block_flags[mode] ? 1 : 0];
+
+					if (index > 3)
+					{
+						position += out.block_size.back() / 4 + size / 4;
+					}
+				}
+
+				out.block_size.push_back(size);
+				out.end_sample.push_back(position);
+				page.last_packet = static_cast<std::int64_t>(index);
+				packet.clear();
+				packet_size = 0;
+				in_packet = false;
+			}
+
+			out.pages.push_back(page);
+			pos += page_size;
+		}
+
+		if (out.block_size.size() < 4)
+		{
+			return fail("no Vorbis audio");
+		}
+
+		return out;
+	}
+
+	// Sets each page's granule position to the exact sample count at the end of the last packet that ends
+	// on it, counted from the block sizes, and rewrites its checksum. Real customs' encoders write these
+	// exact values; ffmpeg's Ogg muxer writes approximations (measured: up to 448 samples off on 69 of 742
+	// pages). The last page keeps its own value: it marks where the audio ends. Returns the pages changed.
+	inline std::size_t fix_vorbis_granules(std::vector<std::uint8_t>& ogg, vorbis_layout& layout)
+	{
+		std::size_t changed = 0;
+
+		for (std::size_t i = 0; i + 1 < layout.pages.size(); i++)
+		{
+			ogg_page_ref& page = layout.pages[i];
+
+			if (page.last_packet < 3)
+			{
+				continue;
+			}
+
+			const std::int64_t exact = static_cast<std::int64_t>(layout.end_sample[static_cast<std::size_t>(page.last_packet)]);
+
+			if (page.granule == exact)
+			{
+				continue;
+			}
+
+			std::uint8_t* p = ogg.data() + page.offset;
+			put_le64(p + 6, static_cast<std::uint64_t>(exact));
+			put_le32(p + 22, ogg_page_crc(p, page.size));
+			page.granule = exact;
+			changed++;
+		}
+
+		return changed;
+	}
+
+	// The seek map: map version 0x10, chunk size, entry count, then one (byte offset into the Ogg data,
+	// sample) pair per 20000 samples. Matches the maps in real customs (25 packages, 12492 of 12492
+	// entries): seek points every 0x8000 bytes while a whole 0x8000 remain; each point's sample is the
+	// first one a decoder can output when it starts there, which is the granule of the page holding the
+	// point plus the overlap of its last packet with the next one (what libvorbisfile reports after a raw
+	// seek); each entry is the last point at or before the entry's sample. Entry count: ceil(samples /
+	// 20000), as some of those packages have (others stop earlier).
+	inline std::vector<std::uint8_t> make_mogg_map(const std::vector<std::uint8_t>& ogg, const vorbis_layout& layout)
+	{
+		if (layout.pages.empty())
+		{
+			return {};
+		}
+
+		const std::int64_t last_granule = layout.pages.back().granule;
+		const std::uint64_t total = last_granule > 0 ? static_cast<std::uint64_t>(last_granule) : layout.end_sample.back();
+		const std::uint64_t slots = std::max<std::uint64_t>(1, (total + mogg_chunk_size - 1) / mogg_chunk_size);
+
+		std::vector<std::pair<std::uint64_t, std::uint64_t>> seek_points{{0, 0}};
+		std::size_t pi = 0;
+		std::int64_t holder = -1; // the last page before the point that ends a packet
+
+		for (std::uint64_t b = mogg_seek_increment; b + mogg_seek_increment <= ogg.size(); b += mogg_seek_increment)
+		{
+			while (pi < layout.pages.size() && layout.pages[pi].offset < b)
+			{
+				if (layout.pages[pi].last_packet >= 0)
+				{
+					holder = static_cast<std::int64_t>(pi);
+				}
+
+				pi++;
+			}
+
+			if (pi == layout.pages.size())
+			{
+				break;
+			}
+
+			std::uint64_t sample = 0;
+
+			if (holder >= 0)
+			{
+				const ogg_page_ref& page = layout.pages[static_cast<std::size_t>(holder)];
+				const std::size_t a = static_cast<std::size_t>(page.last_packet);
+
+				if (a >= 3 && page.granule >= 0)
+				{
+					sample = static_cast<std::uint64_t>(page.granule);
+
+					if (a + 1 < layout.block_size.size())
+					{
+						sample += layout.block_size[a] / 4 + layout.block_size[a + 1] / 4;
+					}
+				}
+			}
+
+			seek_points.emplace_back(b, sample);
+		}
+
+		std::vector<std::uint8_t> map(12 + slots * 8);
+		put_le32(map.data(), 0x10);
+		put_le32(map.data() + 4, mogg_chunk_size);
+		put_le32(map.data() + 8, static_cast<std::uint32_t>(slots));
+
+		std::size_t si = 0;
+		std::pair<std::uint64_t, std::uint64_t> best = seek_points.front();
+
+		for (std::uint64_t i = 0; i < slots; i++)
+		{
+			while (si < seek_points.size() && seek_points[si].second <= i * mogg_chunk_size)
+			{
+				best = seek_points[si++];
+			}
+
+			put_le32(map.data() + 12 + i * 8, static_cast<std::uint32_t>(best.first));
+			put_le32(map.data() + 16 + i * 8, static_cast<std::uint32_t>(best.second));
+		}
+
+		return map;
+	}
+
+	// Counter mode as Onyx's VorbisEncrypter.cpp does it: the counter is the IV as two little-endian
+	// u64 words, plus (position in the Ogg data / 16) added to the low word, with a carry into the high
+	// word. data[from..] is the Ogg data. encrypt_block(in16, out16) is AES-128 encryption with
+	// mogg_0b_key. The same call encrypts and decrypts.
+	template <typename EncryptBlock>
+	void mogg_ctr_crypt(std::vector<std::uint8_t>& data, std::size_t from, const std::array<std::uint8_t, 16>& iv, EncryptBlock&& encrypt_block)
+	{
+		const std::uint64_t iv_lo = get_le64(iv.data());
+		const std::uint64_t iv_hi = get_le64(iv.data() + 8);
+		const std::size_t size = data.size() - from;
+
+		for (std::size_t block = 0; block * 16 < size; block++)
+		{
+			const std::uint64_t lo = iv_lo + block;
+			const std::uint64_t hi = iv_hi + (lo < iv_lo ? 1 : 0);
+
+			std::array<std::uint8_t, 16> counter{};
+			put_le64(counter.data(), lo);
+			put_le64(counter.data() + 8, hi);
+
+			std::array<std::uint8_t, 16> keystream{};
+			encrypt_block(counter.data(), keystream.data());
+
+			for (std::size_t i = 0; i < 16 && block * 16 + i < size; i++)
+			{
+				data[from + block * 16 + i] ^= keystream[i];
+			}
+		}
+	}
+
+	// [version][ogg offset][map][(0x0B: 16-byte IV)][Ogg data, encrypted for 0x0B], with the Ogg page
+	// granules made exact first. Empty, with the reason in *error, if the data is not one Vorbis stream.
+	template <typename EncryptBlock>
+	std::vector<std::uint8_t> wrap_mogg(std::vector<std::uint8_t> ogg, bool encrypt, const std::array<std::uint8_t, 16>& iv, EncryptBlock&& encrypt_block,
+		std::string* error = nullptr, std::size_t* granules_fixed = nullptr)
+	{
+		vorbis_layout layout = parse_vorbis(ogg);
+
+		if (!layout.error.empty())
+		{
+			if (error)
+			{
+				*error = layout.error;
+			}
+
+			return {};
+		}
+
+		const std::size_t fixed = fix_vorbis_granules(ogg, layout);
+
+		if (granules_fixed)
+		{
+			*granules_fixed = fixed;
+		}
+
+		const std::vector<std::uint8_t> map = make_mogg_map(ogg, layout);
+
+		const std::size_t header_size = 8 + map.size() + (encrypt ? 16 : 0);
+		std::vector<std::uint8_t> out(header_size);
+		put_le32(out.data(), encrypt ? 0x0B : 0x0A);
+		put_le32(out.data() + 4, static_cast<std::uint32_t>(header_size));
+		std::memcpy(out.data() + 8, map.data(), map.size());
+
+		if (encrypt)
+		{
+			std::memcpy(out.data() + 8 + map.size(), iv.data(), iv.size());
+			mogg_ctr_crypt(ogg, 0, iv, encrypt_block);
+		}
+
+		out.insert(out.end(), ogg.begin(), ogg.end());
+		return out;
+	}
+
+	// A package's MOGG for the PS3: 0x0B stays as it is; 0x0A is encrypted as 0x0B (Onyx: PS3 RB3
+	// cannot play 0x0A) unless keep_0a, keeping the package's own seek map. Empty if malformed.
+	template <typename EncryptBlock>
+	std::vector<std::uint8_t> package_mogg_for_ps3(std::vector<std::uint8_t> mogg, bool keep_0a, const std::array<std::uint8_t, 16>& iv, EncryptBlock&& encrypt_block)
+	{
+		if (mogg.size() < 8)
+		{
+			return {};
+		}
+
+		const std::uint32_t version = get_le32(mogg.data());
+		const std::uint32_t ogg_offset = get_le32(mogg.data() + 4);
+
+		if ((version != 0x0A && version != 0x0B) || ogg_offset < 8 || ogg_offset > mogg.size())
+		{
+			return {};
+		}
+
+		if (version == 0x0B || keep_0a)
+		{
+			return mogg;
+		}
+
+		std::vector<std::uint8_t> out(ogg_offset + iv.size());
+		put_le32(out.data(), 0x0B);
+		put_le32(out.data() + 4, static_cast<std::uint32_t>(ogg_offset + iv.size()));
+		std::memcpy(out.data() + 8, mogg.data() + 8, ogg_offset - 8);
+		std::memcpy(out.data() + ogg_offset, iv.data(), iv.size());
+		out.insert(out.end(), mogg.begin() + ogg_offset, mogg.end());
+		mogg_ctr_crypt(out, ogg_offset + iv.size(), iv, encrypt_block);
+		return out;
 	}
 }

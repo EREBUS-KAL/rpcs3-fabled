@@ -149,6 +149,9 @@ byte for byte.
   (**relayed**, Onyx). Totals of 3 to 8 channels are padded to 9, because ffmpeg's libvorbis
   wrapper reorders those counts into speaker order and would scramble the instruments
   (**unverified**, recalled, not measured).
+  The layer then rewrites ffmpeg's Ogg before wrapping it, so that it matches the customs (see
+  "Second offline comparison" below): each page's granule position is set to the exact sample count
+  and its checksum rewritten, and the seek map follows the customs' rule.
   RPCS3's bundled ffmpeg cannot do this: its native Vorbis encoder "only supports 2 channels"
   (**measured**), and it has no libvorbis (**measured**: encoders in the shipped `avcodec-61.dll` are
   vorbis, opus, aac, flac, mpeg4, pcm, h264_mf).
@@ -204,6 +207,34 @@ customs on disk. On the crashed MOGG it reports `page 58365 bytes > 12332` and e
 remuxed one, "within the customs range", exit 0; with no customs to compare against it refuses a
 verdict (exit 2).
 
+**Second offline comparison** (2026-12-17), of the parts the page-size check did not cover. The
+MOGG code now lives in `song_layer_formats.h` and is tested outside the emulator against the same 25
+customs, with RPCS3's own `Crypto/aes.cpp`:
+
+- *Granule positions.* In every custom, every page's granule equals the sample count worked out from
+  the Vorbis block sizes (45,580 pages), except each song's last page, which marks the end trim.
+  ffmpeg's muxer writes approximate values instead: 68 of 744 pages wrong by 64-448 samples in a 5:24
+  song. The layer now sets them exactly. On ffmpeg's file the decoded audio is bit-identical before
+  and after (PCM md5), every rewritten checksum passes both the layer's table CRC and an independent
+  bitwise one, and ffmpeg's decoder reports per-frame sample counts equal to the block-size count on
+  all 37,542 frames. On the customs the rewrite changes nothing.
+- *Seek map.* The old map gave each 0x8000 step the granule of the page holding it. The customs give
+  the first sample a decoder can output when it starts there: that granule plus the overlap of the
+  page's last packet with the next one (what libvorbisfile reports after a raw seek), and they stop
+  adding steps once less than 0x8000 bytes remain. The old rule matched 141 of their 12,492 entries;
+  the new one matches all 12,492, and three of the 25 maps byte for byte (the others end their entry
+  count earlier, which differs between the tools that made them). If the game seeks by the map, the
+  old one would have put the audio 128-1024 samples (3-23 ms) off after each seek. **unverified** in
+  the game.
+- *Checks.* Parsing verifies every page checksum. Negative controls: one flipped byte per MOGG makes
+  all 25 fail to parse; with the granule rewrite skipped, ffmpeg's files report 68 and 1,177 pages off
+  the count.
+- Left as is: ffmpeg's own demuxer prints "non monotonically increasing dts" warnings on the layer's
+  Ogg and not on the customs', before and after the rewrite alike. Its packet durations disagree with
+  its own decoder at 1,910 short-after-long block switches, so the warnings come from ffmpeg's
+  timestamp guess, not from the data (**measured** as above; why ffmpeg guesses differently on
+  ffmpeg-encoded files is not known).
+
 ## Open risks
 
 1. **0x0A or 0x0B.** Not reached: the run crashed on the 0x0B entry before the 0x0A one was tried.
@@ -234,6 +265,7 @@ The proof is still: a layer song playing, with a log excerpt showing the MOGG an
 ## Prior art
 
 `ogg-as-mogg-shim` (3 commits, not merged) presents a plain `.ogg` as an unencrypted MOGG by
-wrapping the file in `sys_fs` and synthesizing the header on the fly. The layer keeps its seek-table
-algorithm (one entry per 20000 samples on 0x8000-byte steps) but writes a real cached file instead
-of a live wrapper, mixes stems, encrypts as 0x0B by default, and builds the DTA and the pack.
+wrapping the file in `sys_fs` and synthesizing the header on the fly. The layer started from its
+seek-table algorithm (one entry per 20000 samples on 0x8000-byte steps) and has since changed the
+sample of each step to the customs' rule (above). It writes a real cached file instead of a live
+wrapper, mixes stems, encrypts as 0x0B by default, and builds the DTA and the pack.

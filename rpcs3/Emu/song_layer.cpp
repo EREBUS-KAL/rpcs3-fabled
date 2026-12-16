@@ -52,17 +52,6 @@ namespace
 	// sys_fs_opendir on .../USRDIR/gen/songs, gen/songs_upgrades and gen/licenses)
 	constexpr std::array<std::string_view, 2> supported_titles{"BLUS30463", "BLES00986"};
 
-	// MOGG seek table: one entry per 20000 samples, pointing at the last 0x8000-aligned byte
-	// position whose preceding page is decodable (the makemogg algorithm; same as the fork's
-	// ogg-as-mogg-shim branch)
-	constexpr u32 mogg_chunk_size = 20000;
-	constexpr u32 mogg_seek_increment = 0x8000;
-
-	// Version 0x0B MOGG: AES-128 in counter mode over the Ogg data, with this public key (Onyx,
-	// onyx-moggcrypt/cbits/keys.h ctrKey0B). Used only to ENCRYPT audio the layer itself encoded
-	// from the user's stems, because Onyx says PS3 RB3 can't play unencrypted (0x0A) moggs.
-	constexpr std::array<u8, 16> mogg_0b_key{0x37, 0xB2, 0xE2, 0xB9, 0x1C, 0x74, 0xFA, 0x9E, 0x38, 0x81, 0x08, 0xEA, 0x36, 0x23, 0xDB, 0xE4};
-
 	enum class mogg_mode
 	{
 		v0a,  // unencrypted
@@ -871,108 +860,6 @@ namespace
 #endif
 	}
 
-	struct ogg_page_desc
-	{
-		u64 offset;
-		s64 granule;
-	};
-
-	std::vector<u8> make_mogg_map(const std::vector<u8>& ogg)
-	{
-		// Walk the Ogg pages
-		std::vector<ogg_page_desc> pages;
-		u64 pos = 0;
-
-		while (pos + 27 <= ogg.size())
-		{
-			if (std::memcmp(ogg.data() + pos, "OggS", 4) != 0)
-			{
-				return {};
-			}
-
-			const u8 segments = ogg[pos + 26];
-
-			if (pos + 27 + segments > ogg.size())
-			{
-				return {};
-			}
-
-			u64 body = 0;
-
-			for (u32 i = 0; i < segments; i++)
-			{
-				body += ogg[pos + 27 + i];
-			}
-
-			pages.push_back({pos, read_from_ptr<le_t<s64>>(ogg, pos + 6)});
-			pos += 27 + segments + body;
-		}
-
-		if (pos != ogg.size() || pages.empty())
-		{
-			return {};
-		}
-
-		u64 total = 0;
-
-		for (usz i = pages.size(); i-- > 0;)
-		{
-			if (pages[i].granule >= 0)
-			{
-				total = static_cast<u64>(pages[i].granule);
-				break;
-			}
-		}
-
-		const u64 slots = std::max<u64>(1, (total + mogg_chunk_size - 1) / mogg_chunk_size);
-
-		std::vector<std::pair<u64, u64>> seek_points;
-		usz pi = 0;
-		u64 last_granule = 0;
-
-		for (u64 b = 0; b < ogg.size(); b += mogg_seek_increment)
-		{
-			while (pi < pages.size() && pages[pi].offset < b)
-			{
-				if (pages[pi].granule >= 0)
-				{
-					last_granule = std::min<u64>(static_cast<u64>(pages[pi].granule), total);
-				}
-
-				pi++;
-			}
-
-			if (pi == pages.size())
-			{
-				break;
-			}
-
-			seek_points.emplace_back(b, last_granule);
-		}
-
-		// map_version, chunk_size, entry count, then (byte offset into the Ogg data, sample) pairs
-		std::vector<u8> map(12 + slots * 8);
-		write_to_ptr<le_t<u32>>(map, 0, u32{0x10});
-		write_to_ptr<le_t<u32>>(map, 4, mogg_chunk_size);
-		write_to_ptr<le_t<u32>>(map, 8, static_cast<u32>(slots));
-
-		usz si = 0;
-		std::pair<u64, u64> best = seek_points.front();
-
-		for (u64 i = 0; i < slots; i++)
-		{
-			while (si < seek_points.size() && seek_points[si].second <= i * mogg_chunk_size)
-			{
-				best = seek_points[si++];
-			}
-
-			write_to_ptr<le_t<u32>>(map, 12 + i * 8, static_cast<u32>(best.first));
-			write_to_ptr<le_t<u32>>(map, 16 + i * 8, static_cast<u32>(best.second));
-		}
-
-		return map;
-	}
-
 	std::array<u8, 16> make_mogg_iv(u32 seed)
 	{
 		std::array<u8, 16> iv{};
@@ -985,95 +872,21 @@ namespace
 		return iv;
 	}
 
-	// Counter mode as Onyx's VorbisEncrypter.cpp does it: the counter is the IV as two little-endian
-	// u64 words, plus (position in the Ogg data / 16) added to the low word. data[from..] is the Ogg data.
-	void mogg_ctr_crypt(std::vector<u8>& data, usz from, const std::array<u8, 16>& iv)
+	// RPCS3's AES-128 with the 0x0B key, as the block function the MOGG code in song_layer_formats.h takes
+	struct mogg_aes
 	{
-		aes_context aes{};
-		aes_setkey_enc(&aes, mogg_0b_key.data(), 128);
+		aes_context ctx{};
 
-		const u64 iv_lo = read_from_ptr<le_t<u64>>(iv, 0);
-		const u64 iv_hi = read_from_ptr<le_t<u64>>(iv, 8);
-		const usz size = data.size() - from;
-
-		for (usz block = 0; block * 16 < size; block++)
+		mogg_aes()
 		{
-			const u64 lo = iv_lo + block;
-			const u64 hi = iv_hi + (lo < iv_lo ? 1 : 0);
-
-			std::array<u8, 16> counter{};
-			write_to_ptr<le_t<u64>>(counter, 0, lo);
-			write_to_ptr<le_t<u64>>(counter, 8, hi);
-
-			std::array<u8, 16> keystream{};
-			aes_crypt_ecb(&aes, AES_ENCRYPT, counter.data(), keystream.data());
-
-			for (usz i = 0; i < 16 && block * 16 + i < size; i++)
-			{
-				data[from + block * 16 + i] ^= keystream[i];
-			}
-		}
-	}
-
-	// [version][ogg offset][map][(0x0B: 16-byte IV)][Ogg data, encrypted for 0x0B]
-	std::vector<u8> wrap_mogg(std::vector<u8> ogg, bool encrypt, u32 iv_seed)
-	{
-		const std::vector<u8> map = make_mogg_map(ogg);
-
-		if (map.empty())
-		{
-			return {};
+			aes_setkey_enc(&ctx, formats::mogg_0b_key.data(), 128);
 		}
 
-		const usz header_size = 8 + map.size() + (encrypt ? 16 : 0);
-		std::vector<u8> out(header_size);
-		write_to_ptr<le_t<u32>>(out, 0, encrypt ? u32{0x0B} : u32{0x0A});
-		write_to_ptr<le_t<u32>>(out, 4, static_cast<u32>(header_size));
-		std::memcpy(out.data() + 8, map.data(), map.size());
-
-		if (encrypt)
+		void operator()(const u8* in, u8* out)
 		{
-			const std::array<u8, 16> iv = make_mogg_iv(iv_seed);
-			std::memcpy(out.data() + 8 + map.size(), iv.data(), iv.size());
-			mogg_ctr_crypt(ogg, 0, iv);
+			aes_crypt_ecb(&ctx, AES_ENCRYPT, in, out);
 		}
-
-		out.insert(out.end(), ogg.begin(), ogg.end());
-		return out;
-	}
-
-	// A package's MOGG for the PS3: 0x0B stays as it is; 0x0A is encrypted as 0x0B (Onyx: PS3 RB3
-	// cannot play 0x0A) unless keep_0a, keeping the package's own seek map. Empty if malformed.
-	std::vector<u8> package_mogg_for_ps3(std::vector<u8> mogg, bool keep_0a, u32 iv_seed)
-	{
-		if (mogg.size() < 8)
-		{
-			return {};
-		}
-
-		const u32 version = read_from_ptr<le_t<u32>>(mogg, 0);
-		const u32 ogg_offset = read_from_ptr<le_t<u32>>(mogg, 4);
-
-		if ((version != 0x0A && version != 0x0B) || ogg_offset < 8 || ogg_offset > mogg.size())
-		{
-			return {};
-		}
-
-		if (version == 0x0B || keep_0a)
-		{
-			return mogg;
-		}
-
-		const std::array<u8, 16> iv = make_mogg_iv(iv_seed);
-		std::vector<u8> out(ogg_offset + iv.size());
-		write_to_ptr<le_t<u32>>(out, 0, u32{0x0B});
-		write_to_ptr<le_t<u32>>(out, 4, static_cast<u32>(ogg_offset + iv.size()));
-		std::memcpy(out.data() + 8, mogg.data() + 8, ogg_offset - 8);
-		std::memcpy(out.data() + ogg_offset, iv.data(), iv.size());
-		out.insert(out.end(), mogg.begin() + ogg_offset, mogg.end());
-		mogg_ctr_crypt(out, ogg_offset + iv.size(), iv);
-		return out;
-	}
+	};
 
 	bool open_package(fs::file& file, formats::stfs_reader& reader, const std::string& path)
 	{
@@ -1270,7 +1083,8 @@ namespace
 			return false;
 		}
 
-		mogg = package_mogg_for_ps3(std::move(mogg), song.mogg_0a, fnv1a(song.short_name));
+		mogg_aes aes;
+		mogg = formats::package_mogg_for_ps3(std::move(mogg), song.mogg_0a, make_mogg_iv(fnv1a(song.short_name)), aes);
 
 		const std::string tmp_path = fmt::format("%s.%d.tmp", mogg_path, s_tmp_counter++);
 
@@ -1349,22 +1163,36 @@ namespace
 		song_layer_log.notice("Encoding '%s' from %d input(s) in '%s'%s", mogg_path, song.inputs.size(), song.source_dir, background ? " (background)" : "");
 
 		const int code = run_process(args, log_path, background);
-		const fs::file ogg_file(ogg_path);
+		std::vector<u8> ogg;
 
-		if (code != 0 || !ogg_file)
+		if (fs::file ogg_file(ogg_path); code == 0 && ogg_file)
+		{
+			ogg = ogg_file.to_vector<u8>();
+		}
+
+		fs::remove_file(ogg_path);
+
+		if (ogg.empty())
 		{
 			const fs::file log_file(log_path);
 			song_layer_log.error("ffmpeg failed (exit %d) for '%s': %s", code, song.source_dir, log_file ? log_file.to_string() : std::string("(no log)"));
 			return false;
 		}
 
-		std::vector<u8> mogg = wrap_mogg(ogg_file.to_vector<u8>(), !song.mogg_0a, fnv1a(song.short_name));
-		fs::remove_file(ogg_path);
+		mogg_aes aes;
+		std::string error;
+		usz granules_fixed = 0;
+		std::vector<u8> mogg = formats::wrap_mogg(std::move(ogg), !song.mogg_0a, make_mogg_iv(fnv1a(song.short_name)), aes, &error, &granules_fixed);
 
 		if (mogg.empty())
 		{
-			song_layer_log.error("Could not build a MOGG seek table for '%s'", song.source_dir);
+			song_layer_log.error("ffmpeg's output for '%s' is not usable Ogg Vorbis: %s", song.source_dir, error);
 			return false;
+		}
+
+		if (granules_fixed)
+		{
+			song_layer_log.notice("Corrected the sample position on %d Ogg page(s) of '%s'", granules_fixed, mogg_path);
 		}
 
 		const std::string tmp_path = tmp_base + ".tmp";
