@@ -1096,6 +1096,53 @@ namespace song_layer::formats
 		return out;
 	}
 
+	// ---- Text from song.ini ----
+
+	// Clone Hero and YARG show song.ini text with TextMeshPro rich-text tags (<color=#f00>, <b>...); Rock
+	// Band would show the tags. Stripped as YARG strips them (YARG.Core, MIT, read for behaviour:
+	// RichTextUtils.StripRichTextTags): each span from a '<' to the next '>' goes when it starts with
+	// "<tag=", "<tag>" or "</tag>" for one of TextMeshPro's tag names (case as written); any other
+	// span, such as "<3", stays.
+	inline std::string strip_rich_text(std::string_view text)
+	{
+		static constexpr std::string_view tags[] = {"align", "allcaps", "alpha", "b", "br", "color", "cspace", "font", "font-weight", "gradient", "i",
+			"indent", "line-height", "line-indent", "link", "lowercase", "margin", "mark", "mspace", "noparse", "nobr", "page", "pos", "rotate", "size",
+			"smallcaps", "space", "sprite", "s", "style", "sub", "sup", "u", "uppercase", "voffset", "width"};
+		std::string out;
+		std::size_t position = 0;
+
+		while (position < text.size())
+		{
+			const std::size_t open = text.find('<', position);
+			const std::size_t close = open == std::string_view::npos ? open : text.find('>', open);
+
+			if (close == std::string_view::npos)
+			{
+				out += text.substr(position);
+				break;
+			}
+
+			const std::string_view span = text.substr(open, close + 1 - open);
+			bool tag = false;
+
+			for (const std::string_view name : tags)
+			{
+				const auto starts = [&](std::string_view head, std::string_view tail)
+				{
+					return span.size() >= head.size() + name.size() + tail.size() && span.substr(0, head.size()) == head && span.substr(head.size(), name.size()) == name &&
+						span.substr(head.size() + name.size(), tail.size()) == tail;
+				};
+
+				tag |= starts("<", "=") || starts("<", ">") || starts("</", ">");
+			}
+
+			out += text.substr(position, (tag ? open : close + 1) - position);
+			position = close + 1;
+		}
+
+		return out;
+	}
+
 	// ---- Clone Hero .sng containers ----
 	//
 	// A .sng holds a song folder in one file. Layout from its published specification (mdsitton/SngFileFormat,

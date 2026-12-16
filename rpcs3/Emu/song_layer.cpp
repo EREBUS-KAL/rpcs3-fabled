@@ -600,12 +600,12 @@ namespace
 
 		const auto [preview, preview_until] = formats::preview_window(preview_start, preview_end, static_cast<s64>((song.length_ms - song.lead_in_ms) / 3), song.audio_delay_ms);
 		const u32 song_id = 1'700'000'000 + fnv1a(song.short_name) % 100'000'000;
-		const std::string name = ini_str(ini, "name", song.short_name) + (mark_0a ? " [0A]" : "");
+		const std::string name = formats::strip_rich_text(ini_str(ini, "name", song.short_name)) + (mark_0a ? " [0A]" : "");
 
 		std::string out;
 		out += fmt::format("(%s\n", song.short_name);
 		out += fmt::format("   (name %s)\n", dta_string(name));
-		out += fmt::format("   (artist %s)\n", dta_string(ini_str(ini, "artist", "Unknown Artist")));
+		out += fmt::format("   (artist %s)\n", dta_string(formats::strip_rich_text(ini_str(ini, "artist", "Unknown Artist"))));
 		out += "   (master TRUE)\n";
 		out += fmt::format("   (song_id %d)\n", song_id);
 		out += "   (song\n";
@@ -655,7 +655,7 @@ namespace
 		out += fmt::format("   (tuning_offset_cents %d)\n", std::clamp<s64>(ini_int(ini, "tuning_offset_cents", 0), -1200, 1200));
 		out += "   (guide_pitch_volume -3.0)\n";
 
-		if (const std::string album = ini_str(ini, "album", ""); !album.empty())
+		if (const std::string album = formats::strip_rich_text(ini_str(ini, "album", "")); !album.empty())
 		{
 			out += fmt::format("   (album_name %s)\n", dta_string(album));
 		}
@@ -2240,7 +2240,7 @@ void song_layer::on_boot(const std::string& title_id)
 			}
 
 			variant.dta = make_dta(variant, ini, parts, variant.mogg_0a && mode == mogg_mode::both);
-			variant.sort_key = fmt::to_lower(ini_str(ini, "name", rel)) + '/' + variant.short_name;
+			variant.sort_key = fmt::to_lower(formats::strip_rich_text(ini_str(ini, "name", rel))) + '/' + variant.short_name;
 			variant.dir_name = variant.short_name;
 			songs_dta += variant.dta;
 			song_layer_log.notice("Song '%s' <- '%s'", variant.short_name, rel);
