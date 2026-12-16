@@ -248,6 +248,21 @@ customs, with RPCS3's own `Crypto/aes.cpp`:
   timestamp guess, not from the data (**measured** as above; why ffmpeg guesses differently on
   ffmpeg-encoded files is not known).
 
+**Also compared, no change needed** (same day):
+
+- *MIDI.* All 283 `notes.mid` files and the 35 customs' MIDIs parse; neither set has sysex events.
+  The only track no custom has is `MV VENUE` (29 songs), and every one of those comes from the
+  official Rock Band 2 (25) and LEGO Rock Band (4) exports. Notes the customs never use in a track
+  (12-15 in the instrument tracks, for example) are also in the official Rock Band 1 and 2 exports,
+  "(Don't Fear) The Reaper" included, so the 35 customs are a narrower sample, not a rule. One file
+  is 960 ticks per beat; every custom is 480.
+- *songs.dta.* The layer's entries have every key that all 35 customs have, at the top level and
+  inside `song`, and no key that none has. Missing are only keys some customs carry (`solo`,
+  `song_tonality`, `sub_genre`, `mute_volume`, `crowd_channels`, `tracks_count` and a few others).
+- *Channels.* In all 25 customs with 0x0A/0x0B MOGGs, `pans`, `vols` and `cores` have one value per
+  MOGG channel and `tracks` stays below the count. The layer's proof-run entry agrees: 14 channels,
+  14 of each, `tracks` on 0-11 with 12-13 left as backing.
+
 ## Open risks
 
 1. **0x0A or 0x0B.** Not reached: the run crashed on the 0x0B entry before the 0x0A one was tried.
