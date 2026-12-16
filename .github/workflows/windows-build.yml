@@ -28,7 +28,8 @@ on:
         default: false
 
 concurrency:
-  group: windows-build-${{ github.ref }}
+  # Per baseline, so a generic and an AVX2 build of the same branch can run side by side for an A/B
+  group: windows-build-${{ github.ref }}-${{ inputs.cpu_baseline || 'generic' }}
   cancel-in-progress: true
 
 permissions:
