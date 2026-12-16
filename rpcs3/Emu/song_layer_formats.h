@@ -4916,8 +4916,8 @@ namespace song_layer::formats
 		// lengthens the syllable before it. Each syllable is a note on one pitch (60) from its lyric to the
 		// next one or the phrase's end, less a 32nd, at most a beat. Phrases (note 105) run from each
 		// phrase_start to the next phrase_start or phrase_end; a chart with lyrics and no phrase_start gets
-		// one wherever two syllables are more than two beats apart. Lyrics outside every phrase, and
-		// phrases from [end] on, are dropped.
+		// one wherever two syllables are more than two beats apart. Lyrics outside every phrase, a second
+		// lyric at one tick, and phrases from [end] on, are dropped.
 		if (const auto* ev = find("Events"))
 		{
 			struct syllable
@@ -5067,6 +5067,13 @@ namespace song_layer::formats
 						continue;
 					}
 
+					// A second lyric at one tick would overlap the first's note
+					if (!in.empty() && in.back().first == y.tick)
+					{
+						dropped++;
+						continue;
+					}
+
 					std::string t = y.text;
 
 					if (t.back() == '*')
@@ -5110,7 +5117,7 @@ namespace song_layer::formats
 				parts.push_back(vocals.build());
 				result.notes.push_back("lyrics became an unpitched vocals part: " + std::to_string(used) + " syllable(s) in " + std::to_string(phrase_count) + " phrase(s)" +
 					(starts.empty() ? " (phrases made from gaps: the chart has none)" : "") + (slides ? ", " + std::to_string(slides) + " slide(s) folded in" : "") +
-					(dropped ? ", " + std::to_string(dropped) + " outside every phrase dropped" : ""));
+					(dropped ? ", " + std::to_string(dropped) + " dropped (outside every phrase, or a second lyric at one tick)" : ""));
 			}
 			else if (!lyrics.empty())
 			{

@@ -2123,6 +2123,13 @@ void song_layer::on_boot(const std::string& title_id)
 		{
 			const std::string name = fmt::format("%08x", fnv1a(fmt::to_lower(rel)));
 
+			// Two paths with one hash would share a folder
+			if (unpacked.contains(name))
+			{
+				song_layer_log.error("Skipped '%s': its unpacking folder %s is taken by another .sng (rename one of them)", rel, name);
+				continue;
+			}
+
 			if (unpack_sng(source + rel, sng_root + name + '/', free_floor))
 			{
 				song_dirs.emplace_back(sng_root + name + '/', rel);
