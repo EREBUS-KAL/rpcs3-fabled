@@ -121,6 +121,21 @@ byte for byte.
   charts") + `.ogg` / `.opus` / `.mp3` / `.wav` stems (YARG.Core stem names: `song`, `guitar`, `bass`, `rhythm`, `keys`, `vocals`, `vocals_1/2`,
   `drums`, `drums_1..4`, `crowd`). Scanned recursively, up to 8 levels deep, stopping at the first
   `song.ini`.
+- **Clone Hero `.sng` files** (a whole song folder in one file, as Clone Hero's song sites hand them
+  out) anywhere in the folder: each is unpacked into `<cache>/songlayer/v2/sng/<hash>/` (`song.ini`
+  from its metadata, then its files) and read as a song folder named by the `.sng`'s path. An
+  unpacking is redone only when the `.sng`'s size or time changes (its stamp is written last, so a
+  cut-short one is redone), is skipped when it would leave less than `RPCS3_SONG_LAYER_FREE_MB`
+  free, and goes when its `.sng` leaves the folder. The unpacked copy stays, since the MOGG is
+  built from its stems, so a `.sng` costs its own size again in the cache. Layout and masking follow
+  the format's published specification (mdsitton/SngFileFormat, MIT), which YARG's reader agrees
+  with. **Tested offline**: five library songs packed by a packer written from the spec alone (a
+  `.chart` song, MP3 stems, album art, two multitrack songs, a file in a subfolder) all parse, all 35
+  files come back byte-identical when unmasked in 65,537-byte pieces, `song.ini` matches, and
+  broken copies (cut short, a `../` name, an offset past the end) are refused; restarting the mask
+  at each piece fails 26 of 35. **Unverified**: a `.sng` made by another tool (none is at hand; one
+  from Clone Hero's site or SngCli would settle it), and the unpack step itself, which uses RPCS3's
+  file API and only runs in the emulator.
 - **Coverage of this library (measured** with a scan of `E:\GAMES\YARC\Songs`): 301 song folders;
   283 have a `notes.mid` with `BEAT` and `EVENTS` tracks and load; the other 18 are `.chart`-only and
   are converted (all 18 convert offline; none has been played). A `notes.mid` without `BEAT` or
@@ -179,6 +194,10 @@ byte for byte.
   at 2 s, every note-on and text event lands exactly that much later in seconds (8.36 M events, timed
   by an independent tempo walk in the test). The negative control, expecting 0.1 s more, fails all
   566 cases.
+- **Preview and vocal tuning**: the preview window is song.ini's, as YARG reads it (a `preview`
+  pair, else `preview_start_time` / `preview_start_seconds` and `preview_end_time` /
+  `preview_end_seconds`; no end, or one not after the start, gives 30 s), moved with the audio's
+  delay. `tuning_offset_cents` goes to songs.dta. Tested on 9 hand-worked windows.
 - **song.ini `delay`**: read as YARG reads it (YARG.Core, MIT, read for behaviour:
   `SongMetadata.cs` takes `delay` in ms when set and not 0, else `delay_seconds`; `SongEntry.cs`
   plays a note at its chart time plus the delay). Rock Band has no such offset, so the audio moves:
@@ -462,6 +481,11 @@ The proof is still: a layer song playing, with a log excerpt showing the MOGG an
 - A settings entry in the GUI's VFS tab.
 
 ## Prior art
+
+- **YARG.Core** (MIT): read for behaviour only, at `master` 143cf57c6f (2026-12-16), for song.ini's
+  `delay`, preview, HOPO and `multiplier_note` keys, the `.chart` `[Song]` keys it reads, and its
+  `.sng` reader. No code is taken from it. (Commit 1ba1c5dc3's message calls that branch `main`; it
+  is `master`.)
 
 `ogg-as-mogg-shim` (3 commits, not merged) presents a plain `.ogg` as an unencrypted MOGG by
 wrapping the file in `sys_fs` and synthesizing the header on the fly. The layer started from its
