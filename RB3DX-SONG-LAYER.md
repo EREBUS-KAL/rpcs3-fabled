@@ -194,6 +194,12 @@ byte for byte.
   at 2 s, every note-on and text event lands exactly that much later in seconds (8.36 M events, timed
   by an independent tempo walk in the test). The negative control, expecting 0.1 s more, fails all
   566 cases.
+- **Text**: song.ini is decoded as YARG decodes it: UTF-16 after a UTF-16 mark, else UTF-8, and
+  Latin-1 when the bytes are not valid UTF-8 (older charts), so `songs.dta`, written as UTF-8, never
+  gets invalid bytes and a UTF-16 file is not read as empty. Name, artist and album lose the
+  TextMeshPro tags Clone Hero and YARG show (`<color=...>`, `<b>`), stripped by YARG's rule.
+  Tested on the 301 library files (also written as UTF-16 both ways), 10 decoding and 13 tag hand
+  cases; none in the library is Latin-1 or tagged, so both are **unverified** on a real one.
 - **Preview and vocal tuning**: the preview window is song.ini's, as YARG reads it (a `preview`
   pair, else `preview_start_time` / `preview_start_seconds` and `preview_end_time` /
   `preview_end_seconds`; no end, or one not after the start, gives 30 s), moved with the audio's
