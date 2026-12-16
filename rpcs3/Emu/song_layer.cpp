@@ -809,7 +809,9 @@ namespace
 		const double first_note = summary.first_note_seconds;
 		const u32 lead_in = formats::lead_in_seconds(first_note);
 
-		if (chart_text.empty() && (drum_layout >= 0 || lead_in))
+		const bool has_venue = std::find(summary.names.begin(), summary.names.end(), "VENUE") != summary.names.end();
+
+		if (chart_text.empty() && (drum_layout >= 0 || lead_in || !has_venue))
 		{
 			// This notes.mid changes, so now it is parsed in full
 			std::string error;
@@ -826,6 +828,12 @@ namespace
 			formats::set_drum_mix(midi, drum_layout);
 			midi_changed = true;
 			song_layer_log.notice("'%s': the drum stems fit no split of notes.mid's drum layout, so they play as one stereo kit and the MIDI now says drums%d", dir, drum_layout);
+		}
+
+		if (chart_text.empty() && formats::add_minimal_venue(midi))
+		{
+			midi_changed = true;
+			song_layer_log.notice("'%s': notes.mid has no VENUE track, so it gets one with an opening light, look and camera cut", dir);
 		}
 
 		if (lead_in)

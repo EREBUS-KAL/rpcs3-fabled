@@ -1660,6 +1660,63 @@ namespace song_layer::formats
 		return -1;
 	}
 
+	// Adds a VENUE track holding the three events every measured custom opens with (lighting, a
+	// post-processing look, a camera cut), at the [music_start] event or else at the start. Rock Band 4
+	// exports have none; Magma adds a venue to a song without one and Onyx always writes one (relayed:
+	// Onyx's Magma.hs and Build/RockBand.hs), and whether Rock Band 3 needs one is not known. Returns
+	// false, changing nothing, when the file already has a VENUE track.
+	inline bool add_minimal_venue(midi_file& midi)
+	{
+		std::uint32_t start = 0;
+
+		for (const midi_track& track : midi.tracks)
+		{
+			if (track.name() == "VENUE")
+			{
+				return false;
+			}
+		}
+
+		for (const midi_track& track : midi.tracks)
+		{
+			if (track.name() != "EVENTS")
+			{
+				continue;
+			}
+
+			for (const midi_event& e : track.events)
+			{
+				if (e.status == 0xFF && e.meta_type == 0x01 && e.text() == "[music_start]")
+				{
+					start = e.tick;
+					break;
+				}
+			}
+		}
+
+		struct venue_event
+		{
+			std::uint32_t tick;
+			std::uint8_t type;
+			std::string_view text;
+		};
+
+		const venue_event events[]{{0, 0x03, "VENUE"}, {start, 0x01, "[lighting (intro)]"}, {start, 0x01, "[ProFilm_a.pp]"}, {start, 0x01, "[coop_all_far]"}};
+		midi_track venue;
+
+		for (const venue_event& v : events)
+		{
+			midi_event& e = venue.events.emplace_back();
+			e.tick = v.tick;
+			e.status = 0xFF;
+			e.meta_type = v.type;
+			e.data.assign(v.text.begin(), v.text.end());
+		}
+
+		midi.tracks.push_back(std::move(venue));
+		return true;
+	}
+
 	// Makes every "[mix d drumsN...]" event in PART DRUMS name layout `mix` (keeping suffixes such as the
 	// disco flip's "d"), or adds "[mix d drums<mix>]" for d = 0..3 at its start when it has none.
 	// Returns false when the file has no PART DRUMS.
