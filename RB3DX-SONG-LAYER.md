@@ -179,6 +179,16 @@ byte for byte.
   at 2 s, every note-on and text event lands exactly that much later in seconds (8.36 M events, timed
   by an independent tempo walk in the test). The negative control, expecting 0.1 s more, fails all
   566 cases.
+- **song.ini `delay`**: read as YARG reads it (YARG.Core, MIT, read for behaviour:
+  `SongMetadata.cs` takes `delay` in ms when set and not 0, else `delay_seconds`; `SongEntry.cs`
+  plays a note at its chart time plus the delay). Rock Band has no such offset, so the audio moves:
+  it gets (lead-in - delay) ms of silence while the notes keep the lead-in, and a positive delay
+  raises the lead-in to the whole seconds that cover it, so no audio is cut. A `.chart`'s `Offset`
+  is ignored, as YARG's chart reader ignores it (it takes only `Resolution` from `[Song]`). **Tested
+  offline**: all 283 MIDIs with 12 delays from -2.5 s to +4.3 s, every first note within 1 ms of
+  where YARG plays it against the audio, the smallest such lead-in, delay 0 byte-identical to before;
+  delaying the audio by the lead-in alone fails. No song here sets a delay (201 say 0, 100 leave it
+  out), so it is **unverified** on a real one.
 - **Lipsync**: every custom carries a lipsync milo, and a song folder has none, so the layer writes
   `gen/<short>.milo_ps3` itself: one `CharLipSync` that moves nothing (`make_empty_lipsync_milo`).
   Its layout is taken from the 35 customs' milos, which a parser accounts for to the last byte (93
@@ -377,8 +387,8 @@ so per song.
   - A chart without sections gets the ten 10% ones Rock Band has names for (`prc_ugc_section_10_N`).
   - `BEAT` is generated, and `VENUE` gets the three events every custom opens with.
 - **Not converted**: rhythm, co-op lead and six-fret tracks (Rock Band has no part for them, and
-  the log says so), lyrics (a `.chart` gives them no pitch), the chart's `Offset`, and song.ini's
-  `hopo_frequency` (every converted note carries a force marker, so it would not matter on guitar
+  the log says so), lyrics (a `.chart` gives them no pitch), the chart's `Offset` (YARG ignores it too;
+  song.ini's `delay` is applied, see above), and song.ini's `hopo_frequency` (every converted note carries a force marker, so it would not matter on guitar
   and bass). No chart in this library has bass or keys: the test copies each chart's guitar
   sections as bass and keys and checks the tracks come out equal, minus the markers on keys.
 
