@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <ctime>
 #include <deque>
@@ -129,7 +130,8 @@ namespace
 		std::string source_dir;
 		std::string midi_path;     // notes.mid, served byte for byte unless midi_data is set
 		std::vector<u8> midi_data; // the MIDI served instead: a converted notes.chart, or notes.mid with a lead-in or another drum layout
-		u32 lead_in_ms = 0;        // silence added before the song, in the MIDI and the audio alike
+		u32 lead_in_ms = 0;        // silence added before the song's notes, in the MIDI
+		u32 audio_delay_ms = 0;    // silence added before the audio: the lead-in less song.ini's delay
 		std::string art_path;      // a song folder's album.png / album.jpg
 		bool album_art = false;    // gen/<short>_keep.png_ps3 was written for this entry
 		std::vector<audio_input> inputs;
@@ -273,6 +275,26 @@ namespace
 		char* end = nullptr;
 		const long long value = std::strtoll(found->second.c_str(), &end, 10);
 		return end == found->second.c_str() ? fallback : value;
+	}
+
+	// song.ini's delay in ms, as YARG reads it: `delay` when set and not 0, else `delay_seconds`
+	s64 ini_delay_ms(const std::map<std::string, std::string>& ini)
+	{
+		if (const s64 delay = ini_int(ini, "delay", 0))
+		{
+			return delay;
+		}
+
+		const auto found = ini.find("delay_seconds");
+
+		if (found == ini.end() || found->second.empty())
+		{
+			return 0;
+		}
+
+		char* end = nullptr;
+		const double seconds = std::strtod(found->second.c_str(), &end);
+		return end == found->second.c_str() || !std::isfinite(seconds) ? 0 : static_cast<s64>(std::clamp(seconds, -600.0, 600.0) * 1000.);
 	}
 
 	// song.ini booleans are written "True", "true" or "1"
@@ -510,7 +532,7 @@ namespace
 		rank += fmt::format(" (band %d)", band_ranks[static_cast<usz>(std::clamp<s64>(ini_int(ini, "diff_band", 0), 0, 6))]);
 
 		const u32 vocal_parts = parts.contains("HARM3") ? 3 : parts.contains("HARM2") ? 2 : parts.contains("PART VOCALS") ? 1 : 0;
-		const s64 preview = std::max<s64>(0, ini_int(ini, "preview_start_time", static_cast<s64>((song.length_ms - song.lead_in_ms) / 3))) + song.lead_in_ms;
+		const s64 preview = std::max<s64>(0, ini_int(ini, "preview_start_time", static_cast<s64>((song.length_ms - song.lead_in_ms) / 3))) + song.audio_delay_ms;
 		const u32 song_id = 1'700'000'000 + fnv1a(song.short_name) % 100'000'000;
 		const std::string name = ini_str(ini, "name", song.short_name) + (mark_0a ? " [0A]" : "");
 
@@ -821,12 +843,16 @@ namespace
 			}
 		}
 
-		double length = audio_seconds;
+		// song.ini's delay puts the notes that far behind the audio (see formats::delay_lead_in); below,
+		// times are on the chart's clock, where the audio ends `delay` earlier
+		const s64 delay_ms = ini_delay_ms(ini);
+		const double chart_audio_seconds = audio_seconds - static_cast<double>(delay_ms) / 1000.;
+		double length = chart_audio_seconds;
 
 		if (!chart_text.empty())
 		{
 			chart_options.drum_mix = drum_layout >= 0 ? drum_layout : chart_options.drum_mix;
-			chart_options.audio_seconds = audio_seconds;
+			chart_options.audio_seconds = chart_audio_seconds;
 			formats::chart_result converted = formats::chart_to_midi(chart_text, chart_options);
 			midi = std::move(converted.midi);
 			summary.first_note_seconds = formats::midi_first_note_seconds(midi);
@@ -841,7 +867,7 @@ namespace
 		{
 			// What notes.mid needs (resolution, BEAT / EVENTS, drum layout, VENUE, lead-in): see
 			// prepare_notes_mid. Nothing to change leaves midi_data empty, so the file is served as it is.
-			formats::prepared_midi prepared = formats::prepare_notes_mid(midi_bytes, summary, drum_layout, audio_seconds);
+			formats::prepared_midi prepared = formats::prepare_notes_mid(midi_bytes, summary, drum_layout, chart_audio_seconds, formats::delay_lead_in(delay_ms));
 
 			if (!prepared.skip.empty())
 			{
@@ -859,18 +885,28 @@ namespace
 		}
 		else
 		{
-			lead_in = formats::lead_in_seconds(summary.first_note_seconds);
+			lead_in = std::max(formats::lead_in_seconds(summary.first_note_seconds), formats::delay_lead_in(delay_ms));
 
 			if (lead_in)
 			{
 				formats::pad_midi_start(midi, lead_in);
-				song_layer_log.notice("'%s': the first note is %.3f s in, so %d s of silence go before the song", dir, summary.first_note_seconds, lead_in);
+
+				if (lead_in == formats::lead_in_seconds(summary.first_note_seconds))
+				{
+					song_layer_log.notice("'%s': the first note is %.3f s in, so %d s of silence go before the song", dir, summary.first_note_seconds, lead_in);
+				}
 			}
 
 			song.midi_data = formats::write_midi(midi);
 		}
 
 		song.lead_in_ms = lead_in * 1000;
+		song.audio_delay_ms = formats::audio_delay_ms(lead_in, delay_ms);
+
+		if (delay_ms)
+		{
+			song_layer_log.notice("'%s': song.ini's delay is %d ms, so the notes start %d s into the song and the audio %d ms", dir, delay_ms, lead_in, song.audio_delay_ms);
+		}
 
 		// libvorbis via ffmpeg reorders 3..8 channel streams into Vorbis speaker order, which would
 		// scramble the instrument channels: pad those up to 9 with silent backing channels
@@ -1420,7 +1456,9 @@ namespace
 	// removed or newer, a channel count, the length, the MOGG version), not only when a stem gets newer.
 	std::string mogg_recipe(const layer_song& song)
 	{
-		std::string recipe = fmt::format("%s %s %d lead-in %d\n", cache_format, song.mogg_0a ? "0a" : "0b", song.length_ms, song.lead_in_ms);
+		// "lead-in" is the silence before the audio (it was the lead-in before song.ini's delay was read,
+		// and keeping the word keeps every existing recipe valid)
+		std::string recipe = fmt::format("%s %s %d lead-in %d\n", cache_format, song.mogg_0a ? "0a" : "0b", song.length_ms, song.audio_delay_ms);
 
 		for (const audio_input& in : song.inputs)
 		{
@@ -1493,9 +1531,9 @@ namespace
 			}
 
 			// The lead-in: the same silence before every channel as the MIDI has before its first note
-			if (song.lead_in_ms)
+			if (song.audio_delay_ms)
 			{
-				graph += fmt::format(",adelay=delays=%d:all=1", song.lead_in_ms);
+				graph += fmt::format(",adelay=delays=%d:all=1", song.audio_delay_ms);
 			}
 
 			if (seconds > 0)

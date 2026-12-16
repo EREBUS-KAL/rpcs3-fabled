@@ -2279,6 +2279,22 @@ namespace song_layer::formats
 	// Puts `seconds` of lead-in at 120 BPM before everything in the file: a measure of 2 beats per
 	// second, then the song's own tempo map and events unchanged, and beats for the BEAT track in it.
 	// The audio has to start with the same silence.
+	// song.ini's `delay`, as YARG reads it (YARG.Core SongMetadata.cs: `delay` in ms when set and not
+	// 0, else `delay_seconds`), puts the chart that far behind the audio: song time is the audio
+	// position less the delay (SongEntry.cs). Rock Band has no such offset, so the audio moves instead:
+	// it starts `audio_delay_ms(lead_in, delay)` into the song while the notes keep their lead-in. A
+	// positive delay needs that many ms of room before the audio, so it sets a minimum lead-in, and
+	// the audio is never cut.
+	inline std::uint32_t delay_lead_in(std::int64_t delay_ms)
+	{
+		return delay_ms > 0 ? static_cast<std::uint32_t>((delay_ms + 999) / 1000) : 0;
+	}
+
+	inline std::uint32_t audio_delay_ms(std::uint32_t lead_in_seconds_, std::int64_t delay_ms)
+	{
+		return static_cast<std::uint32_t>(std::max<std::int64_t>(0, std::int64_t{lead_in_seconds_} * 1000 - delay_ms));
+	}
+
 	inline void pad_midi_start(midi_file& midi, std::uint32_t seconds)
 	{
 		if (!seconds || midi.tracks.empty())
@@ -2663,14 +2679,17 @@ namespace song_layer::formats
 		std::string skip;               // set when the song cannot be used, with the reason
 	};
 
-	inline prepared_midi prepare_notes_mid(const std::vector<std::uint8_t>& bytes, const midi_summary& summary, int drum_layout, double audio_seconds)
+	// `min_lead_in` raises the lead-in when something other than the first note needs room before the
+	// song (a positive song.ini delay: see delay_lead_in).
+	inline prepared_midi prepare_notes_mid(const std::vector<std::uint8_t>& bytes, const midi_summary& summary, int drum_layout, double audio_seconds, std::uint32_t min_lead_in = 0)
 	{
 		prepared_midi out;
 		const auto has = [&](std::string_view name) { return std::find(summary.names.begin(), summary.names.end(), name) != summary.names.end(); };
 		const bool structure_missing = !has("BEAT") || !has("EVENTS");
 		const bool venue_missing = !has("VENUE");
 		const double first_note = summary.first_note_seconds;
-		out.lead_in = lead_in_seconds(first_note);
+		const std::uint32_t note_lead_in = lead_in_seconds(first_note);
+		out.lead_in = std::max(note_lead_in, min_lead_in);
 
 		if (summary.division == 480 && !structure_missing && drum_layout < 0 && !venue_missing && !out.lead_in)
 		{
@@ -2718,9 +2737,13 @@ namespace song_layer::formats
 		if (out.lead_in)
 		{
 			pad_midi_start(midi, out.lead_in);
-			char seconds[32];
-			std::snprintf(seconds, sizeof(seconds), "%.3f", first_note);
-			out.log.push_back("the first note is " + std::string(seconds) + " s in, so " + std::to_string(out.lead_in) + " s of silence go before the song");
+
+			if (note_lead_in == out.lead_in)
+			{
+				char seconds[32];
+				std::snprintf(seconds, sizeof(seconds), "%.3f", first_note);
+				out.log.push_back("the first note is " + std::string(seconds) + " s in, so " + std::to_string(out.lead_in) + " s of silence go before the song");
+			}
 		}
 
 		out.data = write_midi(midi);
@@ -3453,7 +3476,7 @@ namespace song_layer::formats
 				}
 				else if (l.kind == "Offset" && detail::trim(l.text) != "0" && detail::trim(l.text) != "0.0")
 				{
-					result.notes.push_back("the chart's Offset (" + l.text + " s) is ignored; song.ini's delay is not applied either");
+					result.notes.push_back("the chart's Offset (" + l.text + " s) is ignored, as YARG ignores it (song.ini's delay is applied)");
 				}
 			}
 		}
