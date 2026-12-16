@@ -1,0 +1,1246 @@
+#include "stdafx.h"
+#include "song_layer.h"
+
+#include "Emu/VFS.h"
+#include "Emu/system_config.h"
+#include "Emu/system_utils.hpp"
+#include "Crypto/aes.h"
+#include "Utilities/File.h"
+#include "Utilities/StrUtil.h"
+
+#include <array>
+#include <cstdlib>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <unordered_map>
+
+#ifdef _WIN32
+#include <Windows.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <unistd.h>
+extern char** environ;
+#endif
+
+LOG_CHANNEL(song_layer_log, "SongLayer");
+
+namespace
+{
+	// Folder name of the virtual pack inside USRDIR (Onyx names PS3 packs in upper-case alphanumerics too)
+	constexpr std::string_view pack_dir_name = "SONGLAYER";
+
+	// Rock Band 3 US / EU: the DLC scan opens USRDIR/<every folder>/songs (seen in the RPCS3 log as
+	// sys_fs_opendir on .../USRDIR/gen/songs, gen/songs_upgrades and gen/licenses)
+	constexpr std::array<std::string_view, 2> supported_titles{"BLUS30463", "BLES00986"};
+
+	// MOGG seek table: one entry per 20000 samples, pointing at the last 0x8000-aligned byte
+	// position whose preceding page is decodable (the makemogg algorithm; same as the fork's
+	// ogg-as-mogg-shim branch)
+	constexpr u32 mogg_chunk_size = 20000;
+	constexpr u32 mogg_seek_increment = 0x8000;
+
+	// Version 0x0B MOGG: AES-128 in counter mode over the Ogg data, with this public key (Onyx,
+	// onyx-moggcrypt/cbits/keys.h ctrKey0B). Used only to ENCRYPT audio the layer itself encoded
+	// from the user's stems, because Onyx says PS3 RB3 can't play unencrypted (0x0A) moggs.
+	constexpr std::array<u8, 16> mogg_0b_key{0x37, 0xB2, 0xE2, 0xB9, 0x1C, 0x74, 0xFA, 0x9E, 0x38, 0x81, 0x08, 0xEA, 0x36, 0x23, 0xDB, 0xE4};
+
+	enum class mogg_mode
+	{
+		v0a,  // unencrypted
+		v0b,  // encrypted as above
+		both, // diagnostic: every song twice, once per version (second copy's title gets " [0A]")
+	};
+
+	struct instrument
+	{
+		std::string_view dta;        // key in songs.dta `tracks` and `rank`
+		std::string_view midi_track; // chart track whose presence makes the part exist
+		std::string_view ini_diff;   // song.ini difficulty tier (0-6)
+		std::array<u32, 7> ranks;    // RB3 rank value for tiers 0..6 (approximate, see the design note)
+	};
+
+	// Channel order follows Onyx's RB3 layout: drums, bass, guitar, vocals, keys, then backing, then crowd
+	const std::array<instrument, 5> instruments{{
+		{"drum", "PART DRUMS", "diff_drums", {1, 124, 151, 178, 242, 345, 448}},
+		{"bass", "PART BASS", "diff_bass", {1, 135, 181, 228, 293, 364, 436}},
+		{"guitar", "PART GUITAR", "diff_guitar", {1, 139, 176, 221, 267, 333, 409}},
+		{"vocals", "PART VOCALS", "diff_vocals", {1, 132, 175, 218, 279, 353, 427}},
+		{"keys", "PART KEYS", "diff_keys", {1, 153, 211, 269, 327, 385, 443}},
+	}};
+
+	constexpr std::array<u32, 7> band_ranks{1, 163, 215, 243, 267, 292, 345};
+
+	// YARG.Core SongEntry.IniBase stem names, by the instrument they feed (bass falls back to rhythm)
+	const std::map<std::string_view, std::vector<std::string_view>> instrument_stems{
+		{"drum", {"drums", "drums_1", "drums_2", "drums_3", "drums_4"}},
+		{"bass", {"bass"}},
+		{"guitar", {"guitar"}},
+		{"vocals", {"vocals", "vocals_1", "vocals_2"}},
+		{"keys", {"keys"}},
+	};
+
+	constexpr std::array<std::string_view, 4> audio_extensions{".opus", ".ogg", ".mp3", ".wav"};
+
+	// One audio input of the MOGG: a stem file or a silent mono channel for a part without audio
+	// (Onyx notes RB3 freezes when a charted part owns no channel)
+	struct audio_input
+	{
+		std::string path;   // empty: silent mono
+		std::string owner;  // instrument key, "backing" or "crowd"
+		u32 channels = 2;   // stems are forced to stereo, silence is mono
+	};
+
+	struct layer_song
+	{
+		std::string short_name;
+		std::string source_dir;
+		std::string midi_path;
+		std::vector<audio_input> inputs;
+		std::string dta;
+		u64 length_ms = 0;
+		bool mogg_0a = false; // this entry's MOGG is unencrypted
+	};
+
+	struct layer_state
+	{
+		std::mutex mutex;
+		std::string pack_root; // host folder mounted as USRDIR/SONGLAYER, ends with '/'
+		std::string ffmpeg;
+		std::unordered_map<std::string, layer_song> songs; // by short name
+		std::unordered_map<std::string, std::shared_ptr<std::mutex>> build_locks;
+	};
+
+	layer_state s_state;
+	atomic_t<bool> s_active{false};
+
+	std::string get_env_utf8(const char* name)
+	{
+#ifdef _WIN32
+		const std::wstring wname = utf8_to_wchar(name);
+		const DWORD size = GetEnvironmentVariableW(wname.c_str(), nullptr, 0);
+
+		if (size == 0)
+		{
+			return {};
+		}
+
+		std::wstring value(size, L'\0');
+		value.resize(GetEnvironmentVariableW(wname.c_str(), value.data(), size));
+		return wchar_to_utf8(value);
+#else
+		const char* value = std::getenv(name);
+		return value ? value : "";
+#endif
+	}
+
+	std::string normalize_dir(std::string path)
+	{
+		for (char& c : path)
+		{
+			if (c == '\\')
+			{
+				c = '/';
+			}
+		}
+
+		if (!path.empty() && !path.ends_with('/'))
+		{
+			path += '/';
+		}
+
+		return path;
+	}
+
+	u32 fnv1a(std::string_view text)
+	{
+		u32 hash = 0x811c9dc5;
+
+		for (const char c : text)
+		{
+			hash ^= static_cast<u8>(c);
+			hash *= 0x01000193;
+		}
+
+		return hash;
+	}
+
+	std::map<std::string, std::string> read_song_ini(const std::string& path)
+	{
+		std::map<std::string, std::string> result;
+		const fs::file file(path);
+
+		if (!file)
+		{
+			return result;
+		}
+
+		std::string text = file.to_string();
+
+		if (text.starts_with("\xEF\xBB\xBF"))
+		{
+			text.erase(0, 3);
+		}
+
+		bool in_song = false;
+
+		for (std::string_view line : fmt::split_sv(text, {"\n"}))
+		{
+			std::string trimmed = fmt::trim(std::string(line), " \t\r");
+
+			if (trimmed.empty() || trimmed[0] == ';' || trimmed[0] == '#')
+			{
+				continue;
+			}
+
+			if (trimmed.front() == '[')
+			{
+				in_song = fmt::to_lower(trimmed) == "[song]";
+				continue;
+			}
+
+			if (!in_song)
+			{
+				continue;
+			}
+
+			if (const usz eq = trimmed.find('='); eq != umax)
+			{
+				const std::string key = fmt::to_lower(fmt::trim(trimmed.substr(0, eq), " \t"));
+				result[key] = fmt::trim(trimmed.substr(eq + 1), " \t");
+			}
+		}
+
+		return result;
+	}
+
+	s64 ini_int(const std::map<std::string, std::string>& ini, const std::string& key, s64 fallback)
+	{
+		const auto found = ini.find(key);
+
+		if (found == ini.end() || found->second.empty())
+		{
+			return fallback;
+		}
+
+		char* end = nullptr;
+		const long long value = std::strtoll(found->second.c_str(), &end, 10);
+		return end == found->second.c_str() ? fallback : value;
+	}
+
+	std::string ini_str(const std::map<std::string, std::string>& ini, const std::string& key, std::string_view fallback)
+	{
+		const auto found = ini.find(key);
+		return found == ini.end() || found->second.empty() ? std::string(fallback) : found->second;
+	}
+
+	// Names of all MIDI tracks (the first track-name meta event of each MTrk chunk)
+	std::set<std::string> midi_track_names(const std::string& path)
+	{
+		std::set<std::string> names;
+		const fs::file file(path);
+
+		if (!file)
+		{
+			return names;
+		}
+
+		const std::vector<u8> data = file.to_vector<u8>();
+
+		if (data.size() < 14 || std::memcmp(data.data(), "MThd", 4) != 0)
+		{
+			return names;
+		}
+
+		const auto be32 = [&](usz pos) { return u32{data[pos]} << 24 | u32{data[pos + 1]} << 16 | u32{data[pos + 2]} << 8 | data[pos + 3]; };
+
+		usz pos = 8 + usz{be32(4)};
+
+		while (pos + 8 <= data.size() && std::memcmp(data.data() + pos, "MTrk", 4) == 0)
+		{
+			const usz length = be32(pos + 4);
+			const usz body = pos + 8;
+			const usz end = std::min(body + length, data.size());
+
+			// The name meta event sits right after a zero (single byte) delta time
+			for (usz i = body; i + 3 < end && i < body + 16; i++)
+			{
+				if (data[i] == 0xFF && data[i + 1] == 0x03)
+				{
+					const usz name_length = data[i + 2];
+
+					if (i + 3 + name_length <= end)
+					{
+						names.emplace(reinterpret_cast<const char*>(data.data() + i + 3), name_length);
+					}
+
+					break;
+				}
+			}
+
+			pos = body + length;
+		}
+
+		return names;
+	}
+
+	// Duration in seconds of an Ogg Vorbis or Ogg Opus file, from its last granule position
+	double ogg_duration(const std::string& path)
+	{
+		const fs::file file(path);
+
+		if (!file || file.size() < 64)
+		{
+			return 0;
+		}
+
+		std::array<u8, 64> head{};
+		file.read_at(0, head.data(), head.size());
+
+		if (std::memcmp(head.data(), "OggS", 4) != 0)
+		{
+			return 0;
+		}
+
+		const usz body = 27 + usz{head[26]};
+		u32 rate = 0;
+		u32 pre_skip = 0;
+
+		if (body + 16 <= head.size() && head[body] == 1 && std::memcmp(head.data() + body + 1, "vorbis", 6) == 0)
+		{
+			rate = read_from_ptr<le_t<u32>>(head, body + 12);
+		}
+		else if (body + 12 <= head.size() && std::memcmp(head.data() + body, "OpusHead", 8) == 0)
+		{
+			rate = 48000;
+			pre_skip = read_from_ptr<le_t<u16>>(head, body + 10);
+		}
+
+		if (!rate)
+		{
+			return 0;
+		}
+
+		const u64 tail_size = std::min<u64>(file.size(), 0x10000);
+		std::vector<u8> tail(tail_size);
+		file.read_at(file.size() - tail_size, tail.data(), tail_size);
+
+		for (usz i = tail_size - 27; i-- > 0;)
+		{
+			if (std::memcmp(tail.data() + i, "OggS", 4) == 0)
+			{
+				const s64 granule = read_from_ptr<le_t<s64>>(tail, i + 6);
+
+				if (granule > 0)
+				{
+					return static_cast<double>(granule - pre_skip) / rate;
+				}
+			}
+		}
+
+		return 0;
+	}
+
+	std::string find_stem(const std::map<std::string, std::string>& files, std::string_view stem)
+	{
+		for (const std::string_view ext : audio_extensions)
+		{
+			if (const auto found = files.find(fmt::format("%s%s", stem, ext)); found != files.end())
+			{
+				return found->second;
+			}
+		}
+
+		return {};
+	}
+
+	std::string dta_string(std::string_view text)
+	{
+		std::string result = "\"";
+
+		for (const char c : text)
+		{
+			// DTA has no escape for a double quote inside a string; Harmonix files use \q
+			if (c == '"')
+			{
+				result += "\\q";
+			}
+			else if (c != '\r' && c != '\n')
+			{
+				result += c;
+			}
+		}
+
+		return result + '"';
+	}
+
+	std::string rb3_genre(std::string_view ini_genre)
+	{
+		static const std::map<std::string, std::string, std::less<>> genres{
+			{"alternative", "alternative"}, {"blues", "blues"}, {"classical", "classical"}, {"classic rock", "classicrock"},
+			{"country", "country"}, {"emo", "emo"}, {"fusion", "fusion"}, {"glam", "glam"}, {"grunge", "grunge"},
+			{"hip-hop/rap", "hiphoprap"}, {"hip hop", "hiphoprap"}, {"indie rock", "indierock"}, {"jazz", "jazz"},
+			{"j-rock", "jrock"}, {"latin", "latin"}, {"metal", "metal"}, {"new wave", "new_wave"}, {"novelty", "novelty"},
+			{"nu-metal", "numetal"}, {"pop/dance/electronic", "popdanceelectronic"}, {"pop-rock", "poprock"},
+			{"pop rock", "poprock"}, {"pop", "poprock"}, {"prog", "prog"}, {"punk", "punk"}, {"r&b/soul/funk", "rbsoulfunk"},
+			{"reggae/ska", "reggaeska"}, {"rock", "rock"}, {"southern rock", "southernrock"}, {"world", "world"},
+		};
+
+		const auto found = genres.find(fmt::to_lower(ini_genre));
+		return found == genres.end() ? "other" : found->second;
+	}
+
+	// One songs.dta entry. Field set follows Onyx's makeRB3DTA for a PS3 song.ini import.
+	std::string make_dta(const layer_song& song, const std::map<std::string, std::string>& ini, const std::set<std::string>& parts, bool mark_0a)
+	{
+		std::map<std::string, std::vector<u32>> tracks;
+		std::vector<u32> crowd;
+		std::string pans, vols, cores;
+		u32 channel = 0;
+
+		for (const audio_input& input : song.inputs)
+		{
+			for (u32 i = 0; i < input.channels; i++, channel++)
+			{
+				if (input.owner == "crowd")
+				{
+					crowd.push_back(channel);
+				}
+				else if (input.owner != "backing")
+				{
+					tracks[input.owner].push_back(channel);
+				}
+
+				pans += input.channels == 1 ? " 0.0" : (i == 0 ? " -1.0" : " 1.0");
+				vols += " 0.0";
+				cores += " -1";
+			}
+		}
+
+		std::string track_list;
+
+		for (const instrument& inst : instruments)
+		{
+			if (const auto found = tracks.find(std::string(inst.dta)); found != tracks.end())
+			{
+				track_list += fmt::format(" (%s (", inst.dta);
+
+				for (usz i = 0; i < found->second.size(); i++)
+				{
+					track_list += i ? " " : "";
+					track_list += fmt::format("%d", found->second[i]);
+				}
+
+				track_list += "))";
+			}
+		}
+
+		std::string rank;
+
+		for (const instrument& inst : instruments)
+		{
+			u32 value = 0;
+
+			if (parts.contains(std::string(inst.midi_track)))
+			{
+				value = inst.ranks[static_cast<usz>(std::clamp<s64>(ini_int(ini, std::string(inst.ini_diff), 0), 0, 6))];
+			}
+
+			rank += fmt::format(" (%s %d)", inst.dta, value);
+		}
+
+		rank += " (real_keys 0) (real_guitar 0) (real_bass 0)";
+		rank += fmt::format(" (band %d)", band_ranks[static_cast<usz>(std::clamp<s64>(ini_int(ini, "diff_band", 0), 0, 6))]);
+
+		const u32 vocal_parts = parts.contains("HARM3") ? 3 : parts.contains("HARM2") ? 2 : parts.contains("PART VOCALS") ? 1 : 0;
+		const s64 preview = std::max<s64>(0, ini_int(ini, "preview_start_time", static_cast<s64>(song.length_ms / 3)));
+		const u32 song_id = 1'700'000'000 + fnv1a(song.short_name) % 100'000'000;
+		const std::string name = ini_str(ini, "name", song.short_name) + (mark_0a ? " [0A]" : "");
+
+		std::string out;
+		out += fmt::format("(%s\n", song.short_name);
+		out += fmt::format("   (name %s)\n", dta_string(name));
+		out += fmt::format("   (artist %s)\n", dta_string(ini_str(ini, "artist", "Unknown Artist")));
+		out += "   (master TRUE)\n";
+		out += fmt::format("   (song_id %d)\n", song_id);
+		out += "   (song\n";
+		out += fmt::format("      (name \"songs/%s/%s\")\n", song.short_name, song.short_name);
+		out += fmt::format("      (tracks (%s))\n", fmt::trim(track_list, " "));
+		out += fmt::format("      (vocal_parts %d)\n", vocal_parts);
+		out += fmt::format("      (pans (%s))\n", fmt::trim(pans, " "));
+		out += fmt::format("      (vols (%s))\n", fmt::trim(vols, " "));
+		out += fmt::format("      (cores (%s))\n", fmt::trim(cores, " "));
+
+		if (!crowd.empty())
+		{
+			std::string list;
+
+			for (const u32 c : crowd)
+			{
+				list += fmt::format(" %d", c);
+			}
+
+			out += fmt::format("      (crowd_channels%s)\n", list);
+		}
+
+		out += "      (drum_solo (seqs (kick.cue snare.cue tom1.cue tom2.cue crash.cue)))\n";
+		out += "      (drum_freestyle (seqs (kick.cue snare.cue hat.cue ride.cue crash.cue)))\n";
+		out += "      (hopo_threshold 170)\n";
+		out += "   )\n";
+		out += "   (bank sfx/tambourine_bank.milo)\n";
+		out += "   (drum_bank sfx/kit01_bank.milo)\n";
+		out += "   (anim_tempo 32)\n";
+		out += "   (song_scroll_speed 2300)\n";
+		out += fmt::format("   (preview %d %d)\n", preview, preview + 30000);
+		out += fmt::format("   (song_length %d)\n", song.length_ms);
+		out += fmt::format("   (rank%s)\n", rank);
+		out += fmt::format("   (genre %s)\n", rb3_genre(ini_str(ini, "genre", "")));
+		out += fmt::format("   (vocal_gender %s)\n", fmt::to_lower(ini_str(ini, "vocal_gender", "male")) == "female" ? "female" : "male");
+		out += "   (version 30)\n";
+		out += "   (format 10)\n";
+		out += "   (album_art FALSE)\n";
+		out += fmt::format("   (year_released %d)\n", std::clamp<s64>(ini_int(ini, "year", 2000), 1900, 2100));
+		// Unrated (4) is locked on PS3 (Onyx forces 2 there), so ship "Supervision Recommended"
+		out += "   (rating 2)\n";
+		out += "   (game_origin ugc_plus)\n";
+		out += "   (encoding utf8)\n";
+		out += "   (tuning_offset_cents 0)\n";
+		out += "   (guide_pitch_volume -3.0)\n";
+
+		if (const std::string album = ini_str(ini, "album", ""); !album.empty())
+		{
+			out += fmt::format("   (album_name %s)\n", dta_string(album));
+		}
+
+		if (const s64 track = ini_int(ini, "album_track", ini_int(ini, "track", 0)); track > 0)
+		{
+			out += fmt::format("   (album_track_number %d)\n", track);
+		}
+
+		out += ")\n";
+		return out;
+	}
+
+	// Builds the song (inputs, length) from one source folder; empty short_name means skipped
+	layer_song scan_song(const std::string& dir, const std::string& rel_path, std::map<std::string, std::string>& ini, std::set<std::string>& parts)
+	{
+		layer_song song;
+		std::map<std::string, std::string> files; // lower-case name -> real name
+
+		for (auto&& entry : fs::dir(dir))
+		{
+			if (!entry.is_directory)
+			{
+				files.emplace(fmt::to_lower(entry.name), entry.name);
+			}
+		}
+
+		const auto mid = files.find("notes.mid");
+
+		if (mid == files.end())
+		{
+			song_layer_log.notice("Skipped '%s': no notes.mid (.chart songs are not supported yet)", dir);
+			return {};
+		}
+
+		ini = read_song_ini(dir + files.at("song.ini"));
+		song.midi_path = dir + mid->second;
+		parts = midi_track_names(song.midi_path);
+
+		if (!parts.contains("BEAT") || !parts.contains("EVENTS"))
+		{
+			// Onyx generates these for Clone Hero charts; the layer does not rewrite MIDI yet
+			song_layer_log.notice("Skipped '%s': notes.mid has no BEAT or EVENTS track", dir);
+			return {};
+		}
+
+		std::set<std::string> used;
+		double length = static_cast<double>(ini_int(ini, "song_length", 0)) / 1000.;
+
+		const auto add_stem = [&](std::string_view stem, std::string_view owner)
+		{
+			if (const std::string file = find_stem(files, stem); !file.empty() && !used.contains(file))
+			{
+				used.insert(file);
+				song.inputs.push_back({dir + file, std::string(owner), 2});
+				length = std::max(length, ogg_duration(dir + file));
+				return true;
+			}
+
+			return false;
+		};
+
+		for (const instrument& inst : instruments)
+		{
+			if (!parts.contains(std::string(inst.midi_track)))
+			{
+				continue;
+			}
+
+			bool any = false;
+
+			for (const std::string_view stem : instrument_stems.at(inst.dta))
+			{
+				any |= add_stem(stem, inst.dta);
+			}
+
+			if (inst.dta == "bass" && !any)
+			{
+				any = add_stem("rhythm", "bass");
+			}
+
+			if (!any)
+			{
+				song.inputs.push_back({"", std::string(inst.dta), 1});
+			}
+		}
+
+		// Everything else that is not crowd plays all the time
+		for (const std::string_view stem : {"song", "rhythm", "guitar", "bass", "keys", "vocals", "vocals_1", "vocals_2", "drums", "drums_1", "drums_2", "drums_3", "drums_4"})
+		{
+			add_stem(stem, "backing");
+		}
+
+		const bool has_audio = std::any_of(song.inputs.begin(), song.inputs.end(), [](const audio_input& in) { return !in.path.empty(); });
+
+		if (!has_audio)
+		{
+			song_layer_log.notice("Skipped '%s': no audio stems", dir);
+			return {};
+		}
+
+		add_stem("crowd", "crowd");
+
+		// libvorbis via ffmpeg reorders 3..8 channel streams into Vorbis speaker order, which would
+		// scramble the instrument channels: pad those up to 9 with silent backing channels
+		u32 channels = 0;
+
+		for (const audio_input& in : song.inputs)
+		{
+			channels += in.channels;
+		}
+
+		while (channels >= 3 && channels <= 8)
+		{
+			song.inputs.push_back({"", "backing", 1});
+			channels++;
+		}
+
+		song.length_ms = static_cast<u64>(length * 1000.);
+		song.source_dir = dir;
+		song.short_name = fmt::format("sl%08x", fnv1a(fmt::to_lower(rel_path)));
+		return song;
+	}
+
+	void scan_folder(const std::string& root, const std::string& dir, const std::string& rel, u32 depth, std::vector<std::string>& out)
+	{
+		if (depth > 8)
+		{
+			return;
+		}
+
+		bool has_ini = false;
+		std::vector<std::string> subdirs;
+
+		for (auto&& entry : fs::dir(root + dir))
+		{
+			if (entry.name == "." || entry.name == "..")
+			{
+				continue;
+			}
+
+			if (entry.is_directory)
+			{
+				if (!entry.name.starts_with('.'))
+				{
+					subdirs.push_back(entry.name);
+				}
+			}
+			else if (fmt::to_lower(entry.name) == "song.ini")
+			{
+				has_ini = true;
+			}
+		}
+
+		if (has_ini)
+		{
+			out.push_back(rel);
+			return;
+		}
+
+		for (const std::string& sub : subdirs)
+		{
+			scan_folder(root, dir + sub + '/', rel.empty() ? sub : rel + '/' + sub, depth + 1, out);
+		}
+	}
+
+	std::string quote_arg(const std::string& arg)
+	{
+		// Windows command-line quoting (CommandLineToArgvW rules); also what posix_spawn gets unquoted
+		std::string result = "\"";
+		usz backslashes = 0;
+
+		for (const char c : arg)
+		{
+			if (c == '\\')
+			{
+				backslashes++;
+				continue;
+			}
+
+			if (c == '"')
+			{
+				result.append(backslashes * 2 + 1, '\\');
+			}
+			else
+			{
+				result.append(backslashes, '\\');
+			}
+
+			backslashes = 0;
+			result += c;
+		}
+
+		result.append(backslashes * 2, '\\');
+		return result + '"';
+	}
+
+	// Runs a program and waits; stderr goes to log_path. Returns the exit code, or -1 if it did not start.
+	int run_process(const std::vector<std::string>& args, const std::string& log_path)
+	{
+#ifdef _WIN32
+		std::string cmdline;
+
+		for (const std::string& arg : args)
+		{
+			cmdline += (cmdline.empty() ? "" : " ") + quote_arg(arg);
+		}
+
+		SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+		const HANDLE log = CreateFileW(utf8_to_wchar(log_path).c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+		STARTUPINFOW si{};
+		si.cb = sizeof(si);
+		si.dwFlags = STARTF_USESTDHANDLES;
+		si.hStdInput = INVALID_HANDLE_VALUE;
+		si.hStdOutput = log;
+		si.hStdError = log;
+
+		PROCESS_INFORMATION pi{};
+		std::wstring wcmd = utf8_to_wchar(cmdline);
+
+		const BOOL ok = CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, log != INVALID_HANDLE_VALUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+
+		if (log != INVALID_HANDLE_VALUE)
+		{
+			CloseHandle(log);
+		}
+
+		if (!ok)
+		{
+			song_layer_log.error("Could not start '%s' (error %d)", args[0], GetLastError());
+			return -1;
+		}
+
+		WaitForSingleObject(pi.hProcess, INFINITE);
+		DWORD code = 0;
+		GetExitCodeProcess(pi.hProcess, &code);
+		CloseHandle(pi.hThread);
+		CloseHandle(pi.hProcess);
+		return static_cast<int>(code);
+#else
+		std::vector<char*> argv;
+
+		for (const std::string& arg : args)
+		{
+			argv.push_back(const_cast<char*>(arg.c_str()));
+		}
+
+		argv.push_back(nullptr);
+
+		posix_spawn_file_actions_t actions;
+		posix_spawn_file_actions_init(&actions);
+		posix_spawn_file_actions_addopen(&actions, 1, log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		posix_spawn_file_actions_adddup2(&actions, 1, 2);
+
+		pid_t pid = 0;
+		const int err = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+		posix_spawn_file_actions_destroy(&actions);
+
+		if (err)
+		{
+			song_layer_log.error("Could not start '%s' (error %d)", args[0], err);
+			return -1;
+		}
+
+		int status = 0;
+		waitpid(pid, &status, 0);
+		return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+	}
+
+	struct ogg_page_desc
+	{
+		u64 offset;
+		s64 granule;
+	};
+
+	std::vector<u8> make_mogg_map(const std::vector<u8>& ogg)
+	{
+		// Walk the Ogg pages
+		std::vector<ogg_page_desc> pages;
+		u64 pos = 0;
+
+		while (pos + 27 <= ogg.size())
+		{
+			if (std::memcmp(ogg.data() + pos, "OggS", 4) != 0)
+			{
+				return {};
+			}
+
+			const u8 segments = ogg[pos + 26];
+
+			if (pos + 27 + segments > ogg.size())
+			{
+				return {};
+			}
+
+			u64 body = 0;
+
+			for (u32 i = 0; i < segments; i++)
+			{
+				body += ogg[pos + 27 + i];
+			}
+
+			pages.push_back({pos, read_from_ptr<le_t<s64>>(ogg, pos + 6)});
+			pos += 27 + segments + body;
+		}
+
+		if (pos != ogg.size() || pages.empty())
+		{
+			return {};
+		}
+
+		u64 total = 0;
+
+		for (usz i = pages.size(); i-- > 0;)
+		{
+			if (pages[i].granule >= 0)
+			{
+				total = static_cast<u64>(pages[i].granule);
+				break;
+			}
+		}
+
+		const u64 slots = std::max<u64>(1, (total + mogg_chunk_size - 1) / mogg_chunk_size);
+
+		std::vector<std::pair<u64, u64>> seek_points;
+		usz pi = 0;
+		u64 last_granule = 0;
+
+		for (u64 b = 0; b < ogg.size(); b += mogg_seek_increment)
+		{
+			while (pi < pages.size() && pages[pi].offset < b)
+			{
+				if (pages[pi].granule >= 0)
+				{
+					last_granule = std::min<u64>(static_cast<u64>(pages[pi].granule), total);
+				}
+
+				pi++;
+			}
+
+			if (pi == pages.size())
+			{
+				break;
+			}
+
+			seek_points.emplace_back(b, last_granule);
+		}
+
+		// map_version, chunk_size, entry count, then (byte offset into the Ogg data, sample) pairs
+		std::vector<u8> map(12 + slots * 8);
+		write_to_ptr<le_t<u32>>(map, 0, u32{0x10});
+		write_to_ptr<le_t<u32>>(map, 4, mogg_chunk_size);
+		write_to_ptr<le_t<u32>>(map, 8, static_cast<u32>(slots));
+
+		usz si = 0;
+		std::pair<u64, u64> best = seek_points.front();
+
+		for (u64 i = 0; i < slots; i++)
+		{
+			while (si < seek_points.size() && seek_points[si].second <= i * mogg_chunk_size)
+			{
+				best = seek_points[si++];
+			}
+
+			write_to_ptr<le_t<u32>>(map, 12 + i * 8, static_cast<u32>(best.first));
+			write_to_ptr<le_t<u32>>(map, 16 + i * 8, static_cast<u32>(best.second));
+		}
+
+		return map;
+	}
+
+	// [version][ogg offset][map][(0x0B: 16-byte IV)][Ogg data, encrypted for 0x0B]
+	std::vector<u8> wrap_mogg(std::vector<u8> ogg, bool encrypt, u32 iv_seed)
+	{
+		const std::vector<u8> map = make_mogg_map(ogg);
+
+		if (map.empty())
+		{
+			return {};
+		}
+
+		const usz header_size = 8 + map.size() + (encrypt ? 16 : 0);
+		std::vector<u8> out(header_size);
+		write_to_ptr<le_t<u32>>(out, 0, encrypt ? u32{0x0B} : u32{0x0A});
+		write_to_ptr<le_t<u32>>(out, 4, static_cast<u32>(header_size));
+		std::memcpy(out.data() + 8, map.data(), map.size());
+
+		if (encrypt)
+		{
+			// Counter mode as Onyx's VorbisEncrypter.cpp does it: the counter is the IV as two
+			// little-endian u64 words, plus (position in the Ogg data / 16) added to the low word
+			std::array<u8, 16> iv{};
+
+			for (u32 i = 4; i < 16; i++)
+			{
+				iv[i] = static_cast<u8>(fnv1a(fmt::format("%d:%d", iv_seed, i)));
+			}
+
+			std::memcpy(out.data() + 8 + map.size(), iv.data(), iv.size());
+
+			aes_context aes{};
+			aes_setkey_enc(&aes, mogg_0b_key.data(), 128);
+
+			const u64 iv_lo = read_from_ptr<le_t<u64>>(iv, 0);
+			const u64 iv_hi = read_from_ptr<le_t<u64>>(iv, 8);
+
+			for (usz block = 0; block * 16 < ogg.size(); block++)
+			{
+				const u64 lo = iv_lo + block;
+				const u64 hi = iv_hi + (lo < iv_lo ? 1 : 0);
+
+				std::array<u8, 16> counter{};
+				write_to_ptr<le_t<u64>>(counter, 0, lo);
+				write_to_ptr<le_t<u64>>(counter, 8, hi);
+
+				std::array<u8, 16> keystream{};
+				aes_crypt_ecb(&aes, AES_ENCRYPT, counter.data(), keystream.data());
+
+				for (usz i = 0; i < 16 && block * 16 + i < ogg.size(); i++)
+				{
+					ogg[block * 16 + i] ^= keystream[i];
+				}
+			}
+		}
+
+		out.insert(out.end(), ogg.begin(), ogg.end());
+		return out;
+	}
+
+	bool build_mogg(const layer_song& song, const std::string& mogg_path)
+	{
+		const std::string ogg_path = mogg_path + ".tmp.ogg";
+		const std::string log_path = mogg_path + ".ffmpeg.log";
+		const double seconds = song.length_ms / 1000.;
+
+		std::vector<std::string> args{s_state.ffmpeg, "-nostdin", "-v", "error", "-y"};
+		std::string graph;
+		std::string merge_inputs;
+
+		for (usz i = 0; i < song.inputs.size(); i++)
+		{
+			const audio_input& in = song.inputs[i];
+
+			if (in.path.empty())
+			{
+				args.insert(args.end(), {"-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono"});
+			}
+			else
+			{
+				args.insert(args.end(), {"-i", in.path});
+			}
+
+			graph += fmt::format("[%d:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=%s", i, in.channels == 1 ? "mono" : "stereo");
+
+			if (seconds > 0)
+			{
+				graph += fmt::format(",apad=whole_dur=%.3f", seconds);
+			}
+
+			graph += fmt::format("[a%d];", i);
+			merge_inputs += fmt::format("[a%d]", i);
+		}
+
+		if (song.inputs.size() == 1)
+		{
+			graph += merge_inputs + "anull[out]";
+		}
+		else
+		{
+			graph += fmt::format("%samerge=inputs=%d[out]", merge_inputs, song.inputs.size());
+		}
+
+		args.insert(args.end(), {"-filter_complex", graph, "-map", "[out]"});
+
+		if (seconds > 0)
+		{
+			args.insert(args.end(), {"-t", fmt::format("%.3f", seconds)});
+		}
+
+		args.insert(args.end(), {"-c:a", "libvorbis", "-q:a", "5", "-f", "ogg", ogg_path});
+
+		song_layer_log.notice("Encoding '%s' from %d input(s) in '%s'", mogg_path, song.inputs.size(), song.source_dir);
+
+		const int code = run_process(args, log_path);
+		const fs::file ogg_file(ogg_path);
+
+		if (code != 0 || !ogg_file)
+		{
+			const fs::file log_file(log_path);
+			song_layer_log.error("ffmpeg failed (exit %d) for '%s': %s", code, song.source_dir, log_file ? log_file.to_string() : std::string("(no log)"));
+			return false;
+		}
+
+		std::vector<u8> mogg = wrap_mogg(ogg_file.to_vector<u8>(), !song.mogg_0a, fnv1a(song.short_name));
+		fs::remove_file(ogg_path);
+
+		if (mogg.empty())
+		{
+			song_layer_log.error("Could not build a MOGG seek table for '%s'", song.source_dir);
+			return false;
+		}
+
+		const std::string tmp_path = mogg_path + ".tmp";
+
+		if (!fs::write_file(tmp_path, fs::rewrite, mogg) || !fs::rename(tmp_path, mogg_path, true))
+		{
+			song_layer_log.error("Could not write '%s' (%s)", mogg_path, fs::g_tls_error);
+			return false;
+		}
+
+		fs::remove_file(log_path);
+		song_layer_log.success("Built '%s' (%d bytes, version 0x%02x)", mogg_path, mogg.size(), song.mogg_0a ? 0x0A : 0x0B);
+		return true;
+	}
+
+	bool mogg_is_fresh(const layer_song& song, const std::string& mogg_path)
+	{
+		fs::stat_t mogg{};
+
+		if (!fs::get_stat(mogg_path, mogg) || mogg.size == 0)
+		{
+			return false;
+		}
+
+		for (const audio_input& in : song.inputs)
+		{
+			fs::stat_t stem{};
+
+			if (!in.path.empty() && fs::get_stat(in.path, stem) && stem.mtime > mogg.mtime)
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+}
+
+void song_layer::on_boot(const std::string& title_id)
+{
+	s_active = false;
+
+	{
+		std::lock_guard lock(s_state.mutex);
+		s_state.songs.clear();
+		s_state.build_locks.clear();
+		s_state.pack_root.clear();
+	}
+
+	std::string source = get_env_utf8("RPCS3_SONG_LAYER_DIR");
+
+	if (source.empty())
+	{
+		source = g_cfg.vfs.song_layer_dir.to_string();
+	}
+
+	if (source.empty() || std::find(supported_titles.begin(), supported_titles.end(), title_id) == supported_titles.end())
+	{
+		return;
+	}
+
+	source = normalize_dir(source);
+
+	if (!fs::is_dir(source))
+	{
+		song_layer_log.error("Song layer folder '%s' does not exist", source);
+		return;
+	}
+
+	std::string ffmpeg = get_env_utf8("RPCS3_SONG_LAYER_FFMPEG");
+
+	if (ffmpeg.empty())
+	{
+		ffmpeg = g_cfg.vfs.song_layer_ffmpeg.to_string();
+	}
+
+	const std::string mode_text = fmt::to_lower(get_env_utf8("RPCS3_SONG_LAYER_MOGG"));
+	const mogg_mode mode = mode_text == "0a" ? mogg_mode::v0a : mode_text == "both" ? mogg_mode::both : mogg_mode::v0b;
+
+	const std::string pack_root = rpcs3::utils::get_cache_dir() + "songlayer/" + title_id + "/" + std::string(pack_dir_name) + "/";
+	const std::string songs_dir = pack_root + "songs/";
+
+	if (!fs::create_path(songs_dir))
+	{
+		song_layer_log.error("Could not create '%s' (%s)", songs_dir, fs::g_tls_error);
+		return;
+	}
+
+	std::vector<std::string> folders;
+	scan_folder(source, "", "", 0, folders);
+
+	std::string songs_dta;
+	std::unordered_map<std::string, layer_song> songs;
+	usz skipped = 0;
+
+	for (const std::string& rel : folders)
+	{
+		std::map<std::string, std::string> ini;
+		std::set<std::string> parts;
+		layer_song song = scan_song(rel.empty() ? source : source + rel + '/', rel, ini, parts);
+
+		if (song.short_name.empty())
+		{
+			skipped++;
+			continue;
+		}
+
+		std::vector<layer_song> variants;
+
+		if (mode == mogg_mode::both)
+		{
+			layer_song unencrypted = song;
+			unencrypted.short_name += "a";
+			unencrypted.mogg_0a = true;
+			variants.push_back(std::move(song));
+			variants.push_back(std::move(unencrypted));
+		}
+		else
+		{
+			song.mogg_0a = mode == mogg_mode::v0a;
+			variants.push_back(std::move(song));
+		}
+
+		for (layer_song& variant : variants)
+		{
+			const std::string dir = songs_dir + variant.short_name + "/";
+			const std::string midi = dir + variant.short_name + ".mid.edat";
+			fs::create_path(dir + "gen");
+
+			// RPCS3 serves an EDATA open of a file without the NPD header as plain data
+			// (lv2_file::open_raw), and sceNpDrmIsAvailable accepts it as unencrypted, so the
+			// chart is the user's notes.mid byte for byte
+			fs::stat_t src{}, dst{};
+
+			if (!fs::get_stat(midi, dst) || !fs::get_stat(variant.midi_path, src) || src.size != dst.size || src.mtime > dst.mtime)
+			{
+				if (!fs::copy_file(variant.midi_path, midi, true))
+				{
+					song_layer_log.error("Could not copy '%s' (%s)", variant.midi_path, fs::g_tls_error);
+					continue;
+				}
+			}
+
+			variant.dta = make_dta(variant, ini, parts, variant.mogg_0a && mode == mogg_mode::both);
+			songs_dta += variant.dta;
+			song_layer_log.notice("Song '%s' <- '%s'", variant.short_name, rel);
+			songs.emplace(variant.short_name, std::move(variant));
+		}
+	}
+
+	if (!fs::write_file(songs_dir + "songs.dta", fs::rewrite, songs_dta))
+	{
+		song_layer_log.error("Could not write songs.dta (%s)", fs::g_tls_error);
+		return;
+	}
+
+	const usz song_count = songs.size();
+
+	{
+		std::lock_guard lock(s_state.mutex);
+		s_state.pack_root = pack_root;
+		s_state.ffmpeg = ffmpeg;
+		s_state.songs = std::move(songs);
+	}
+
+	const std::string vpath = fmt::format("/dev_hdd0/game/%s/USRDIR/%s", title_id, pack_dir_name);
+
+	if (!vfs::mount(vpath, pack_root))
+	{
+		song_layer_log.error("Could not mount '%s' at %s", pack_root, vpath);
+		return;
+	}
+
+	s_active = true;
+
+	song_layer_log.success("Mounted %d song(s) from '%s' at %s (%d folder(s) skipped, MOGG %s)", song_count, source, vpath, skipped,
+		mode == mogg_mode::v0a ? "0x0A" : mode == mogg_mode::both ? "0x0B + 0x0A" : "0x0B");
+}
+
+void song_layer::prepare(const std::string& local_path)
+{
+	if (!s_active || !local_path.ends_with(".mogg"))
+	{
+		return;
+	}
+
+	layer_song song;
+	std::shared_ptr<std::mutex> build_lock;
+
+	{
+		std::lock_guard lock(s_state.mutex);
+
+		if (!local_path.starts_with(s_state.pack_root))
+		{
+			return;
+		}
+
+		// <pack>/songs/<short>/<short>.mogg (short names are lower-case; the game's own case may differ)
+		const std::string rel = fmt::to_lower(std::string_view(local_path).substr(s_state.pack_root.size()));
+		const auto parts = fmt::split_sv(rel, {"/"});
+
+		if (parts.size() != 3 || parts[0] != "songs")
+		{
+			return;
+		}
+
+		const auto found = s_state.songs.find(std::string(parts[1]));
+
+		if (found == s_state.songs.end() || parts[2] != found->first + ".mogg")
+		{
+			return;
+		}
+
+		song = found->second;
+		auto& slot = s_state.build_locks[song.short_name];
+
+		if (!slot)
+		{
+			slot = std::make_shared<std::mutex>();
+		}
+
+		build_lock = slot;
+	}
+
+	std::lock_guard lock(*build_lock);
+
+	if (!mogg_is_fresh(song, local_path))
+	{
+		build_mogg(song, local_path);
+	}
+}

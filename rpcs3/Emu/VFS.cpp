@@ -254,10 +254,14 @@ std::string vfs::get(std::string_view vpath, std::vector<std::string>* out_dir, 
 					// Erase unnecessary path fragments
 					result.erase(result.begin(), result.begin() + (std::distance(it, rend) - 1));
 
-					// Extract mounted subdirectories (TODO)
+					// Extract mounted subdirectories: those of the directory asked for, which can sit
+					// below the mount point that resolves it (a mount at /dev_hdd0/game/X/USRDIR/Y
+					// must show up when the game lists USRDIR)
 					if (out_dir)
 					{
-						for (auto& pair : dir->dirs)
+						const vfs_directory* listed = list.back() ? list.back() : dir;
+
+						for (auto& pair : listed->dirs)
 						{
 							if (!pair.second->path.empty())
 							{

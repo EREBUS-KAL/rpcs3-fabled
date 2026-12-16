@@ -6,6 +6,7 @@
 #include "Emu/System.h"
 #include "Emu/system_progress.hpp"
 #include "Emu/system_utils.hpp"
+#include "Emu/song_layer.h"
 #include "Emu/perf_meter.hpp"
 #include "Emu/perf_monitor.hpp"
 #include "Emu/Io/openxr/openxr_thread.h"
@@ -2627,6 +2628,9 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 				vfs::mount("/dev_hdd1", hdd1);
 				sys_log.notice("Hdd1: %s", vfs::get("/dev_hdd1"));
 			}
+
+			// Rock Band 3: present a folder of song.ini songs as a DLC pack (no-op unless configured)
+			song_layer::on_boot(m_title_id);
 
 			// PS3 executable
 			g_emu_callbacks.on_ready();

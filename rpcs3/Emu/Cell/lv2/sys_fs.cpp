@@ -12,6 +12,7 @@
 #include "Emu/vfs_config.h"
 #include "Emu/IdManager.h"
 #include "Emu/system_utils.hpp"
+#include "Emu/song_layer.h"
 #include "Emu/System.h"
 #include "Emu/Cell/lv2/sys_process.h"
 
@@ -1171,6 +1172,9 @@ lv2_file::open_raw_result_t lv2_file::open_raw(const std::string& local_path, s3
 {
 	// TODO: other checks for path
 
+	// Rock Band 3 song layer: encode a layer song's audio the first time the game opens it
+	song_layer::prepare(local_path);
+
 	if (fs::is_dir(local_path))
 	{
 		return {CELL_EISDIR};
@@ -2017,6 +2021,9 @@ error_code sys_fs_stat(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<CellFsStat>
 		// Thus there is no need to fuss about CELL_ENOTMOUNTED in this case
 		return {sys_fs.warning, CELL_ENOTMOUNTED, path};
 	}
+
+	// Rock Band 3 song layer: a layer song's audio exists once it has been encoded
+	song_layer::prepare(local_path);
 
 	std::unique_lock lock(mp->mutex);
 

@@ -11,6 +11,7 @@ add_library(rpcs3_emu STATIC
     system_config_types.cpp
     system_progress.cpp
     system_utils.cpp
+    song_layer.cpp
     vfs_config.cpp
     VFS.cpp
     GDB.cpp

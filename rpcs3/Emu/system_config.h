@@ -111,6 +111,10 @@ struct cfg_root : cfg::node
 		cfg::_bool emulate_hdd_speed{ this, "Emulate HDD Read Speed", false, true };
 		cfg::_bool emulate_bdvd_speed{ this, "Emulate BD-ROM Read Speed", false, true };
 
+		// Rock Band 3 song layer (Emu/song_layer.cpp): a host folder of song.ini songs shown to the game as one DLC pack
+		cfg::string song_layer_dir{ this, "Song layer folder", "" };
+		cfg::string song_layer_ffmpeg{ this, "Song layer ffmpeg", "ffmpeg" };
+
 	} vfs{ this };
 
 	struct node_video : cfg::node
