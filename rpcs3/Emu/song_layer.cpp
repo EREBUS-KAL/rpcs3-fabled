@@ -1,25 +1,33 @@
 #include "stdafx.h"
 #include "song_layer.h"
 
+#include "Emu/System.h"
 #include "Emu/VFS.h"
 #include "Emu/system_config.h"
 #include "Emu/system_utils.hpp"
 #include "Crypto/aes.h"
 #include "Utilities/File.h"
 #include "Utilities/StrUtil.h"
+#include "Utilities/Thread.h"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
+#include <ctime>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <thread>
 #include <unordered_map>
 
 #ifdef _WIN32
 #include <Windows.h>
 #else
 #include <spawn.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -105,6 +113,7 @@ namespace
 		std::string midi_path;
 		std::vector<audio_input> inputs;
 		std::string dta;
+		std::string sort_key; // lower-case title, for the background encode order
 		u64 length_ms = 0;
 		bool mogg_0a = false; // this entry's MOGG is unencrypted
 	};
@@ -116,10 +125,20 @@ namespace
 		std::string ffmpeg;
 		std::unordered_map<std::string, layer_song> songs; // by short name
 		std::unordered_map<std::string, std::shared_ptr<std::mutex>> build_locks;
+		u64 cache_budget = 0; // bytes of MOGGs kept; least recently opened ones go first
+		u64 free_floor = 0;   // background encoding stops below this much free space on the cache drive
 	};
 
-	layer_state s_state;
+	// Never destroyed: a background encoder may still be waiting on ffmpeg during static destruction at exit
+	layer_state& s_state = *new layer_state;
 	atomic_t<bool> s_active{false};
+
+	// Bumped by every boot, so encoders started by an earlier boot stop
+	std::atomic<u64> s_generation{0};
+
+	// Unique temporary file names, so an encoder left over from an earlier boot and a new one never
+	// write the same temporary file
+	std::atomic<u64> s_tmp_counter{0};
 
 	std::string get_env_utf8(const char* name)
 	{
@@ -713,9 +732,25 @@ namespace
 	}
 
 	// Runs a program and waits; stderr goes to log_path. Returns the exit code, or -1 if it did not start.
-	int run_process(const std::vector<std::string>& args, const std::string& log_path)
+	// background: run it below normal priority, so it does not compete with the emulator.
+	int run_process(const std::vector<std::string>& args, const std::string& log_path, bool background)
 	{
 #ifdef _WIN32
+		// Every child goes into one job that is closed when RPCS3 exits, so no encode outlives it
+		static const HANDLE job = []() -> HANDLE
+		{
+			const HANDLE handle = CreateJobObjectW(nullptr, nullptr);
+
+			if (handle)
+			{
+				JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+				limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+				SetInformationJobObject(handle, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+			}
+
+			return handle;
+		}();
+
 		std::string cmdline;
 
 		for (const std::string& arg : args)
@@ -736,7 +771,8 @@ namespace
 		PROCESS_INFORMATION pi{};
 		std::wstring wcmd = utf8_to_wchar(cmdline);
 
-		const BOOL ok = CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, log != INVALID_HANDLE_VALUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+		const DWORD flags = CREATE_NO_WINDOW | (background ? BELOW_NORMAL_PRIORITY_CLASS : 0);
+		const BOOL ok = CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, log != INVALID_HANDLE_VALUE, flags, nullptr, nullptr, &si, &pi);
 
 		if (log != INVALID_HANDLE_VALUE)
 		{
@@ -747,6 +783,11 @@ namespace
 		{
 			song_layer_log.error("Could not start '%s' (error %d)", args[0], GetLastError());
 			return -1;
+		}
+
+		if (job)
+		{
+			AssignProcessToJobObject(job, pi.hProcess);
 		}
 
 		WaitForSingleObject(pi.hProcess, INFINITE);
@@ -778,6 +819,11 @@ namespace
 		{
 			song_layer_log.error("Could not start '%s' (error %d)", args[0], err);
 			return -1;
+		}
+
+		if (background)
+		{
+			setpriority(PRIO_PROCESS, pid, 10);
 		}
 
 		int status = 0;
@@ -946,10 +992,11 @@ namespace
 		return out;
 	}
 
-	bool build_mogg(const layer_song& song, const std::string& mogg_path)
+	bool build_mogg(const layer_song& song, const std::string& mogg_path, bool background)
 	{
-		const std::string ogg_path = mogg_path + ".tmp.ogg";
-		const std::string log_path = mogg_path + ".ffmpeg.log";
+		const std::string tmp_base = fmt::format("%s.%d", mogg_path, s_tmp_counter++);
+		const std::string ogg_path = tmp_base + ".tmp.ogg";
+		const std::string log_path = tmp_base + ".ffmpeg.log";
 		const double seconds = song.length_ms / 1000.;
 
 		std::vector<std::string> args{s_state.ffmpeg, "-nostdin", "-v", "error", "-y"};
@@ -1001,9 +1048,9 @@ namespace
 		// play measure 3-12 KB per page; 20 ms pages measure 2.8 KB median, 8.5 KB max.
 		args.insert(args.end(), {"-c:a", "libvorbis", "-q:a", "5", "-page_duration", "20000", "-f", "ogg", ogg_path});
 
-		song_layer_log.notice("Encoding '%s' from %d input(s) in '%s'", mogg_path, song.inputs.size(), song.source_dir);
+		song_layer_log.notice("Encoding '%s' from %d input(s) in '%s'%s", mogg_path, song.inputs.size(), song.source_dir, background ? " (background)" : "");
 
-		const int code = run_process(args, log_path);
+		const int code = run_process(args, log_path, background);
 		const fs::file ogg_file(ogg_path);
 
 		if (code != 0 || !ogg_file)
@@ -1022,11 +1069,12 @@ namespace
 			return false;
 		}
 
-		const std::string tmp_path = mogg_path + ".tmp";
+		const std::string tmp_path = tmp_base + ".tmp";
 
 		if (!fs::write_file(tmp_path, fs::rewrite, mogg) || !fs::rename(tmp_path, mogg_path, true))
 		{
 			song_layer_log.error("Could not write '%s' (%s)", mogg_path, fs::g_tls_error);
+			fs::remove_file(tmp_path);
 			return false;
 		}
 
@@ -1056,11 +1104,227 @@ namespace
 
 		return true;
 	}
+
+	// Builds a song's MOGG if it is missing or older than one of its stems. Returns its path, or
+	// empty if the song is unknown or the build failed. built: set when this call encoded it.
+	std::string ensure_mogg(const std::string& short_name, bool background, bool* built = nullptr)
+	{
+		layer_song song;
+		std::string mogg_path;
+		std::shared_ptr<std::mutex> build_lock;
+
+		{
+			std::lock_guard lock(s_state.mutex);
+			const auto found = s_state.songs.find(short_name);
+
+			if (found == s_state.songs.end())
+			{
+				return {};
+			}
+
+			song = found->second;
+			mogg_path = s_state.pack_root + "songs/" + short_name + "/" + short_name + ".mogg";
+			auto& slot = s_state.build_locks[short_name];
+
+			if (!slot)
+			{
+				slot = std::make_shared<std::mutex>();
+			}
+
+			build_lock = slot;
+		}
+
+		// A second caller for the same song (the game, or another encoder) waits here for the first
+		std::lock_guard lock(*build_lock);
+
+		if (mogg_is_fresh(song, mogg_path))
+		{
+			return mogg_path;
+		}
+
+		if (!build_mogg(song, mogg_path, background))
+		{
+			return {};
+		}
+
+		if (built)
+		{
+			*built = true;
+		}
+
+		return mogg_path;
+	}
+
+	struct cached_mogg
+	{
+		std::string path;
+		u64 size;
+		s64 mtime; // last built or opened by the game (prepare touches it)
+	};
+
+	std::vector<cached_mogg> list_cached_moggs(const std::string& songs_dir)
+	{
+		std::vector<cached_mogg> result;
+
+		for (auto&& entry : fs::dir(songs_dir))
+		{
+			if (!entry.is_directory || entry.name == "." || entry.name == "..")
+			{
+				continue;
+			}
+
+			const std::string path = songs_dir + entry.name + "/" + entry.name + ".mogg";
+
+			if (fs::stat_t info{}; fs::get_stat(path, info) && !info.is_directory)
+			{
+				result.push_back({path, info.size, info.mtime});
+			}
+		}
+
+		return result;
+	}
+
+	// Deletes the least recently opened MOGGs until the cache fits the budget. Never deletes keep.
+	// A MOGG the game still has open fails to delete on Windows and is skipped.
+	void enforce_budget(const std::string& songs_dir, u64 budget, const std::string& keep)
+	{
+		std::vector<cached_mogg> moggs = list_cached_moggs(songs_dir);
+		u64 total = 0;
+
+		for (const cached_mogg& m : moggs)
+		{
+			total += m.size;
+		}
+
+		if (total <= budget)
+		{
+			return;
+		}
+
+		std::sort(moggs.begin(), moggs.end(), [](const cached_mogg& a, const cached_mogg& b) { return a.mtime < b.mtime; });
+
+		for (const cached_mogg& m : moggs)
+		{
+			if (total <= budget)
+			{
+				break;
+			}
+
+			if (m.path != keep && fs::remove_file(m.path))
+			{
+				total -= m.size;
+				song_layer_log.notice("Evicted '%s' (%d MB) to keep the cache under %d MB", m.path, m.size >> 20, budget >> 20);
+			}
+		}
+	}
+
+	// Encodes MOGGs ahead of time, in library (title) order and below normal priority, so that
+	// highlighting a song, which makes the game open its MOGG for the preview, rarely waits for an
+	// encode. Stops when the cache reaches its budget, when the cache drive runs low, on the next
+	// boot, or when emulation stops.
+	void start_encoders(std::vector<std::string> order, u32 jobs)
+	{
+		const u64 generation = s_generation;
+		const auto emu_id = Emu.GetEmulationIdentifier();
+		const auto queue = std::make_shared<std::deque<std::string>>(order.begin(), order.end());
+		const auto queue_mutex = std::make_shared<std::mutex>();
+		const auto live = std::make_shared<std::atomic<u32>>(jobs);
+		const auto encoded = std::make_shared<std::atomic<u32>>(0);
+
+		song_layer_log.notice("Background encoding: %d song(s) to check, %d encoder(s)", order.size(), jobs);
+
+		for (u32 i = 0; i < jobs; i++)
+		{
+			std::thread([=]()
+			{
+				thread_base::set_name(fmt::format("SongLayer Encoder %d", i));
+
+				while (true)
+				{
+					std::string name;
+
+					{
+						std::lock_guard lock(*queue_mutex);
+
+						if (!queue->empty())
+						{
+							name = std::move(queue->front());
+							queue->pop_front();
+						}
+					}
+
+					if (name.empty() || s_generation != generation || Emu.GetEmulationIdentifier() != emu_id)
+					{
+						break;
+					}
+
+					std::string songs_dir;
+					u64 budget = 0;
+					u64 floor = 0;
+
+					{
+						std::lock_guard lock(s_state.mutex);
+						songs_dir = s_state.pack_root + "songs/";
+						budget = s_state.cache_budget;
+						floor = s_state.free_floor;
+					}
+
+					u64 cached = 0;
+
+					for (const cached_mogg& m : list_cached_moggs(songs_dir))
+					{
+						cached += m.size;
+					}
+
+					fs::device_stat device{};
+					const bool low_disk = fs::statfs(songs_dir, device) && device.avail_free < floor;
+
+					if (cached >= budget || low_disk)
+					{
+						std::lock_guard lock(*queue_mutex);
+
+						if (!queue->empty())
+						{
+							song_layer_log.warning("Background encoding stopped with %d song(s) left: cache %d MB of %d MB, %d MB free on the cache drive (stops below %d MB)",
+								queue->size() + 1, cached >> 20, budget >> 20, device.avail_free >> 20, floor >> 20);
+							queue->clear();
+						}
+
+						break;
+					}
+
+					bool built = false;
+					ensure_mogg(name, true, &built);
+					*encoded += built ? 1 : 0;
+				}
+
+				if (--*live == 0)
+				{
+					song_layer_log.success("Background encoding ended: %d MOGG(s) encoded", encoded->load());
+				}
+			}).detach();
+		}
+	}
+
+	u64 env_u64(const char* name, u64 fallback)
+	{
+		const std::string text = get_env_utf8(name);
+
+		if (text.empty())
+		{
+			return fallback;
+		}
+
+		char* end = nullptr;
+		const unsigned long long value = std::strtoull(text.c_str(), &end, 10);
+		return end == text.c_str() ? fallback : value;
+	}
 }
 
 void song_layer::on_boot(const std::string& title_id)
 {
 	s_active = false;
+	s_generation++;
 
 	{
 		std::lock_guard lock(s_state.mutex);
@@ -1164,6 +1428,7 @@ void song_layer::on_boot(const std::string& title_id)
 			}
 
 			variant.dta = make_dta(variant, ini, parts, variant.mogg_0a && mode == mogg_mode::both);
+			variant.sort_key = fmt::to_lower(ini_str(ini, "name", rel)) + '/' + variant.short_name;
 			songs_dta += variant.dta;
 			song_layer_log.notice("Song '%s' <- '%s'", variant.short_name, rel);
 			songs.emplace(variant.short_name, std::move(variant));
@@ -1178,12 +1443,40 @@ void song_layer::on_boot(const std::string& title_id)
 
 	const usz song_count = songs.size();
 
+	// Cache folders of songs no longer in the song folder (only names the layer itself makes)
+	for (auto&& entry : fs::dir(songs_dir))
+	{
+		if (entry.is_directory && entry.name.starts_with("sl") && (entry.name.size() == 10 || entry.name.size() == 11) && !songs.contains(entry.name))
+		{
+			fs::remove_all(songs_dir + entry.name);
+			song_layer_log.notice("Removed the cache of '%s' (no longer in the song folder)", entry.name);
+		}
+	}
+
+	// Background encoding (RPCS3_SONG_LAYER_JOBS, 0 turns it off) and the MOGG cache limits
+	const u32 jobs = static_cast<u32>(std::min<u64>(env_u64("RPCS3_SONG_LAYER_JOBS", 2), 16));
+	const u64 cache_budget = env_u64("RPCS3_SONG_LAYER_CACHE_MB", 4096) << 20;
+	const u64 free_floor = env_u64("RPCS3_SONG_LAYER_FREE_MB", 4096) << 20;
+
+	std::vector<std::pair<std::string, std::string>> order; // sort key, short name
+
+	for (const auto& [name, song] : songs)
+	{
+		order.emplace_back(song.sort_key, name);
+	}
+
+	std::sort(order.begin(), order.end());
+
 	{
 		std::lock_guard lock(s_state.mutex);
 		s_state.pack_root = pack_root;
 		s_state.ffmpeg = ffmpeg;
 		s_state.songs = std::move(songs);
+		s_state.cache_budget = cache_budget;
+		s_state.free_floor = free_floor;
 	}
+
+	enforce_budget(songs_dir, cache_budget, "");
 
 	const std::string vpath = fmt::format("/dev_hdd0/game/%s/USRDIR/%s", title_id, pack_dir_name);
 
@@ -1195,8 +1488,20 @@ void song_layer::on_boot(const std::string& title_id)
 
 	s_active = true;
 
-	song_layer_log.success("Mounted %d song(s) from '%s' at %s (%d folder(s) skipped, MOGG %s)", song_count, source, vpath, skipped,
-		mode == mogg_mode::v0a ? "0x0A" : mode == mogg_mode::both ? "0x0B + 0x0A" : "0x0B");
+	song_layer_log.success("Mounted %d song(s) from '%s' at %s (%d folder(s) skipped, MOGG %s, cache limit %d MB)", song_count, source, vpath, skipped,
+		mode == mogg_mode::v0a ? "0x0A" : mode == mogg_mode::both ? "0x0B + 0x0A" : "0x0B", cache_budget >> 20);
+
+	if (jobs > 0 && !order.empty())
+	{
+		std::vector<std::string> names;
+
+		for (auto& entry : order)
+		{
+			names.push_back(std::move(entry.second));
+		}
+
+		start_encoders(std::move(names), jobs);
+	}
 }
 
 void song_layer::prepare(const std::string& local_path)
@@ -1206,8 +1511,9 @@ void song_layer::prepare(const std::string& local_path)
 		return;
 	}
 
-	layer_song song;
-	std::shared_ptr<std::mutex> build_lock;
+	std::string short_name;
+	std::string songs_dir;
+	u64 budget = 0;
 
 	{
 		std::lock_guard lock(s_state.mutex);
@@ -1221,33 +1527,30 @@ void song_layer::prepare(const std::string& local_path)
 		const std::string rel = fmt::to_lower(std::string_view(local_path).substr(s_state.pack_root.size()));
 		const auto parts = fmt::split_sv(rel, {"/"});
 
-		if (parts.size() != 3 || parts[0] != "songs")
+		if (parts.size() != 3 || parts[0] != "songs" || parts[2] != std::string(parts[1]) + ".mogg" || !s_state.songs.contains(std::string(parts[1])))
 		{
 			return;
 		}
 
-		const auto found = s_state.songs.find(std::string(parts[1]));
-
-		if (found == s_state.songs.end() || parts[2] != found->first + ".mogg")
-		{
-			return;
-		}
-
-		song = found->second;
-		auto& slot = s_state.build_locks[song.short_name];
-
-		if (!slot)
-		{
-			slot = std::make_shared<std::mutex>();
-		}
-
-		build_lock = slot;
+		short_name = std::string(parts[1]);
+		songs_dir = s_state.pack_root + "songs/";
+		budget = s_state.cache_budget;
 	}
 
-	std::lock_guard lock(*build_lock);
+	bool built = false;
+	const std::string mogg_path = ensure_mogg(short_name, false, &built);
 
-	if (!mogg_is_fresh(song, local_path))
+	if (mogg_path.empty())
 	{
-		build_mogg(song, local_path);
+		return;
+	}
+
+	// Mark it as recently used, then make room for it if it was just built
+	const s64 now = std::time(nullptr);
+	fs::utime(mogg_path, now, now);
+
+	if (built)
+	{
+		enforce_budget(songs_dir, budget, mogg_path);
 	}
 }

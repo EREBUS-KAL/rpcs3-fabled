@@ -4,10 +4,11 @@ Goal: point RPCS3 at a folder of YARG / Clone Hero songs (`song.ini` + `notes.mi
 and have Rock Band 3 Deluxe list and play them as if they were an installed PS3 DLC pack. The user
 does not convert anything and nothing is copied into `dev_hdd0`.
 
-Status: **prototype, not yet proven in the game.** It builds: the fork's Windows CI run
-49812777834 at `a5163cf72` compiled `song_layer.cpp` and succeeded. It has not been run against
-the game yet. The questions only a game run can settle are listed under
-[Open risks](#open-risks-the-proof-run-settles).
+Status: **prototype; listed in the game, not yet played.** One proof run (2026-12-16, CI build
+`a5163cf72`, log and screenshots under "First run in the game" below) showed both layer songs in
+the RB3DX music library with their metadata, and the game opened the layer-built MOGG. It then
+crashed an SPU thread. The cause found offline is the MOGG's Ogg page size; `aad75b6bd` fixes it and
+is not yet run in the game.
 
 Evidence labels used below: **measured** (run or read on this machine, with the source named),
 **code** (read in this tree, with the line), **relayed** (read by a research agent in another
@@ -36,9 +37,16 @@ The emulator builds the pack itself and mounts it inside the game's `USRDIR`.
 - At boot (`System.cpp:2633`, after `/dev_hdd1` is mounted) it scans the configured folder,
   writes `songs.dta`, copies each `notes.mid` to `<short>.mid.edat` in a cache folder and mounts that
   folder at `/dev_hdd0/game/<title>/USRDIR/SONGLAYER`.
-- It encodes a song's stems into a MOGG the first time the game stats or opens that song's audio
-  (`sys_fs.cpp:1176` in `lv2_file::open_raw`, `sys_fs.cpp:2026` in `sys_fs_stat`). After that the
-  MOGG is reused, and it is rebuilt only if a stem changes.
+- It encodes a song's stems into a MOGG in two ways. Background encoders (two by default, below
+  normal priority) work through the library in title order from boot. And when the game stats or
+  opens a MOGG that is not built yet (`sys_fs.cpp:1176` in `lv2_file::open_raw`, `sys_fs.cpp:2026`
+  in `sys_fs_stat`), that song is encoded at once on the calling thread. A MOGG is reused until a
+  stem changes.
+- The MOGG cache has a size limit (4 GB by default). When a song the game asks for pushes the cache
+  over it, the least recently opened MOGGs are deleted. Background encoding stops at the limit, or
+  when the cache drive has less than 4 GB free. **measured** (this PC, 2026-12-17): `E:` has 6.0 GB
+  free; at 43 MB for a 5:24 song, the 283 loadable songs would need roughly 11-12 GB (**estimate**:
+  their lengths were not summed), so a full-library cache does not fit here.
 - **code**: a mount nested below another mount did not show up in a directory listing
   (`vfs::get` listed the children of the mount that resolved the path, not of the directory asked
   for; `VFS.cpp`, the old "Extract mounted subdirectories (TODO)"). Fixed at `VFS.cpp:257`; without
@@ -46,9 +54,9 @@ The emulator builds the pack itself and mounts it inside the game's `USRDIR`.
   those names as directories (`sys_fs.cpp:1868`).
 
 For: the song folder stays the source of truth; adding a song is dropping a folder in it; nothing
-is written into the game install; only songs actually played are encoded. Against: it lives in the
-fork, so it has to be carried across upstream merges (five small hunks outside the new file), and
-the first play of each song waits for its encode.
+is written into the game install; the cache is bounded. Against: it lives in the fork, so it has to
+be carried across upstream merges (five small hunks outside the new file), and highlighting a song
+the background encoders have not reached yet still freezes the menu for its encode.
 
 ### 2. RB3DX-side (DTA scripts inside the mod)
 
@@ -85,9 +93,9 @@ byte for byte.
 |---|---|---|---|
 | User converts nothing | yes | no (audio still needs merging) | yes, if the watcher runs |
 | Writes into the game install | no | no | yes |
-| Disk | MOGG cache for played songs only | n/a | full MOGG copy of the library |
+| Disk | MOGG cache up to a limit (4 GB default) | n/a | full MOGG copy of the library |
 | Works on stock RPCS3 | no (fork) | yes | yes |
-| First play of a song | waits for the encode (see risks) | n/a | instant |
+| First play of a song | instant once the background encoders reached it, else waits | n/a | instant |
 
 ## Licensing: EDAT and RAP
 
@@ -136,39 +144,72 @@ byte for byte.
   | `Song layer folder` | `RPCS3_SONG_LAYER_DIR` | the song folder; empty turns the layer off |
   | `Song layer ffmpeg` | `RPCS3_SONG_LAYER_FFMPEG` | an ffmpeg with libvorbis (default `ffmpeg` on `PATH`) |
   | (none) | `RPCS3_SONG_LAYER_MOGG` | `0b` (default), `0a`, or `both`: list every song twice, the copy with an unencrypted MOGG titled `… [0A]` |
+  | (none) | `RPCS3_SONG_LAYER_JOBS` | background encoders, default 2, `0` turns background encoding off |
+  | (none) | `RPCS3_SONG_LAYER_CACHE_MB` | MOGG cache limit in MB, default 4096 |
+  | (none) | `RPCS3_SONG_LAYER_FREE_MB` | background encoding stops when the cache drive has less free, default 4096 |
 
   Only Rock Band 3 (`BLUS30463`, `BLES00986`) is affected. The pack and the MOGG cache live in
-  `<cache>/songlayer/<title>/SONGLAYER/`. The log channel is `SongLayer`.
+  `<cache>/songlayer/v2/<title>/SONGLAYER/`. The log channel is `SongLayer`.
 
-## Open risks the proof run settles
+## First run in the game (2026-12-16)
 
-1. **0x0A or 0x0B.** The fork's `ogg-as-mogg-shim` branch says RB3DX loads 0x0A directly (the
-   commit cites no test); Onyx says PS3 RB3 cannot. Default is 0x0B. `RPCS3_SONG_LAYER_MOGG=both`
-   answers it in one session.
-2. **No milo.** Onyx always writes an empty lipsync `.milo_ps3`; v0 writes none. Missing, it may
-   only lose lip sync, or it may fail the song. Unknown.
-3. **Stat at scan time.** If the game stats every song's MOGG while building the library, every
-   song is encoded at boot, which with the full library takes a long time. The log shows it: `Encoding`
-   lines before the menu. The fix is a placeholder file at boot, with the encode moved to open.
-4. **First-play wait.** The calling game thread waits in `open` for the encode (about a tenth of
-   the song's length, one measurement). **code**: it is put to sleep first (`lv2_obj::sleep` in
-   `sys_fs_open` / `sys_fs_stat`) and no mount lock is held, so other threads keep running. Whether
-   the game tolerates the wait is unverified.
-5. **Plain MIDI as `.mid.edat`**: supported by the RPCS3 code cited above; not yet seen in the game.
+One boot of RB3DX on the CI build of `a5163cf72`, with `RPCS3_SONG_LAYER_MOGG=both` and two YARG
+songs, so four layer entries. **measured**, all from that run's `RPCS3.log` and screenshots:
 
-The proof is: the song in the RB3DX music library (screenshot), and a log excerpt with
-`SongLayer: Mounted`, the `Built '<...>.mogg'` line and the song playing.
+- **Boot**: `SongLayer: Mounted 4 song(s) at /dev_hdd0/game/BLUS30463/USRDIR/SONGLAYER (0 folder(s)
+  skipped, MOGG 0x0B + 0x0A)`.
+- **Scan**: the game listed `USRDIR`, statted `SONGLAYER` (the `VFS.cpp` fix works), opened
+  `SONGLAYER/songs`, tried `songs_upgrades` and `licenses` (not found, harmless) and read
+  `songs/songs.dta` (5050 bytes). It opened no MOGG while scanning.
+- **Library**: "VIEWING ALL 87 SONGS" (83 on the disc plus the 4). "(Don't Fear) The Reaper" and
+  "(Don't Fear) The Reaper [0A]" sit under D with artist, album, genre, year, length and the four
+  charted instruments; the source line reads "Custom Songs"; the art is the default Rock Band cover.
+- **Highlighting the song** made the game's `main_thread` open `<short>.mogg` for the preview. The
+  layer encoded it there and then: 7 stems, 14 channels, 43 MB, 36.7 s. The menu was frozen for
+  that time.
+- **Crash**: 340 ms after the game opened the new MOGG, `CellSpursKernel0` died on `Unknown STOP
+  code: 0x0` executing zeroed SPU memory, and RPCS3 showed "The PS3 application has likely crashed".
+
+**Cause, found offline** after the run. Twenty-five downloaded customs in the same library decrypt
+and parse with the same code (0x0B and 0x0A), so the header and the cipher are right. The difference
+is the page size: ffmpeg's Ogg muxer writes one page per second, 53-58 KB at 14 channels, while every
+custom uses 3-12 KB pages (libogg's default flushes near 4 KB). The game decodes on the SPU, whose
+local store is 256 KB, so an oversized page is a plausible overflow. **unverified** as the
+mechanism; the size difference itself is measured. `aad75b6bd` passes `-page_duration 20000`
+(median 2.8 KB, max 8.5 KB over the whole song) and moves the cache to `songlayer/v2/` so old MOGGs
+are rebuilt.
+
+**Pre-flight check**, to run before any further game run: `mogg_preflight.py <customs folder>
+<layer .mogg>...` (kept with the test environment, outside the repo) compares layer MOGGs with the
+customs on disk. On the crashed MOGG it reports `page 58365 bytes > 12332` and exits 1; on the
+remuxed one, "within the customs range", exit 0; with no customs to compare against it refuses a
+verdict (exit 2).
+
+## Open risks
+
+1. **0x0A or 0x0B.** Not reached: the run crashed on the 0x0B entry before the 0x0A one was tried.
+2. **No milo.** Not reached.
+3. **Stat at scan time.** **Settled**: the game opened no MOGG while building the library.
+4. **First-play wait.** **Seen**: the game opens the MOGG when a song is *highlighted* (the
+   preview), on its main thread, so the encode freezes the menu (36.7 s for a 5:24 song). Encoding
+   ahead in the background is now required, not optional.
+5. **Plain MIDI as `.mid.edat`**: not reached.
+
+The proof is still: a layer song playing, with a log excerpt showing the MOGG and the MIDI opened.
 
 ## v1 plan
 
 - **No external ffmpeg.** Vendor libogg + libvorbis as submodules for multichannel encoding, and
   decode stems through RPCS3's bundled avcodec (it has vorbis, opus and mp3 decoders: measured).
-- **Encode ahead.** A background thread after boot, so a first play rarely waits.
+- **Encode ahead.** Done in `feat/song-folder-layer` after the first run (see "What v0 does"), with
+  a cache limit because the whole library does not fit on this PC's drive. **unverified** in the
+  game.
 - **Empty lipsync milo**, written by our own serializer from the container format (Onyx's is GPL-3).
 - **Album art**: `album.png`/`.jpg` → `png_ps3` (DXT1 with mipmaps).
 - **Downloaded customs (`rb3con`, Xbox CON)**: read the STFS container, take `songs.dta`, MOGG,
   MIDI and milo as they are, and byte-swap `png_xbox` into `png_ps3`. This covers the "DLC
-  downloaded online" case: 24 such files are in the library today.
+  downloaded online" case: 35 such files are in the library today (**measured**). Their MOGGs are
+  0x0A (19), 0x0B (6), 0x0C (4) and 0x0D (6); 0x0C and 0x0D use other keys.
 - **Clone Hero charts**: `.chart` → MIDI, and generate `BEAT`/`EVENTS`/`[end]` for MIDIs without
   them (the 18 skipped songs, and CH-only charts in general).
 - A settings entry in the GUI's VFS tab.
