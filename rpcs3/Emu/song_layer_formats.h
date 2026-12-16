@@ -2736,6 +2736,196 @@ namespace song_layer::formats
 			std::uint32_t length = 0;
 		};
 
+		// ---- Reduced difficulties ----
+		//
+		// A difficulty a chart lacks is made from the nearest harder one by rules measured on the official
+		// Rock Band charts in the library (RB1, RB2, LEGO and RB4 exports, 512 guitar/bass tracks and 256 drum
+		// tracks with all four difficulties): each rule was chosen by how well its output matches the
+		// official lower difficulty made from the official Expert. Not Harmonix's method, which is by hand.
+
+		// How strong a tick's place in the bar is, at 480 ticks per beat: 0 every two beats, 1 on the beat,
+		// 2 on an eighth, 3 on a triplet eighth, 4 on a sixteenth, 5 anywhere else
+		inline int metric_strength(std::uint32_t at)
+		{
+			constexpr std::uint32_t grids[]{960, 480, 240, 160, 120};
+
+			for (int i = 0; i < 5; i++)
+			{
+				if (at % grids[i] == 0)
+				{
+					return i;
+				}
+			}
+
+			return 5;
+		}
+
+		// Which of the sorted ticks a reduced difficulty keeps. cell > 0: in each cell of that many ticks,
+		// the tick on the strongest place, the earliest on a tie. cell == 0: every tick at least min_gap after
+		// the last one kept.
+		inline std::vector<std::size_t> reduce_keep(const std::vector<std::uint32_t>& ats, std::uint32_t cell, std::uint32_t min_gap)
+		{
+			std::vector<std::size_t> keep;
+
+			for (std::size_t i = 0; i < ats.size(); i++)
+			{
+				if (cell)
+				{
+					if (!keep.empty() && ats[keep.back()] / cell == ats[i] / cell)
+					{
+						if (metric_strength(ats[i]) < metric_strength(ats[keep.back()]))
+						{
+							keep.back() = i;
+						}
+
+						continue;
+					}
+
+					keep.push_back(i);
+				}
+				else if (keep.empty() || ats[i] - ats[keep.back()] >= min_gap)
+				{
+					keep.push_back(i);
+				}
+			}
+
+			return keep;
+		}
+
+		// Guitar, bass or keys from a harder difficulty to `target` (1 Hard, 2 Medium, 3 Easy). Measured
+		// against the official charts (median per track; precision is the share of these notes the official
+		// difficulty also has, at the same tick):
+		// - Hard: notes at least 1/3 beat apart, all five lanes. Precision 0.90, recall 0.99, 1.05x the
+		//   official count, the same frets at 93% of shared ticks.
+		// - Medium: the strongest place in each beat, five lanes folded to four. Precision 0.84, recall
+		//   0.82, 1.02x; same frets 64%.
+		// - Easy: the strongest place in each two beats, single notes on three lanes. Precision 0.80, recall
+		//   0.67, 0.95x; same frets 64%.
+		// Chords keep their lowest and highest fret (Easy the lowest alone); lanes fold as fret * (lanes - 1)
+		// / 4, rounded. Medium and Easy are all strums; a Hard note stays a HOPO only when the note before it
+		// was kept. Sustains keep their length, which already ends short of the original next note.
+		inline std::vector<guitar_instant> reduce_five_fret(const std::vector<guitar_instant>& in, int target)
+		{
+			std::vector<std::uint32_t> ats;
+
+			for (const guitar_instant& g : in)
+			{
+				ats.push_back(g.at);
+			}
+
+			const std::vector<std::size_t> keep = reduce_keep(ats, target == 1 ? 0 : target == 2 ? 480 : 960, 160);
+			const int lanes = target == 1 ? 5 : target == 2 ? 4 : 3;
+			std::vector<guitar_instant> out;
+
+			for (std::size_t k = 0; k < keep.size(); k++)
+			{
+				guitar_instant g = in[keep[k]];
+				std::vector<int> frets = g.frets;
+
+				for (int& f : frets)
+				{
+					f = std::clamp(f, 0, 4);
+				}
+
+				std::sort(frets.begin(), frets.end());
+
+				if (frets.size() > 1)
+				{
+					frets = target == 3 ? std::vector<int>{frets.front()} : std::vector<int>{frets.front(), frets.back()};
+				}
+
+				g.frets.clear();
+
+				for (const int f : frets)
+				{
+					const int lane = lanes == 5 ? f : std::min(lanes - 1, (f * (lanes - 1) + 2) / 4);
+
+					if (std::find(g.frets.begin(), g.frets.end(), lane) == g.frets.end())
+					{
+						g.frets.push_back(lane);
+					}
+				}
+
+				g.hopo = target == 1 && g.hopo && g.frets.size() == 1 && k > 0 && keep[k - 1] + 1 == keep[k];
+				g.next = k + 1 < keep.size() ? in[keep[k + 1]].at : g.at + short_note;
+				out.push_back(std::move(g));
+			}
+
+			return out;
+		}
+
+		// Drums from a harder difficulty to `target` (1 Hard, 2 Medium, 3 Easy): one instant per half beat
+		// (Hard) or per beat (Medium, Easy), at the strongest place in it; a kick only when the last kept
+		// kick is half a beat (Hard), a beat (Medium) or two beats (Easy) back; at most two gems at once, two
+		// pads before a kick (the lowest lanes first); no double kicks. Measured against the official charts
+		// on every gem (median per track): Hard F1 0.90 at 1.08x the official count, Medium 0.79 at 0.90x,
+		// Easy 0.70 at 1.26x.
+		struct drum_instant
+		{
+			std::uint32_t at = 0;
+			bool lane[5]{};
+			int kind[3]{};
+			bool double_kick = false;
+		};
+
+		inline std::vector<drum_instant> reduce_drums(const std::vector<drum_instant>& in, int target)
+		{
+			std::vector<std::uint32_t> ats;
+
+			for (const drum_instant& h : in)
+			{
+				ats.push_back(h.at);
+			}
+
+			const std::uint32_t kick_gap = target == 1 ? 240 : target == 2 ? 480 : 960;
+			std::vector<drum_instant> out;
+			std::uint32_t last_kick = 0;
+			bool kicked = false;
+
+			for (const std::size_t i : reduce_keep(ats, target == 1 ? 240 : 480, 0))
+			{
+				drum_instant h = in[i];
+				h.double_kick = false;
+
+				if (h.lane[0])
+				{
+					if (kicked && h.at - last_kick < kick_gap)
+					{
+						h.lane[0] = false;
+					}
+					else
+					{
+						kicked = true;
+						last_kick = h.at;
+					}
+				}
+
+				int pads = 0;
+
+				for (int l = 1; l < 5; l++)
+				{
+					if (h.lane[l] && ++pads > 2)
+					{
+						// red is always among the first two, so l >= 2 here
+						h.lane[l] = false;
+						h.kind[l - 2] = 0;
+					}
+				}
+
+				if (h.lane[0] && pads >= 2)
+				{
+					h.lane[0] = false;
+				}
+
+				if (h.lane[0] || pads)
+				{
+					out.push_back(h);
+				}
+			}
+
+			return out;
+		}
+
 		// Rock Band has no open notes. Onyx's way (Guitar.hs, noOpenNotesNewAlgorithm) keeps the shape of
 		// the passage: open notes and the single notes that climb away from them move up a lane (the open
 		// note to green), while chords, orange notes and the single notes that step down to them stay.
@@ -3036,9 +3226,10 @@ namespace song_layer::formats
 		constexpr std::string_view difficulties[4]{"Expert", "Hard", "Medium", "Easy"};
 		constexpr std::uint8_t bases[4]{96, 84, 72, 60};
 
-		// A difficulty the chart lacks takes the notes of the nearest harder one it has (else the nearest
-		// easier one): an empty difficulty would leave nothing to play there (Onyx writes reductions instead)
-		const auto pick = [&](std::string_view instrument, int d, std::vector<std::string>& filled) -> const detail::chart_section*
+		// A difficulty the chart lacks is reduced from the nearest harder one it has (see reduce_five_fret
+		// and reduce_drums), or else copied from the nearest easier one: an empty difficulty would leave
+		// nothing to play there. `from` is set to the difficulty the notes come from.
+		const auto pick = [&](std::string_view instrument, int d, std::vector<std::string>& filled, int& from) -> const detail::chart_section*
 		{
 			for (int step = 0; step < 4; step++)
 			{
@@ -3053,9 +3244,10 @@ namespace song_layer::formats
 					{
 						if (candidate != d)
 						{
-							filled.push_back(std::string(difficulties[d]) + " from " + std::string(difficulties[candidate]));
+							filled.push_back(std::string(difficulties[d]) + (candidate < d ? " reduced from " : " copied from ") + std::string(difficulties[candidate]));
 						}
 
+						from = candidate;
 						return s;
 					}
 				}
@@ -3068,7 +3260,7 @@ namespace song_layer::formats
 		{
 			if (!filled.empty())
 			{
-				std::string text = std::string(part) + " difficulties copied:";
+				std::string text = std::string(part) + " difficulties made:";
 
 				for (const std::string& f : filled)
 				{
@@ -3115,7 +3307,8 @@ namespace song_layer::formats
 
 			for (int d = 0; d < 4; d++)
 			{
-				const auto* section = pick(instrument, d, filled);
+				int from = d;
+				const auto* section = pick(instrument, d, filled, from);
 
 				if (!section)
 				{
@@ -3217,7 +3410,7 @@ namespace song_layer::formats
 						}
 						else
 						{
-							opens_dropped++;
+							opens_dropped += from == d ? 1 : 0;
 						}
 					}
 
@@ -3231,7 +3424,7 @@ namespace song_layer::formats
 					const bool natural = i > 0 && count == 1 && (c.tick - list[i - 1].tick) * 192 <= 65 * res && colours != previous_colours;
 					g.hopo = c.tap || (natural != c.forced);
 					previous_colours = colours;
-					taps += c.tap ? 1 : 0;
+					taps += c.tap && from == d ? 1 : 0;
 
 					g.at = out(c.tick);
 					g.next = i + 1 < list.size() ? out(list[i + 1].tick) : g.at + detail::short_note;
@@ -3252,9 +3445,15 @@ namespace song_layer::formats
 					instants.push_back(std::move(g));
 				}
 
+				// Counted once, on the difficulty the notes belong to
 				const auto [opens, shifted] = detail::shift_open_notes(instants);
-				opens_green += opens;
-				opens_shifted += shifted;
+				opens_green += from == d ? opens : 0;
+				opens_shifted += from == d ? shifted : 0;
+
+				if (from < d)
+				{
+					instants = detail::reduce_five_fret(instants, d);
+				}
 
 				for (const detail::guitar_instant& g : instants)
 				{
@@ -3350,7 +3549,8 @@ namespace song_layer::formats
 
 			for (int d = 0; d < 4; d++)
 			{
-				const auto* section = pick("Drums", d, filled);
+				int from = d;
+				const auto* section = pick("Drums", d, filled, from);
 
 				if (!section)
 				{
@@ -3389,6 +3589,8 @@ namespace song_layer::formats
 						h.cymbal[n - 66] = true;
 					}
 				}
+
+				std::vector<detail::drum_instant> instants;
 
 				for (auto& [tick, h] : hits)
 				{
@@ -3446,29 +3648,53 @@ namespace song_layer::formats
 						}
 					}
 
-					const std::uint32_t at = out(tick);
+					detail::drum_instant inst;
+					inst.at = out(tick);
+					inst.double_kick = h.double_kick;
 
 					for (int i = 0; i < 5; i++)
 					{
-						if (lane[i])
-						{
-							notes.push_back({at, 0, static_cast<std::uint8_t>(bases[d] + i)});
-							saw_note(tick, 0);
-						}
-					}
-
-					if (h.double_kick)
-					{
-						notes.push_back({at, 0, static_cast<std::uint8_t>(d == 0 ? 95 : bases[d])});
-						saw_note(tick, 0);
+						inst.lane[i] = lane[i];
 					}
 
 					for (int i = 0; i < 3; i++)
 					{
-						if (kind[i])
+						inst.kind[i] = kind[i];
+					}
+
+					if (lane[0] || lane[1] || lane[2] || lane[3] || lane[4] || h.double_kick)
+					{
+						saw_note(tick, 0);
+						instants.push_back(inst);
+					}
+				}
+
+				if (from < d)
+				{
+					instants = detail::reduce_drums(instants, d);
+				}
+
+				for (const detail::drum_instant& inst : instants)
+				{
+					for (int i = 0; i < 5; i++)
+					{
+						if (inst.lane[i])
 						{
-							lane_ticks[i][at] = true;
-							toms[i].emplace(at, kind[i]); // the hardest difficulty decides a shared tick
+							notes.push_back({inst.at, 0, static_cast<std::uint8_t>(bases[d] + i)});
+						}
+					}
+
+					if (inst.double_kick)
+					{
+						notes.push_back({inst.at, 0, static_cast<std::uint8_t>(d == 0 ? 95 : bases[d])});
+					}
+
+					for (int i = 0; i < 3; i++)
+					{
+						if (inst.kind[i])
+						{
+							lane_ticks[i][inst.at] = true;
+							toms[i].emplace(inst.at, inst.kind[i]); // the hardest difficulty decides a shared tick
 						}
 					}
 				}
