@@ -9,7 +9,6 @@
 #include "Emu/IdManager.h"
 #include "Emu/localized_string.h"
 #include "Crypto/sha1.h"
-#include "Emu/Cell/lv2/sys_time.h"
 #include "rpcs3_version.h"
 #include "Utilities/StrUtil.h"
 #include "Utilities/JIT.h"
@@ -1388,12 +1387,13 @@ spu_runtime::spu_runtime()
 	{
 		// Compiled objects are found again by module name (the SPU program's hash), so the folder must change
 		// whenever anything else that shapes the generated code does: the build, the host CPU, the settings
-		// codegen reads, and the host address of g_timebase_offs, which the code holds as a constant.
+		// codegen reads, and the calibrated TSC frequency, which the code holds as a constant. (Host addresses
+		// are not baked in while this is on: g_timebase_offs is read through a call, everything else by name.)
 		std::string key = rpcs3::get_verbose_version();
 		fmt::append(key, "\n%s\n%s\n", jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()), utils::get_cpu_brand());
 		key += g_cfg.core.to_string();
 		key += g_cfg.savestate.to_string();
-		fmt::append(key, "\nstrict=%s\ntimebase=%#x\n", g_cfg.video.strict_rendering_mode.to_string(), reinterpret_cast<u64>(&g_timebase_offs));
+		fmt::append(key, "\nstrict=%s\ntsc=%u\n", g_cfg.video.strict_rendering_mode.to_string(), utils::get_tsc_freq());
 
 		sha1_context ctx;
 		u8 output[20];
