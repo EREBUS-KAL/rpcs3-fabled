@@ -11,12 +11,14 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <iterator>
 #include <map>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -2428,6 +2430,301 @@ namespace song_layer::formats
 		}
 
 		return mix >= 0 && mix <= 4 ? channels : -1;
+	}
+
+	// ---- Preparing a song folder's notes.mid ----
+
+	// For a notes.mid without a BEAT or EVENTS track (Rock Band needs both; files from other tools can
+	// lack them), adds the missing one(s) and returns what was added, for the log.
+	// - BEAT: from the time signatures as the chart converter writes it, `numerator` beats of
+	//   4/2^denominator quarter notes per measure, 12 on the first and 13 on the rest. Measured against
+	//   the official BEAT of 282 official charts: identical on 220; the rest are authored at double time,
+	//   which the signatures do not show.
+	// - EVENTS: as the chart converter writes them: [crowd_normal] and [music_start] at the measure of the
+	//   first playable note, [music_end] at the measure after the last one ends, the ten 10% practice
+	//   sections Rock Band has names for, and [end] at the last beat at or before the end of the audio
+	//   (never before [music_end]). Official charts put [music_start] a median 3 beats after their first
+	//   gem (257 of 281), so a gem at or after it is safe either way.
+	inline std::vector<std::string> add_missing_structure(midi_file& midi, double audio_seconds)
+	{
+		std::vector<std::string> added;
+		bool has_beat = false, has_events = false;
+		std::map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> signatures; // tick -> numerator, denominator exponent
+		std::uint32_t first = UINT32_MAX, last_end = 0;
+
+		for (const midi_track& track : midi.tracks)
+		{
+			const std::string_view name = track.name();
+			has_beat |= name == "BEAT";
+			has_events |= name == "EVENTS";
+			std::map<int, std::uint32_t> open;
+
+			for (const midi_event& e : track.events)
+			{
+				if (e.status == 0xFF && e.meta_type == 0x58 && e.data.size() >= 2 && e.data[0] && e.data[1] <= 6)
+				{
+					signatures[e.tick] = {e.data[0], e.data[1]};
+				}
+
+				const int hi = e.status & 0xF0;
+
+				if ((hi == 0x90 || hi == 0x80) && e.data.size() == 2 && detail::is_playable_note(name, e.data[0]))
+				{
+					if (hi == 0x90 && e.data[1])
+					{
+						first = std::min(first, e.tick);
+						open[e.data[0]] = e.tick;
+					}
+					else if (open.erase(e.data[0]))
+					{
+						last_end = std::max(last_end, e.tick);
+					}
+				}
+			}
+		}
+
+		if ((has_beat && has_events) || first == UINT32_MAX)
+		{
+			return added;
+		}
+
+		if (!signatures.contains(0))
+		{
+			signatures[0] = {4, 2};
+		}
+
+		// Measure starts up to `limit`: a signature change inside a measure starts a new one there
+		const std::uint32_t division = midi.division;
+		const auto measures = [&](std::uint32_t limit)
+		{
+			std::vector<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>> out; // start, beats, beat length
+
+			for (auto it = signatures.begin(); it != signatures.end(); ++it)
+			{
+				const std::uint32_t beat = std::max<std::uint32_t>(1, division * 4 >> it->second.second);
+				const std::uint32_t until = std::next(it) == signatures.end() ? limit + 1 : std::min(limit + 1, std::next(it)->first);
+
+				for (std::uint32_t at = it->first; at < until; at += it->second.first * beat)
+				{
+					out.emplace_back(at, it->second.first, beat);
+				}
+			}
+
+			return out;
+		};
+
+		const auto tempos = detail::midi_tempos(midi);
+		const auto measure_of = [&](std::uint32_t tick)
+		{
+			std::uint32_t start = 0;
+
+			for (const auto& [at, beats, beat] : measures(tick))
+			{
+				if (at <= tick)
+				{
+					start = at;
+				}
+			}
+
+			return start;
+		};
+
+		const std::uint32_t music_start = measure_of(first);
+		std::uint32_t music_end = last_end;
+
+		for (const auto& [at, beats, beat] : measures(last_end + division * 8))
+		{
+			if (at > last_end)
+			{
+				music_end = at;
+				break;
+			}
+		}
+
+		// [end]: the last beat at or before the end of the audio, not before music_end
+		std::uint32_t end = music_end;
+
+		if (audio_seconds > 0)
+		{
+			const std::uint32_t horizon = music_end + division * 4 * 600;
+
+			for (const auto& [at, beats, beat] : measures(horizon))
+			{
+				for (std::uint32_t b = 0; b < beats; b++)
+				{
+					const std::uint32_t tick = at + b * beat;
+
+					if (tick > music_end && detail::tick_seconds(tempos, division, tick) <= audio_seconds)
+					{
+						end = std::max(end, tick);
+					}
+				}
+
+				if (detail::tick_seconds(tempos, division, at) > audio_seconds)
+				{
+					break;
+				}
+			}
+		}
+
+		const auto text = [](midi_track& t, std::uint32_t tick, std::string_view s, std::uint8_t type = 0x01)
+		{
+			midi_event& e = t.events.emplace_back();
+			e.tick = tick;
+			e.status = 0xFF;
+			e.meta_type = type;
+			e.data.assign(s.begin(), s.end());
+		};
+
+		if (!has_events)
+		{
+			midi_track events;
+			text(events, 0, "EVENTS", 0x03);
+			text(events, music_start, "[crowd_normal]");
+			text(events, music_start, "[music_start]");
+			const double length = detail::tick_seconds(tempos, division, end);
+			std::uint32_t previous = UINT32_MAX;
+
+			for (int k = 0; k < 10; k++)
+			{
+				std::uint32_t at = 0;
+
+				for (const auto& [start, beats, beat] : measures(end))
+				{
+					if (start < end && detail::tick_seconds(tempos, division, start) <= length * k / 10)
+					{
+						at = start;
+					}
+				}
+
+				if (at != previous)
+				{
+					text(events, at, "[prc_ugc_section_10_" + std::to_string(k * 10) + "]");
+					previous = at;
+				}
+			}
+
+			text(events, music_end, "[music_end]");
+			text(events, end, "[end]");
+			std::stable_sort(events.events.begin() + 1, events.events.end(), [](const midi_event& a, const midi_event& b) { return a.tick < b.tick; });
+			midi.tracks.push_back(std::move(events));
+			added.emplace_back("EVENTS");
+		}
+
+		if (!has_beat)
+		{
+			midi_track beat_track;
+			text(beat_track, 0, "BEAT", 0x03);
+			std::vector<std::pair<std::uint32_t, std::uint8_t>> beats;
+
+			for (const auto& [at, count, beat] : measures(end))
+			{
+				for (std::uint32_t b = 0; b < count; b++)
+				{
+					if (at + b * beat < end)
+					{
+						beats.emplace_back(at + b * beat, b == 0 ? 12 : 13);
+					}
+				}
+			}
+
+			for (std::size_t i = 0; i < beats.size(); i++)
+			{
+				const std::uint32_t next = i + 1 < beats.size() ? beats[i + 1].first : beats[i].first + division;
+				midi_event& on = beat_track.events.emplace_back();
+				on.tick = beats[i].first;
+				on.status = 0x90;
+				on.data = {beats[i].second, 96};
+				midi_event& off = beat_track.events.emplace_back();
+				off.tick = beats[i].first + std::max<std::uint32_t>(1, std::min<std::uint32_t>(division / 4, (next - beats[i].first) / 2));
+				off.status = 0x80;
+				off.data = {beats[i].second, 0};
+			}
+
+			std::stable_sort(beat_track.events.begin() + 1, beat_track.events.end(), [](const midi_event& a, const midi_event& b) { return a.tick < b.tick; });
+			midi.tracks.push_back(std::move(beat_track));
+			added.emplace_back("BEAT");
+		}
+
+		return added;
+	}
+
+	// What the layer does to a song folder's notes.mid before serving it, in one place so it can be tested
+	// outside the emulator. `summary` is summarize_midi of `bytes`; `drum_layout` is the drum layout the
+	// stems need, or -1 to keep the file's. The file is parsed and rewritten only when something has to
+	// change: a resolution other than 480, a missing BEAT / EVENTS (made by add_missing_structure), another
+	// drum layout, a missing VENUE, or a first note under 2.6 s in (the lead-in). Otherwise `data` stays
+	// empty and the file is served byte for byte.
+	struct prepared_midi
+	{
+		std::vector<std::uint8_t> data; // the MIDI to serve, or empty to serve the file itself
+		std::uint32_t lead_in = 0;      // whole seconds of silence added before the song
+		std::vector<std::string> log;   // one line per change, for the layer's log
+		std::string skip;               // set when the song cannot be used, with the reason
+	};
+
+	inline prepared_midi prepare_notes_mid(const std::vector<std::uint8_t>& bytes, const midi_summary& summary, int drum_layout, double audio_seconds)
+	{
+		prepared_midi out;
+		const auto has = [&](std::string_view name) { return std::find(summary.names.begin(), summary.names.end(), name) != summary.names.end(); };
+		const bool structure_missing = !has("BEAT") || !has("EVENTS");
+		const bool venue_missing = !has("VENUE");
+		const double first_note = summary.first_note_seconds;
+		out.lead_in = lead_in_seconds(first_note);
+
+		if (summary.division == 480 && !structure_missing && drum_layout < 0 && !venue_missing && !out.lead_in)
+		{
+			return out;
+		}
+
+		midi_file midi;
+		std::string error;
+
+		if (!parse_midi(bytes.data(), bytes.size(), midi, &error))
+		{
+			out.skip = "notes.mid could not be read (" + error + ")";
+			return out;
+		}
+
+		if (midi.division != 480)
+		{
+			out.log.push_back("notes.mid has " + std::to_string(midi.division) + " ticks per beat, rescaled to Rock Band's 480");
+			rescale_midi(midi);
+		}
+
+		if (structure_missing)
+		{
+			const std::vector<std::string> added = add_missing_structure(midi, audio_seconds);
+
+			if (added.size() != (has("BEAT") ? 0u : 1u) + (has("EVENTS") ? 0u : 1u))
+			{
+				out.skip = "notes.mid has no BEAT or EVENTS track, and no notes to build them from";
+				return out;
+			}
+
+			out.log.push_back("notes.mid had no " + added.front() + (added.size() > 1 ? " or " + added.back() : std::string()) + ", so the layer made them from its time signatures and notes");
+		}
+
+		if (drum_layout >= 0 && set_drum_mix(midi, drum_layout))
+		{
+			out.log.push_back("the drum stems fit no split of notes.mid's drum layout, so they play as one stereo kit and the MIDI now says drums" + std::to_string(drum_layout));
+		}
+
+		if (add_minimal_venue(midi))
+		{
+			out.log.push_back("notes.mid has no VENUE track, so it gets one with an opening light, look and camera cut");
+		}
+
+		if (out.lead_in)
+		{
+			pad_midi_start(midi, out.lead_in);
+			char seconds[32];
+			std::snprintf(seconds, sizeof(seconds), "%.3f", first_note);
+			out.log.push_back("the first note is " + std::string(seconds) + " s in, so " + std::to_string(out.lead_in) + " s of silence go before the song");
+		}
+
+		out.data = write_midi(midi);
+		return out;
 	}
 
 	// ---- Clone Hero / Moonscraper .chart to a Rock Band MIDI ----

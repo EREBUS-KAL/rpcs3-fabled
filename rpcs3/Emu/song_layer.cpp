@@ -698,7 +698,6 @@ namespace
 		formats::chart_options chart_options;
 		std::vector<u8> midi_bytes;
 		std::string chart_text;
-		bool midi_changed = false;
 
 		if (mid != files.end())
 		{
@@ -729,7 +728,6 @@ namespace
 
 			midi = std::move(converted.midi);
 			summary = formats::summarize_midi(midi);
-			midi_changed = true;
 		}
 
 		for (const std::string& name : summary.names)
@@ -738,12 +736,6 @@ namespace
 			{
 				parts.emplace(name);
 			}
-		}
-
-		if (!parts.contains("BEAT") || !parts.contains("EVENTS"))
-		{
-			song_layer_log.notice("Skipped '%s': notes.mid has no BEAT or EVENTS track", dir);
-			return {};
 		}
 
 		std::set<std::string> used;
@@ -843,55 +835,42 @@ namespace
 		}
 
 		// Rock Band needs time before the first note: whole seconds of silence until it is 2.6 s in
-		const double first_note = summary.first_note_seconds;
-		const u32 lead_in = formats::lead_in_seconds(first_note);
+		u32 lead_in = 0;
 
-		const bool has_venue = std::find(summary.names.begin(), summary.names.end(), "VENUE") != summary.names.end();
-
-		if (chart_text.empty() && (drum_layout >= 0 || lead_in || !has_venue || summary.division != 480))
+		if (chart_text.empty())
 		{
-			// This notes.mid changes, so now it is parsed in full
-			std::string error;
+			// What notes.mid needs (resolution, BEAT / EVENTS, drum layout, VENUE, lead-in): see
+			// prepare_notes_mid. Nothing to change leaves midi_data empty, so the file is served as it is.
+			formats::prepared_midi prepared = formats::prepare_notes_mid(midi_bytes, summary, drum_layout, audio_seconds);
 
-			if (!formats::parse_midi(midi_bytes.data(), midi_bytes.size(), midi, &error))
+			if (!prepared.skip.empty())
 			{
-				song_layer_log.notice("Skipped '%s': notes.mid could not be read (%s)", dir, error);
+				song_layer_log.notice("Skipped '%s': %s", dir, prepared.skip);
 				return {};
 			}
-		}
 
-		if (chart_text.empty() && midi.division != 480)
-		{
-			song_layer_log.notice("'%s': notes.mid has %d ticks per beat, rescaled to Rock Band's 480", dir, midi.division);
-			formats::rescale_midi(midi);
-			midi_changed = true;
-		}
+			for (const std::string& line : prepared.log)
+			{
+				song_layer_log.notice("'%s': %s", dir, line);
+			}
 
-		if (chart_text.empty() && drum_layout >= 0)
-		{
-			formats::set_drum_mix(midi, drum_layout);
-			midi_changed = true;
-			song_layer_log.notice("'%s': the drum stems fit no split of notes.mid's drum layout, so they play as one stereo kit and the MIDI now says drums%d", dir, drum_layout);
+			lead_in = prepared.lead_in;
+			song.midi_data = std::move(prepared.data);
 		}
-
-		if (chart_text.empty() && formats::add_minimal_venue(midi))
+		else
 		{
-			midi_changed = true;
-			song_layer_log.notice("'%s': notes.mid has no VENUE track, so it gets one with an opening light, look and camera cut", dir);
-		}
+			lead_in = formats::lead_in_seconds(summary.first_note_seconds);
 
-		if (lead_in)
-		{
-			formats::pad_midi_start(midi, lead_in);
-			song.lead_in_ms = lead_in * 1000;
-			midi_changed = true;
-			song_layer_log.notice("'%s': the first note is %.3f s in, so %d s of silence go before the song", dir, first_note, lead_in);
-		}
+			if (lead_in)
+			{
+				formats::pad_midi_start(midi, lead_in);
+				song_layer_log.notice("'%s': the first note is %.3f s in, so %d s of silence go before the song", dir, summary.first_note_seconds, lead_in);
+			}
 
-		if (midi_changed)
-		{
 			song.midi_data = formats::write_midi(midi);
 		}
+
+		song.lead_in_ms = lead_in * 1000;
 
 		// libvorbis via ffmpeg reorders 3..8 channel streams into Vorbis speaker order, which would
 		// scramble the instrument channels: pad those up to 9 with silent backing channels
