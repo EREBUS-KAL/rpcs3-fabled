@@ -110,6 +110,7 @@ protected:
 	bool event(QEvent* ev) override;
 
 private:
+	void log_display(const char* event) const;
 	void load_gui_settings();
 	void hide_on_close();
 	void toggle_recording();

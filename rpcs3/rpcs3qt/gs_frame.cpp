@@ -120,6 +120,11 @@ gs_frame::gs_frame(QScreen* screen, const QRect& geometry, const QIcon& appIcon,
 	setGeometry(geometry);
 	setTitle(QString::fromStdString(m_window_title));
 
+	// A game running at 60 fps judders on a display refreshing at another rate, and on Windows a window on
+	// a secondary display is composed in step with the primary one. Log where the game is shown, so the log
+	// of a session that stuttered says which display it was on and at what refresh rate.
+	connect(this, &QWindow::screenChanged, this, [this](QScreen*) { log_display("moved to"); });
+
 	if (g_cfg.video.renderer != video_renderer::opengl)
 	{
 		// Do not display the window before OpenGL is configured!
@@ -736,7 +741,56 @@ void gs_frame::show()
 				setVisibility(visibility);
 			}
 		}
+
+		log_display("shown on");
 	});
+}
+
+void gs_frame::log_display(const char* event) const
+{
+	const QScreen* const current = screen();
+
+	if (!current)
+	{
+		return;
+	}
+
+	const auto describe = [](const QScreen* scr)
+	{
+		const QRect rect = scr->geometry();
+		std::string adapter;
+#ifdef _WIN32
+		// The GPU that drives the display: a hybrid laptop wires the built-in panel to the integrated GPU and
+		// the HDMI port to the discrete one, and a frame shown on the other GPU's display is copied across.
+		DISPLAY_DEVICEW device{};
+		device.cb = sizeof(device);
+		const std::wstring name = scr->name().toStdWString();
+
+		for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &device, 0); i++)
+		{
+			if (name == device.DeviceName)
+			{
+				adapter = fmt::format(", on %s", QString::fromWCharArray(device.DeviceString).toStdString());
+				break;
+			}
+		}
+#endif
+		return fmt::format("'%s' (%s) %dx%d at %.2f Hz%s%s", scr->name().toStdString(), scr->model().toStdString(),
+			rect.width(), rect.height(), scr->refreshRate(), scr == QGuiApplication::primaryScreen() ? ", primary" : "", adapter);
+	};
+
+	std::string others;
+
+	for (const QScreen* scr : QGuiApplication::screens())
+	{
+		if (scr != current)
+		{
+			others += fmt::format("; other display %s", describe(scr));
+		}
+	}
+
+	gui_log.notice("Game window %s display %s, window %s%s", event, describe(current),
+		gui::visibility_to_string(visibility()).toStdString(), others);
 }
 
 display_handle_t gs_frame::handle() const
