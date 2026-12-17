@@ -531,10 +531,25 @@ namespace rsx
 				return;
 			}
 
-			if (auto rsxthr = rsx::get_current_renderer(); rsxthr &&
-				(min_refresh_duration_us + rsxthr->display_ctrl().get_last_host_flip_timestamp()) < get_system_time())
+			if (auto rsxthr = rsx::get_current_renderer())
 			{
-				rsxthr->display_ctrl().request_native_ui_flip();
+				const u64 now = get_system_time();
+				auto& display = rsxthr->display_ctrl();
+
+				// rpcs3-fabled: while the game presents on its own, each of its flips draws the overlays too.
+				// An extra native-UI flip between two of them costs a display refresh: with VSync on, the game
+				// ran at 30 fps for as long as an interactive overlay (on-screen keyboard, home menu) was open,
+				// because this loop runs every 1 ms and a 60 fps frame is longer than min_refresh_duration_us.
+				// So the overlay flips on its own only when the game has stopped flipping (paused, loading).
+				if (now - display.get_last_emu_flip_timestamp() < 50'000)
+				{
+					return;
+				}
+
+				if (min_refresh_duration_us + display.get_last_host_flip_timestamp() < now)
+				{
+					display.request_native_ui_flip();
+				}
 			}
 		}
 	} // namespace overlays

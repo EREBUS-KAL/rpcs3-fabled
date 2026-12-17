@@ -208,6 +208,7 @@ namespace rsx
 
 		flip(m_queued_flip);
 
+		last_emu_flip_host_us = get_system_time();
 		last_guest_flip_timestamp = get_system_time() - 1000000;
 		flip_status = CELL_GCM_DISPLAY_FLIP_STATUS_DONE;
 		m_queued_flip.in_progress = false;

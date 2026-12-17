@@ -51,6 +51,7 @@ namespace rsx
 		u32 flip_status = CELL_GCM_DISPLAY_FLIP_STATUS_DONE;
 		u64 int_flip_index = 0;
 		u64 last_guest_flip_timestamp = 0;
+		u64 last_emu_flip_host_us = 0; // rpcs3-fabled: host time of the game's last presented flip
 		u64 last_host_flip_timestamp = 0;
 		u64 target_rsx_flip_time = 0;
 
@@ -135,6 +136,7 @@ namespace rsx
 		u64 get_flip_index() const { return int_flip_index; }
 		u64 get_last_guest_flip_timestamp() const { return last_guest_flip_timestamp; }
 		u64 get_last_host_flip_timestamp() const { return last_host_flip_timestamp; }
+		u64 get_last_emu_flip_timestamp() const { return last_emu_flip_host_us; }
 		u64 get_vblank_count() const { return vblank_count; }
 
 		// Records the finished frame of a context for the next guest flip
