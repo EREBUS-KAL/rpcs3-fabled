@@ -434,6 +434,35 @@ customs, with RPCS3's own `Crypto/aes.cpp`:
   MOGG channel and `tracks` stays below the count. The layer's proof-run entry agrees: 14 channels,
   14 of each, `tracks` on 0-11 with 12-13 left as backing.
 
+## Second run in the game (2026-12-17)
+
+The CI build of `c9e64b80a` (run 49908016435), the isolated test setup, 23 song folders from a
+download of the official Rock Band 2 DLC as YARG / Clone Hero folders (`song.ini`, `notes.mid`, Ogg
+stems, `album.jpg`), `RPCS3_SONG_LAYER_JOBS=0`. **measured**, from that boot's `RPCS3.log`, its
+screenshots and Windows' audio meter:
+
+- **Mount**: `Mounted 23 song(s) ... in 532 ms (0 from 0 package(s); 0 folder(s) skipped; MOGG 0x0B)`.
+  The first boot of these songs took 39,096 ms, with the disk saturated by an unrelated unpack; a
+  later boot took 77 ms.
+- **Library**: "VIEWING ALL 106 SONGS" (83 on the disc plus the 23), sorted in with the disc's songs
+  ("10's", "100,000 Years (Live)", "1901", "1969", "1983", then "20th Century Boy").
+- **Highlight**: the album art showed (`gen/<short>_keep.png_ps3` opened), with album, genre, year,
+  length, "Custom Songs" and the instrument icons, pro drums included. The preview opened the MOGG
+  (built ahead by the background encoders on an earlier boot) and nothing crashed.
+- **Play**: Pantera "10's" on guitar, Expert. The game opened `<short>.mid.edat` ("Assuming npdrm
+  file is unencrypted"), `gen/<short>.milo_ps3` and the MOGG; notes scrolled, lyrics showed in time,
+  and the song clock ran past 1:02 of 4:53, when the run was stopped. Windows' meter for rpcs3.exe
+  over 15 s: every sample above -40 dBFS, peak -6.3 dBFS. Nothing was played on the keys, so
+  whether each stem follows hits and misses was not checked, and nobody listened.
+- **Not found, as with the customs**: `songs_upgrades`, `licenses`, `gen/songs.dtb`, `<short>.vfv`.
+- No fatal error and no SPU stop in the log. All 16 MOGGs built so far pass `mogg_preflight.py`
+  against 25 customs.
+
+Two earlier boots that day did not reach the title. The first quit at the "Experimental Build
+Warning" box, which got "No" from outside the test script (`run.ps1` now logs its own click); Qt
+then crashed while quitting. The second sat on a black screen for over five minutes while the disk
+was saturated and three encoders shared the CPU, and was stopped; the cause is not proven.
+
 ## Clone Hero charts (`notes.chart`)
 
 A song folder with `notes.chart` and no `notes.mid` is converted to Rock Band MIDI when the layer scans
@@ -532,29 +561,35 @@ the public branch.
 
 ## Open risks
 
-1. **0x0A or 0x0B.** Not reached: the run crashed on the 0x0B entry before the 0x0A one was tried.
-2. **No milo.** Not reached. Song folders now get an empty lipsync milo built to the customs' layout
-   (see "Lipsync"), so the next run tests that milo, and `RPCS3_SONG_LAYER_MILO=none` tests none.
+1. **0x0A or 0x0B.** 0x0B **plays** (second run). 0x0A has not been tried in the game.
+2. **No milo.** **Settled for the empty milo**: the game opened it and played the song (second run).
+   `RPCS3_SONG_LAYER_MILO=none` has not been tried.
 3. **Stat at scan time.** **Settled**: the game opened no MOGG while building the library.
 4. **First-play wait.** **Seen**: the game opens the MOGG when a song is *highlighted* (the
    preview), on its main thread, so the encode freezes the menu (36.7 s for a 5:24 song). Encoding
    ahead in the background is now required, not optional.
-5. **Plain MIDI as `.mid.edat`**: not reached.
+5. **Plain MIDI as `.mid.edat`**: **settled**, the game read it as unencrypted and played it
+   (second run).
 6. **Converted and padded MIDIs**: written by the layer's own MIDI writer, never played. A
    `VENUE` of three events (charts, and the 65 Rock Band 4 MIDIs) is enough for the game: **unverified**.
 7. **Mixed drum stems**: summed at full level they went over full scale (+2.4 and +5.5 dB over
    whole songs; the -0.06 dB first written here was measured on a 40-second excerpt). Now limited
    to -1 dBFS (see **Audio**). Whether the game's decoder would have clipped them is not known; the
    limited kits have not been heard.
-8. **Album art**: the `png_ps3` layout is relayed, not measured, and the game has not shown one.
+8. **Album art**: **shown** by the game for a song folder's `album.jpg` (second run). Package art
+   has not been seen in the game.
 9. **Large libraries.** The scan runs at every boot, before the game starts, and keeps no cache
    between boots. Its note work measures 2.37 ms per `notes.mid` (283 library MIDIs, read,
    summarized and prepared: 670 ms) and 4.29 ms per `notes.chart` (18 charts: 77 ms) on this PC with
    the files cached (`tools/cpp/time_prepare.cpp`), so about 12 s per 5,000 songs before reading
    the files from disk and the stems' lengths, which are not measured. The mount line in the log
-   now gives the whole scan's time. Whether the game has a song-count limit is not known here.
+   now gives the whole scan's time: 23 song folders took 39 s on their first boot (disk saturated
+   by an unrelated job) and 77-532 ms afterwards. Whether the game has a song-count limit is not
+   known here.
 
-The proof is still: a layer song playing, with a log excerpt showing the MOGG and the MIDI opened.
+The proof asked for (a layer song playing, with a log excerpt showing the MOGG and the MIDI opened)
+was met on 2026-12-17 for one song folder (see "Second run in the game"). Packages (`rb3con`),
+`.sng` files, `.chart` songs and a library of hundreds of songs have not been played yet.
 
 ## v1 plan
 
