@@ -621,6 +621,9 @@ was met on 2026-12-17 for one song folder (see "Second run in the game"). Packag
   charts", including reduced difficulties). `BEAT` / `EVENTS` are made for a `notes.mid` without
   them; lyrics become unpitched vocals.
 - A settings entry in the GUI's VFS tab.
+- **Skipping the encode altogether**: scoped in `RB3DX-AUDIO-HOOK.md` (2026-12-17). The game falls
+  back to `<name>.wav` (16-bit PCM) when `<name>.mogg` is missing. Its WAV reader is mono or stereo
+  only, but the stream behind it takes N channels. Not yet run in the game.
 
 ## Prior art
 
