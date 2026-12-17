@@ -648,7 +648,8 @@ pack; 16 install to `BLUS30050`, 3 to `BLUS30463`. **checked**: every installed 
 
 **Found on the way, a layer defect**: `formats::dta_song_folder` only finds `"songs/`; an
 Onyx-written `songs.dta` (seen in these PKGs) writes the path as a symbol, `('name'
-'songs/x/x')`, so the layer would skip such a CON entry. Open; the fix is to accept either quote.
+'songs/x/x')`, so the layer would skip such a CON entry. Fixed the same day: it accepts either quote
+(no local compiler here, so CI builds it; not run in the game).
 
 ## v1 plan
 

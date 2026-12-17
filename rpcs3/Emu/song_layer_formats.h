@@ -386,10 +386,12 @@ namespace song_layer::formats
 		return depth == 0 ? entries : std::vector<std::string_view>{};
 	}
 
-	// The song folder an entry's audio path names: "songs/<folder>/<folder>" -> <folder>
+	// The song folder an entry's audio path names: "songs/<folder>/<folder>" -> <folder>. The path may be a
+	// "string" or a 'symbol': Onyx-written songs.dta files (seen in community PS3 packages) use
+	// ('name' 'songs/x/x')
 	inline std::string dta_song_folder(std::string_view entry)
 	{
-		const std::size_t at = entry.find("\"songs/");
+		const std::size_t at = std::min(entry.find("\"songs/"), entry.find("'songs/"));
 
 		if (at == std::string_view::npos)
 		{
@@ -397,7 +399,7 @@ namespace song_layer::formats
 		}
 
 		const std::size_t from = at + 7;
-		const std::size_t end = entry.find_first_of("/\"", from);
+		const std::size_t end = entry.find_first_of("/\"'", from);
 
 		if (end == std::string_view::npos || entry[end] != '/')
 		{
