@@ -23,8 +23,11 @@ project's source, not re-checked here), **unverified** (believed, not checked).
 - **measured** (same log, 2026-12-17 reading): the DLC scan calls `cellGameDataCheck(type=3)` for
   `BLUS30463`, `BLES00986`, `BLES01611`, `BLUS30147` (Rock Band 2), `BLUS30050` (Rock Band 1) and
   `BLES00385`, so packs installed under the older games' title folders are looked at too. Those
-  title ids are not strings in the RB3DX EBOOT, so the list comes from game data. Whether songs in
-  `BLUS30050` then appear in the library is **unverified** until the next boot.
+  title ids are not strings in the RB3DX EBOOT, so the list comes from game data.
+- **reported** (main RB3DX session, play session started 18:22 on 2026-12-17, its log): the game
+  opens song previews straight from the `BLUS30050` packs, e.g.
+  `BLUS30050/USRDIR/RB1DLCPACK05OF10/songs/tornadoofsouls/tornadoofsouls.mogg`. So packs there reach
+  the library. Not read here (RPCS3 held the log locked); the total song count is not checked.
 - **relayed** (Onyx `RB.hs`, PS3 output): a pack is `USRDIR/<PACK>/songs/songs.dta` plus, per
   song, `songs/<short>/<short>.mogg`, `<short>.mid.edat`, `gen/<short>.milo_ps3` and
   `gen/<short>_keep.png_ps3`. `songs.dta` names **one** audio file per song, a multichannel MOGG
