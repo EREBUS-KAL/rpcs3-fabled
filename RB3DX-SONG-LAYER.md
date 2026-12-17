@@ -665,9 +665,18 @@ Onyx-written `songs.dta` (seen in these PKGs) writes the path as a symbol, `('na
   prediction is **unverified**: it extrapolates below the smallest measured file.
 - **measured** (same log): the pro-upgrade list `songs_upgrades/upgrades.dta` is read once at boot,
   not per highlight, so the upgrade pack's size does not matter here.
-- **Consequence for the layer, open**: v0 serves every layer song from one pack, `SONGLAYER`, with one
-  merged `songs.dta` (`song_layer.cpp`, `pack_dir_name`). A 1,000-song folder would make that file
-  about 2 MB, so about a second per highlight by the fit above. The layer should serve small packs.
+- **Consequence for the layer**: v0 served every layer song from one pack, `SONGLAYER`, with one
+  merged `songs.dta`. A 1,000-song folder would make that file about 2 MB, so about a second per
+  highlight by the fit above. Changed (5ff82fece): the layer writes packs of
+  `RPCS3_SONG_LAYER_PACK_SONGS` songs (default 10) in title order, `SONGLAYER001`, `002`, ...; each is a
+  cache folder holding only its `songs.dta`, mounted at `USRDIR/<pack>`, with every song's cache folder
+  mounted at `USRDIR/<pack>/songs/<folder>`. The song cache is unchanged, so a song moving between packs
+  rebuilds nothing. Read off `VFS.cpp`: `vfs::get` resolves `..` lexically (so a highlight's
+  `<song>/<song>/../../songs.dta` reaches its pack's list) and lists mounts below a mount (the fork's
+  own change for `SONGLAYER`). Mount names match case exactly, where the Windows host folders did not,
+  so each song folder is also mounted under its entry key's and its lower-case spelling when those
+  differ only in case. **unverified**: the game with these packs; that the game never spells a song
+  folder in another case (the play log could not test it: every installed folder is lower case).
 - **Tools**: `split_packs.py` splits installed packs into packs of N songs (default 10; folder renames
   plus short `songs.dta` files, entries byte for byte, so song ids do not change), refuses while
   RPCS3 runs, and undoes from a manifest. `con_install.py` now fills `Customs`, `Customs-02`, ... with
