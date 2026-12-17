@@ -3,8 +3,9 @@
 #include <string>
 
 // Song layer: presents a host folder of YARG / Clone Hero songs (song.ini + notes.mid + audio
-// stems) to Rock Band 3 as one more DLC pack under /dev_hdd0/game/<title>/USRDIR/SONGLAYER,
-// without anything being written to dev_hdd0. The pack lives in RPCS3's cache folder; the song
+// stems) to Rock Band 3 as small DLC packs under /dev_hdd0/game/<title>/USRDIR/SONGLAYER001, 002, ...
+// (the game parses a song's whole pack list on every highlight in the song list, so packs stay small),
+// without anything being written to dev_hdd0. The packs live in RPCS3's cache folder; the song
 // list and MIDI files are refreshed at every boot, and each song's MOGG is encoded the first
 // time the game opens or stats it, then kept until a stem changes. See RB3DX-SONG-LAYER.md.
 namespace song_layer

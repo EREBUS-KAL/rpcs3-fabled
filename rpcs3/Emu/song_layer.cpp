@@ -65,7 +65,8 @@ namespace
 {
 	namespace formats = song_layer::formats;
 
-	// Folder name of the virtual pack inside USRDIR (Onyx names PS3 packs in upper-case alphanumerics too)
+	// Folder names of the virtual packs inside USRDIR: SONGLAYER001, SONGLAYER002, ... (Onyx names PS3
+	// packs in upper-case alphanumerics too)
 	constexpr std::string_view pack_dir_name = "SONGLAYER";
 
 	// Cache folder generation: bump it whenever the MOGG encoding changes, so MOGGs built by an
@@ -147,7 +148,7 @@ namespace
 	struct layer_state
 	{
 		std::mutex mutex;
-		std::string pack_root; // host folder mounted as USRDIR/SONGLAYER, ends with '/'
+		std::string pack_root; // host cache folder: songs/<dir_name>/ per song, each mounted into a small pack; ends with '/'
 		std::string ffmpeg;
 		std::unordered_map<std::string, layer_song> songs; // by short name
 		std::unordered_map<std::string, std::shared_ptr<std::mutex>> build_locks;
@@ -2061,11 +2062,21 @@ namespace
 		return end == text.c_str() ? fallback : value;
 	}
 
+	// One small virtual pack: USRDIR/<name> is the host folder packs_root/<name>/, which holds only
+	// songs/songs.dta, and each song's cache folder is mounted at USRDIR/<name>/songs/<folder>
+	struct layer_pack
+	{
+		std::string name;
+		std::vector<std::pair<std::string, std::string>> folders; // folder name as mounted, the song's dir_name in the cache
+	};
+
 	// What prepare_pack found and wrote
 	struct pack_scan
 	{
 		std::string source;             // the song folder
-		std::string pack_root;          // the pack in the cache, with a trailing slash
+		std::string pack_root;          // the song cache (songs/<dir_name>/), with a trailing slash
+		std::string packs_root;         // the small packs' own folders, with a trailing slash
+		std::vector<layer_pack> packs;
 		std::vector<std::string> order; // short names, in library (title) order
 		usz package_songs = 0;
 		usz packages = 0;
@@ -2295,11 +2306,8 @@ static bool prepare_pack(const std::string& title_id, pack_scan& scan)
 		package_songs += scan_package(source + rel, rel, songs_dir, mode == mogg_mode::v0a, songs, songs_dta);
 	}
 
-	if (!fs::write_file(songs_dir + "songs.dta", fs::rewrite, songs_dta))
-	{
-		song_layer_log.error("Could not write songs.dta (%s)", fs::g_tls_error);
-		return false;
-	}
+	// The cache is no longer a pack itself (see the small packs below): a merged list left by an older build goes
+	fs::remove_file(songs_dir + "songs.dta");
 
 	// Cache folders of songs no longer in the song folder (everything under songs/ is the layer's own)
 	for (auto&& entry : fs::dir(songs_dir))
@@ -2325,6 +2333,68 @@ static bool prepare_pack(const std::string& title_id, pack_scan& scan)
 
 	std::sort(order.begin(), order.end());
 
+	// Small packs. Highlighting a song in the song list makes the game read and parse its pack's whole
+	// songs.dta on the main thread, every time, with no cache (a 3.6 h play log, 2026-12-17: about 1.8 ms
+	// + 0.47 ms per KB, so a 160-song list holds the frame about 145 ms). So the songs are served in title
+	// order as packs of RPCS3_SONG_LAYER_PACK_SONGS songs (default 10), each with only its own songs.dta;
+	// the song files stay in the one cache folder and are mounted into their pack (on_boot), so a song
+	// moving to another pack when the library changes rebuilds nothing. The game resolves the
+	// highlight's songs/<song>/<song>/../../songs.dta lexically in the VFS, so it reaches the pack's list.
+	const usz per_pack = static_cast<usz>(std::clamp<u64>(env_u64("RPCS3_SONG_LAYER_PACK_SONGS", 10), 1, 1000));
+	const std::string packs_root = rpcs3::utils::get_cache_dir() + "songlayer/" + std::string(cache_format) + "/" + title_id + "/packs/";
+	std::vector<layer_pack> packs;
+
+	for (usz first = 0; first < order.size(); first += per_pack)
+	{
+		layer_pack pack;
+		pack.name = fmt::format("%s%03d", pack_dir_name, packs.size() + 1);
+		std::string pack_dta;
+
+		for (usz i = first; i < std::min(order.size(), first + per_pack); i++)
+		{
+			const layer_song& song = songs.at(order[i].second);
+			pack_dta += song.dta;
+
+			// The folder as the entry spells it, and its case variants the game could also use: the entry's
+			// key and lower case. VFS mount names match case exactly, where the host folders the layer
+			// mounted before did not on Windows. Usually all three are one name.
+			std::vector<std::string> names{song.dir_name};
+
+			for (std::string other : {formats::dta_entry_key(song.dta), fmt::to_lower(song.dir_name)})
+			{
+				if (!other.empty() && fmt::to_lower(other) == fmt::to_lower(song.dir_name) && std::find(names.begin(), names.end(), other) == names.end())
+				{
+					names.push_back(std::move(other));
+				}
+			}
+
+			for (std::string& name : names)
+			{
+				pack.folders.emplace_back(std::move(name), song.dir_name);
+			}
+		}
+
+		const std::string dir = packs_root + pack.name + "/songs/";
+
+		if (!fs::create_path(dir) || !fs::write_file(dir + "songs.dta", fs::rewrite, pack_dta))
+		{
+			song_layer_log.error("Could not write '%ssongs.dta' (%s)", dir, fs::g_tls_error);
+			return false;
+		}
+
+		packs.push_back(std::move(pack));
+	}
+
+	// Packs of a bigger library before
+	for (auto&& entry : fs::dir(packs_root))
+	{
+		if (entry.is_directory && entry.name != "." && entry.name != ".." &&
+			std::none_of(packs.begin(), packs.end(), [&](const layer_pack& p) { return p.name == entry.name; }))
+		{
+			fs::remove_all(packs_root + entry.name);
+		}
+	}
+
 	{
 		std::lock_guard lock(s_state.mutex);
 		s_state.pack_root = pack_root;
@@ -2336,6 +2406,8 @@ static bool prepare_pack(const std::string& title_id, pack_scan& scan)
 
 	scan.source = source;
 	scan.pack_root = pack_root;
+	scan.packs_root = packs_root;
+	scan.packs = std::move(packs);
 	scan.package_songs = package_songs;
 	scan.packages = packages.size();
 	scan.skipped = skipped;
@@ -2368,18 +2440,35 @@ void song_layer::on_boot(const std::string& title_id)
 		enforce_budget(scan.pack_root + "songs/", scan.cache_budget, "");
 	}
 
-	const std::string vpath = fmt::format("/dev_hdd0/game/%s/USRDIR/%s", title_id, pack_dir_name);
+	const std::string usrdir = fmt::format("/dev_hdd0/game/%s/USRDIR/", title_id);
 
-	if (!vfs::mount(vpath, scan.pack_root))
+	for (usz i = 0; i < scan.packs.size(); i++)
 	{
-		song_layer_log.error("Could not mount '%s' at %s", scan.pack_root, vpath);
-		return;
+		const layer_pack& pack = scan.packs[i];
+		bool ok = vfs::mount(usrdir + pack.name, scan.packs_root + pack.name + "/");
+
+		for (const auto& [name, dir] : pack.folders)
+		{
+			ok = ok && vfs::mount(usrdir + pack.name + "/songs/" + name, scan.pack_root + "songs/" + dir + "/");
+		}
+
+		if (!ok)
+		{
+			song_layer_log.error("Could not mount %s%s; no layer songs this boot", usrdir, pack.name);
+
+			for (usz j = 0; j <= i; j++)
+			{
+				vfs::unmount(usrdir + scan.packs[j].name);
+			}
+
+			return;
+		}
 	}
 
 	s_active = true;
 
-	song_layer_log.success("Mounted %d song(s) from '%s' at %s in %d ms (%d from %d package(s); %d folder(s) skipped; MOGG %s; folder songs' lipsync %s; cache limit %s)", scan.order.size(),
-		scan.source, vpath, std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - scan_start).count(), scan.package_songs, scan.packages, scan.skipped,
+	song_layer_log.success("Mounted %d song(s) from '%s' as %d pack(s) at %s%s001.. in %d ms (%d from %d package(s); %d folder(s) skipped; MOGG %s; folder songs' lipsync %s; cache limit %s)", scan.order.size(),
+		scan.source, scan.packs.size(), usrdir, pack_dir_name, std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - scan_start).count(), scan.package_songs, scan.packages, scan.skipped,
 		scan.mode == mogg_mode::v0a ? "0x0A" : scan.mode == mogg_mode::both ? "0x0B + 0x0A" : "0x0B", scan.write_milo ? "empty" : "none",
 		scan.cache_budget ? fmt::format("%d MB", scan.cache_budget >> 20) : std::string("none"));
 

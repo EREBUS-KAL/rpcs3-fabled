@@ -409,6 +409,26 @@ namespace song_layer::formats
 		return std::string(entry.substr(from, end - from));
 	}
 
+	// The key of a songs.dta entry, (key ...): written bare, as a 'symbol' or as a "string"
+	inline std::string dta_entry_key(std::string_view entry)
+	{
+		std::size_t at = entry.find('(');
+
+		if (at == std::string_view::npos || (at = entry.find_first_not_of(" \t\r\n", at + 1)) == std::string_view::npos)
+		{
+			return {};
+		}
+
+		if (entry[at] == '\'' || entry[at] == '"')
+		{
+			const std::size_t end = entry.find(entry[at], at + 1);
+			return end == std::string_view::npos ? std::string() : std::string(entry.substr(at + 1, end - at - 1));
+		}
+
+		const std::size_t end = entry.find_first_of(" \t\r\n()", at);
+		return std::string(entry.substr(at, end == std::string_view::npos ? std::string_view::npos : end - at));
+	}
+
 	struct dta_value
 	{
 		std::size_t begin; // value position in the entry
