@@ -19,6 +19,7 @@
 #include <shared_mutex>
 
 LOG_CHANNEL(sys_fs);
+LOG_CHANNEL(perf_log, "PERF");
 
 lv2_fs_mount_point g_mp_sys_dev_usb{"/dev_usb", "CELL_FS_FAT", "CELL_FS_IOS:USB_MASS_STORAGE", 512, 0x100, 4096, lv2_mp_flag::no_uid_gid};
 lv2_fs_mount_point g_mp_sys_dev_dvd{"/dev_ps2disc", "CELL_FS_ISO9660", "CELL_FS_IOS:PATA1_BDVD_DRIVE", 2048, 0x100, 32768, lv2_mp_flag::read_only + lv2_mp_flag::no_uid_gid, &g_mp_sys_dev_usb};
@@ -1460,7 +1461,13 @@ error_code sys_fs_open(ppu_thread& ppu, vm::cptr<char> path, s32 flags, vm::ptr<
 		return {path_error, vpath};
 	}
 
+	const u64 probe_start = get_system_time();
 	auto [error, ppath, real, file, type] = lv2_file::open(vpath, flags, mode, arg.get_ptr(), size);
+
+	if (const u64 probe_end = get_system_time(); probe_end - probe_start >= 15'000)
+	{
+		perf_log.notice("Slow file open: %.1f ms, thread %s, %s", (probe_end - probe_start) / 1000., ppu.get_name(), vpath);
+	}
 
 	if (error)
 	{
@@ -1539,7 +1546,12 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 		lv2_obj::sleep(ppu);
 	}
 
+	// rpcs3-fabled: mid-song frame stalls of 50-300 ms with nothing slow on the render side. The game reads
+	// its song data on the PPU, so a host read (or the mount lock) that stalls would hold up the next frame.
+	// Logs any read that takes 15 ms or more, split into lock wait and host read.
+	const u64 probe_start = get_system_time();
 	std::unique_lock lock(file->mp->mutex);
+	const u64 probe_locked = get_system_time();
 
 	if (!file->file)
 	{
@@ -1557,6 +1569,13 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 	const u64 read_offset = read_start != umax ? file->file.pos() : 0;
 	const u64 read_bytes = file->op_read(buf, nbytes);
 	const bool failure = !read_bytes && file->file.pos() < file->file.size();
+
+	if (const u64 probe_end = get_system_time(); probe_end - probe_start >= 15'000)
+	{
+		perf_log.notice("Slow file read: %.1f ms (lock wait %.1f, host read %.1f), %u bytes, thread %s, %s",
+			(probe_end - probe_start) / 1000., (probe_locked - probe_start) / 1000., (probe_end - probe_locked) / 1000.,
+			read_bytes, ppu.get_name(), *file);
+	}
 
 	file->reads_total += read_bytes;
 
