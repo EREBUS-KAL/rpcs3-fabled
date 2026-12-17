@@ -654,6 +654,28 @@ Onyx-written `songs.dta` (seen in these PKGs) writes the path as a symbol, `('na
 'songs/x/x')`, so the layer would skip such a CON entry. Fixed the same day: it accepts either quote
 (no local compiler here, so CI builds it; not run in the game).
 
+## Pack size is menu stutter (2026-12-17)
+
+- **measured** (a 3.6 h play log, 18 installed packs of 121-310 KB): highlighting a DLC song in the
+  song list opens `<pack>/songs/<song>/<song>/../../songs.dta` four times on the PPU main thread;
+  the fourth open reads the whole file and holds it for the parse. 107 highlights, 107 whole-file
+  reads, no cache: a song highlighted again is parsed again. The hold fits **1.8 ms + 0.47 ms per
+  KB** across the 18 pack medians (largest residual 9.6 ms), so a 160-song pack (310 KB) costs
+  about 145 ms a highlight and a 10-song pack (about 19 KB) is predicted at about 10 ms. That
+  prediction is **unverified**: it extrapolates below the smallest measured file.
+- **measured** (same log): the pro-upgrade list `songs_upgrades/upgrades.dta` is read once at boot,
+  not per highlight, so the upgrade pack's size does not matter here.
+- **Consequence for the layer, open**: v0 serves every layer song from one pack, `SONGLAYER`, with one
+  merged `songs.dta` (`song_layer.cpp`, `pack_dir_name`). A 1,000-song folder would make that file
+  about 2 MB, so about a second per highlight by the fit above. The layer should serve small packs.
+- **Tools**: `split_packs.py` splits installed packs into packs of N songs (default 10; folder renames
+  plus short `songs.dta` files, entries byte for byte, so song ids do not change), refuses while
+  RPCS3 runs, and undoes from a manifest. `con_install.py` now fills `Customs`, `Customs-02`, ... with
+  at most 10 songs each and splits a large PS3 folder after copying it. **checked** in scratch on
+  copies of two real lists (163 and 130 songs): split, `pack_check`, entries identical, undo
+  byte-identical, three refusals. **unverified**: the game with split packs; the boot scan's added
+  per-pack cost (the fit's intercept suggests about 2 ms a pack, under half a second for ~215 packs).
+
 ## v1 plan
 
 - **No external ffmpeg.** Vendor libogg + libvorbis as submodules for multichannel encoding, and
