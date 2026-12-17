@@ -42,11 +42,25 @@ The emulator builds the pack itself and mounts it inside the game's `USRDIR`.
   opens a MOGG that is not built yet (`sys_fs.cpp:1176` in `lv2_file::open_raw`, `sys_fs.cpp:2026`
   in `sys_fs_stat`), that song is encoded at once on the calling thread. A MOGG is reused until a
   stem changes.
-- The MOGG cache has a size limit (4 GB by default). When a song the game asks for pushes the cache
-  over it, the least recently opened MOGGs are deleted. Background encoding stops at the limit, or
-  when the cache drive has less than 4 GB free. **measured** (this PC, 2026-12-17): `E:` has 6.0 GB
-  free; at 43 MB for a 5:24 song, the 283 loadable songs would need roughly 11-12 GB (**estimate**:
-  their lengths were not summed), so a full-library cache does not fit here.
+- **Building ahead, without the game**: `rpcs3 --song-layer-build BLUS30463` runs the same scan,
+  builds every MOGG that is missing or stale (`RPCS3_SONG_LAYER_JOBS` at a time, default all
+  threads but two, below normal priority) and exits. It opens no window and boots no game, so no
+  input handler starts (the pad thread is created by the boot's `init_pad_handler` callback:
+  **code**, `main_application.cpp`). Progress goes to `<cache>/songlayer/build.log`, which can be
+  read while it runs. The cache must be the one the game will use (same config folder), and the
+  song folder must be named with the same path, because each MOGG's recipe records its stems'
+  paths.
+- The MOGG cache has **no size limit by default**. `RPCS3_SONG_LAYER_CACHE_MB` sets one; then a song
+  the game asks for that pushes the cache over it deletes the least recently opened MOGGs, and
+  every boot trims the cache to it. (The limit was 4 GB by default until 2026-12-17; a library built
+  ahead would have been deleted down to it at the next boot.) Background encoding and building
+  ahead stop when the cache drive has less than `RPCS3_SONG_LAYER_FREE_MB` free (4 GB by default).
+  **measured** (2026-12-17): 16 built MOGGs are 0.83 of their stems' size (413.9 of 499.9 MB, 0.79 to
+  0.93 each), so 1,482 RB2/RB3 DLC folders holding 49.76 GB of Ogg stems need about 41 GB
+  (**estimate** from those 16).
+- **Changing the song folder deletes the cache of every song not in the new one**, at the next
+  boot (`prepare_pack`, "no longer in the song folder"). Two configurations that point one cache at
+  two folders undo each other's builds.
 - **code**: a mount nested below another mount did not show up in a directory listing
   (`vfs::get` listed the children of the mount that resolved the path, not of the directory asked
   for; `VFS.cpp`, the old "Extract mounted subdirectories (TODO)"). Fixed at `VFS.cpp:257`; without
@@ -93,7 +107,7 @@ byte for byte.
 |---|---|---|---|
 | User converts nothing | yes | no (audio still needs merging) | yes, if the watcher runs |
 | Writes into the game install | no | no | yes |
-| Disk | MOGG cache up to a limit (4 GB default) | n/a | full MOGG copy of the library |
+| Disk | MOGG cache, unlimited by default (about 0.83 of the stems) | n/a | full MOGG copy of the library |
 | Works on stock RPCS3 | no (fork) | yes | yes |
 | First play of a song | instant once the background encoders reached it, else waits | n/a | instant |
 
@@ -347,9 +361,9 @@ byte for byte.
   | `Song layer folder` | `RPCS3_SONG_LAYER_DIR` | the song folder; empty turns the layer off |
   | `Song layer ffmpeg` | `RPCS3_SONG_LAYER_FFMPEG` | an ffmpeg with libvorbis (default `ffmpeg` on `PATH`) |
   | (none) | `RPCS3_SONG_LAYER_MOGG` | `0b` (default), `0a`, or `both`: list every song twice, the copy with an unencrypted MOGG titled `… [0A]` |
-  | (none) | `RPCS3_SONG_LAYER_JOBS` | background encoders, default 2, `0` turns background encoding off |
-  | (none) | `RPCS3_SONG_LAYER_CACHE_MB` | MOGG cache limit in MB, default 4096 |
-  | (none) | `RPCS3_SONG_LAYER_FREE_MB` | background encoding stops when the cache drive has less free, default 4096 |
+  | (none) | `RPCS3_SONG_LAYER_JOBS` | background encoders, default 2, `0` turns background encoding off; for `--song-layer-build`, the encoders (default: all threads but two) |
+  | (none) | `RPCS3_SONG_LAYER_CACHE_MB` | MOGG cache limit in MB; default none |
+  | (none) | `RPCS3_SONG_LAYER_FREE_MB` | background encoding and `--song-layer-build` stop when the cache drive has less free, default 4096 |
   | (none) | `RPCS3_SONG_LAYER_MILO` | `none` leaves out the empty lipsync milo written for song folders (default: written) |
 
   Only Rock Band 3 (`BLUS30463`, `BLES00986`) is affected. The pack and the MOGG cache live in
@@ -595,9 +609,9 @@ was met on 2026-12-17 for one song folder (see "Second run in the game"). Packag
 
 - **No external ffmpeg.** Vendor libogg + libvorbis as submodules for multichannel encoding, and
   decode stems through RPCS3's bundled avcodec (it has vorbis, opus and mp3 decoders: measured).
-- **Encode ahead.** Done in `feat/song-folder-layer` after the first run (see "What v0 does"), with
-  a cache limit because the whole library does not fit on this PC's drive. **unverified** in the
-  game.
+- **Encode ahead.** Done in `feat/song-folder-layer` after the first run (see "What v0 does"): in
+  the background while the game runs, and for a whole library at once with `--song-layer-build`.
+  A MOGG built ahead was played in the second run; a whole library built ahead has not been booted.
 - **Empty lipsync milo**: done (see "Lipsync"), written from the measured layout, not from Onyx
   (GPL-3). **unverified** in the game.
 - **Album art**: done for song folders and packages (see "Album art"). **unverified** in the game.
