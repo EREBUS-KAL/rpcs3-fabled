@@ -137,7 +137,7 @@ Replacing this reader means taking over a protocol with an SPU task. That is the
 
 ## Cheapest first experiment
 
-Option A, one song, one game run. The run needs Jett's yes.
+Option A, one song, one game run. The run needs the owner's go-ahead.
 
 - **Song folder.** The layer writes `<name>.wav`: the song's stems mixed to stereo PCM. It writes
   no `<name>.mogg`.

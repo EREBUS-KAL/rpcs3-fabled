@@ -20,6 +20,11 @@ project's source, not re-checked here), **unverified** (believed, not checked).
   `/dev_hdd0/game/BLUS30463/USRDIR`, stats every entry in it (`USRDIR/gen`, and any other folder
   present), and later opens `<folder>/songs`, `<folder>/songs_upgrades` and `<folder>/licenses` for
   each one. So any folder inside `USRDIR` that holds `songs/songs.dta` is a DLC pack.
+- **measured** (same log, 2026-12-17 reading): the DLC scan calls `cellGameDataCheck(type=3)` for
+  `BLUS30463`, `BLES00986`, `BLES01611`, `BLUS30147` (Rock Band 2), `BLUS30050` (Rock Band 1) and
+  `BLES00385`, so packs installed under the older games' title folders are looked at too. Those
+  title ids are not strings in the RB3DX EBOOT, so the list comes from game data. Whether songs in
+  `BLUS30050` then appear in the library is **unverified** until the next boot.
 - **relayed** (Onyx `RB.hs`, PS3 output): a pack is `USRDIR/<PACK>/songs/songs.dta` plus, per
   song, `songs/<short>/<short>.mogg`, `<short>.mid.edat`, `gen/<short>.milo_ps3` and
   `gen/<short>_keep.png_ps3`. `songs.dta` names **one** audio file per song, a multichannel MOGG
@@ -604,6 +609,46 @@ the public branch.
 The proof asked for (a layer song playing, with a log excerpt showing the MOGG and the MIDI opened)
 was met on 2026-12-17 for one song folder (see "Second run in the game"). Packages (`rb3con`),
 `.sng` files, `.chart` songs and a library of hundreds of songs have not been played yet.
+
+## Installing packages offline (2026-12-17)
+
+The layer needs the fork's build; the build in the live install does not have it. For songs that
+need no audio conversion there is a second route that works with any RPCS3 build: write a real pack
+into `dev_hdd0` ahead of time. The tools are outside this repo, in the song-layer work folder
+(`tools/pkg_install/`); they are recorded here so the route is not lost.
+
+- **`pkg_install.cs`** (C#, `dotnet run`): installs a PS3 `.pkg` the way `Crypto/unpkg.cpp` does,
+  without starting RPCS3: the header and the title id at offset 55 (metadata packet 0xA wins), the
+  debug keystream (SHA-1 of `d0,d0,d1,d1,0,0,0,block`) or retail AES-CTR (with the IDU-key retry),
+  folders for types 4 and 0x12, and an existing file kept unless the entry has the overwrite bit.
+  Stricter than RPCS3: a top-level file of a title folder that already exists (`PARAM.SFO`,
+  `ICON0.PNG`, `PS3LOGO.DAT`) is never replaced, so a DLC pack cannot overwrite RB3's own
+  `PARAM.SFO`; SDAT entries and names RPCS3 would escape are refused; files are written as
+  `.pkgpart` and renamed; the run waits while `rpcs3` is running, on all cores but two (`--background` for idle CPU and IO
+  priority, which ran at 6-9 MB/s while a game was being played).
+  Its SHA-1 for the debug keystream is specialised for the one input shape and checked against
+  `SHA1.HashData` at nine counters before use (a mutated copy fails that check).
+- **`pack_check.py`**: each `songs.dta` song path (a `"string"` or a `'symbol'`) has a MOGG of version
+  0x0A-0x10 and a chart starting `NPD\0` or `MThd`. Negative controls: a folder with no dta exits 2;
+  a dta naming a missing song exits 4.
+- **`con_install.py`**: Xbox CON/LIVE songs into a `Customs` pack under `BLUS30463/USRDIR`, with the
+  layer's rules (`scan_package`, `package_mogg_for_ps3`): MIDI as plain `.mid.edat`, 0x0A MOGGs
+  encrypted as 0x0B with the layer's IV recipe, `milo_xbox` as `milo_ps3`, `png_xbox` word-swapped to
+  `png_ps3`, and the three `songs.dta` fixes. A song folder name another pack already uses is
+  skipped. A PS3 song folder is copied as its own pack. **checked**: on six Onyx-built CONs, every
+  0x0B MOGG decrypts to the source's Ogg bytes (first 200 KB compared), and `pack_check` passes.
+- **`add-songs.ps1`**, run by `RBSONGS\Add songs.cmd`: unpacks `.zip`/`.7z`/`.rar` (three levels),
+  installs `.pkg` files (each `.pkg` deleted only after install and `pack_check` both pass, on
+  the owner's instruction), installs CONs and PS3 folders (sources moved to `installed\sources`), and
+  lists Clone Hero / YARG songs as not installed (they need the encode).
+
+**First use** (2026-12-17): 19 community PKGs, 56 GB, about 2,100 songs plus the RB3 pro-upgrade
+pack; 16 install to `BLUS30050`, 3 to `BLUS30463`. **checked**: every installed pack passes
+`pack_check` before its `.pkg` is deleted. **unverified**: the game listing and playing them.
+
+**Found on the way, a layer defect**: `formats::dta_song_folder` only finds `"songs/`; an
+Onyx-written `songs.dta` (seen in these PKGs) writes the path as a symbol, `('name'
+'songs/x/x')`, so the layer would skip such a CON entry. Open; the fix is to accept either quote.
 
 ## v1 plan
 
