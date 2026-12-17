@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <deque>
@@ -2005,24 +2006,28 @@ namespace
 						floor = s_state.free_floor;
 					}
 
+					// The cache is only added up when it has a limit: that lists every song's folder, per song
 					u64 cached = 0;
 
-					for (const cached_mogg& m : list_cached_moggs(songs_dir))
+					if (budget)
 					{
-						cached += m.size;
+						for (const cached_mogg& m : list_cached_moggs(songs_dir))
+						{
+							cached += m.size;
+						}
 					}
 
 					fs::device_stat device{};
 					const bool low_disk = fs::statfs(songs_dir, device) && device.avail_free < floor;
 
-					if (cached >= budget || low_disk)
+					if ((budget && cached >= budget) || low_disk)
 					{
 						std::lock_guard lock(*queue_mutex);
 
 						if (!queue->empty())
 						{
-							song_layer_log.warning("Background encoding stopped with %d song(s) left: cache %d MB of %d MB, %d MB free on the cache drive (stops below %d MB)",
-								queue->size() + 1, cached >> 20, budget >> 20, device.avail_free >> 20, floor >> 20);
+							song_layer_log.warning("Background encoding stopped with %d song(s) left: %s, %d MB free on the cache drive (stops below %d MB)",
+								queue->size() + 1, budget ? fmt::format("cache %d MB of %d MB", cached >> 20, budget >> 20) : std::string("no cache limit"), device.avail_free >> 20, floor >> 20);
 							queue->clear();
 						}
 
@@ -2055,12 +2060,27 @@ namespace
 		const unsigned long long value = std::strtoull(text.c_str(), &end, 10);
 		return end == text.c_str() ? fallback : value;
 	}
+
+	// What prepare_pack found and wrote
+	struct pack_scan
+	{
+		std::string source;             // the song folder
+		std::string pack_root;          // the pack in the cache, with a trailing slash
+		std::vector<std::string> order; // short names, in library (title) order
+		usz package_songs = 0;
+		usz packages = 0;
+		usz skipped = 0;
+		mogg_mode mode = mogg_mode::v0b;
+		bool write_milo = true;
+		u64 cache_budget = 0; // 0: no limit
+	};
 }
 
-void song_layer::on_boot(const std::string& title_id)
+// Scans the song folder, writes the pack into the cache (songs.dta, the MIDIs, the milos and the album
+// art; MOGGs are built later) and points the layer's state at it. False when there is no pack: another
+// title, no song folder set, or an error (logged).
+static bool prepare_pack(const std::string& title_id, pack_scan& scan)
 {
-	// The scan runs before the game starts, so its time is boot time: logged, for large libraries
-	const auto scan_start = std::chrono::steady_clock::now();
 	s_active = false;
 	s_generation++;
 
@@ -2080,7 +2100,7 @@ void song_layer::on_boot(const std::string& title_id)
 
 	if (source.empty() || std::find(supported_titles.begin(), supported_titles.end(), title_id) == supported_titles.end())
 	{
-		return;
+		return false;
 	}
 
 	source = normalize_dir(source);
@@ -2088,7 +2108,7 @@ void song_layer::on_boot(const std::string& title_id)
 	if (!fs::is_dir(source))
 	{
 		song_layer_log.error("Song layer folder '%s' does not exist", source);
-		return;
+		return false;
 	}
 
 	std::string ffmpeg = get_env_utf8("RPCS3_SONG_LAYER_FFMPEG");
@@ -2111,7 +2131,7 @@ void song_layer::on_boot(const std::string& title_id)
 	if (!fs::create_path(songs_dir))
 	{
 		song_layer_log.error("Could not create '%s' (%s)", songs_dir, fs::g_tls_error);
-		return;
+		return false;
 	}
 
 	std::vector<std::string> folders;
@@ -2278,10 +2298,8 @@ void song_layer::on_boot(const std::string& title_id)
 	if (!fs::write_file(songs_dir + "songs.dta", fs::rewrite, songs_dta))
 	{
 		song_layer_log.error("Could not write songs.dta (%s)", fs::g_tls_error);
-		return;
+		return false;
 	}
-
-	const usz song_count = songs.size();
 
 	// Cache folders of songs no longer in the song folder (everything under songs/ is the layer's own)
 	for (auto&& entry : fs::dir(songs_dir))
@@ -2293,9 +2311,10 @@ void song_layer::on_boot(const std::string& title_id)
 		}
 	}
 
-	// Background encoding (RPCS3_SONG_LAYER_JOBS, 0 turns it off) and the MOGG cache limits
-	const u32 jobs = static_cast<u32>(std::min<u64>(env_u64("RPCS3_SONG_LAYER_JOBS", 2), 16));
-	const u64 cache_budget = env_u64("RPCS3_SONG_LAYER_CACHE_MB", 4096) << 20;
+	// The MOGG cache limit (RPCS3_SONG_LAYER_CACHE_MB): none unless it is set, because a library built
+	// ahead of time (build_all) is bigger than any default and would be evicted at the next boot. Without
+	// a limit the layer still keeps RPCS3_SONG_LAYER_FREE_MB free on the cache drive.
+	const u64 cache_budget = env_u64("RPCS3_SONG_LAYER_CACHE_MB", 0) << 20;
 
 	std::vector<std::pair<std::string, std::string>> order; // sort key, short name
 
@@ -2315,33 +2334,184 @@ void song_layer::on_boot(const std::string& title_id)
 		s_state.free_floor = free_floor;
 	}
 
-	enforce_budget(songs_dir, cache_budget, "");
+	scan.source = source;
+	scan.pack_root = pack_root;
+	scan.package_songs = package_songs;
+	scan.packages = packages.size();
+	scan.skipped = skipped;
+	scan.mode = mode;
+	scan.write_milo = write_milo;
+	scan.cache_budget = cache_budget;
+	scan.order.clear();
+
+	for (auto& entry : order)
+	{
+		scan.order.push_back(std::move(entry.second));
+	}
+
+	return true;
+}
+
+void song_layer::on_boot(const std::string& title_id)
+{
+	// The scan runs before the game starts, so its time is boot time: logged, for large libraries
+	const auto scan_start = std::chrono::steady_clock::now();
+	pack_scan scan;
+
+	if (!prepare_pack(title_id, scan))
+	{
+		return;
+	}
+
+	if (scan.cache_budget)
+	{
+		enforce_budget(scan.pack_root + "songs/", scan.cache_budget, "");
+	}
 
 	const std::string vpath = fmt::format("/dev_hdd0/game/%s/USRDIR/%s", title_id, pack_dir_name);
 
-	if (!vfs::mount(vpath, pack_root))
+	if (!vfs::mount(vpath, scan.pack_root))
 	{
-		song_layer_log.error("Could not mount '%s' at %s", pack_root, vpath);
+		song_layer_log.error("Could not mount '%s' at %s", scan.pack_root, vpath);
 		return;
 	}
 
 	s_active = true;
 
-	song_layer_log.success("Mounted %d song(s) from '%s' at %s in %d ms (%d from %d package(s); %d folder(s) skipped; MOGG %s; folder songs' lipsync %s; cache limit %d MB)", song_count,
-		source, vpath, std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - scan_start).count(), package_songs, packages.size(), skipped,
-		mode == mogg_mode::v0a ? "0x0A" : mode == mogg_mode::both ? "0x0B + 0x0A" : "0x0B", write_milo ? "empty" : "none", cache_budget >> 20);
+	song_layer_log.success("Mounted %d song(s) from '%s' at %s in %d ms (%d from %d package(s); %d folder(s) skipped; MOGG %s; folder songs' lipsync %s; cache limit %s)", scan.order.size(),
+		scan.source, vpath, std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - scan_start).count(), scan.package_songs, scan.packages, scan.skipped,
+		scan.mode == mogg_mode::v0a ? "0x0A" : scan.mode == mogg_mode::both ? "0x0B + 0x0A" : "0x0B", scan.write_milo ? "empty" : "none",
+		scan.cache_budget ? fmt::format("%d MB", scan.cache_budget >> 20) : std::string("none"));
 
-	if (jobs > 0 && !order.empty())
+	// Background encoding (RPCS3_SONG_LAYER_JOBS, 0 turns it off)
+	const u32 jobs = static_cast<u32>(std::min<u64>(env_u64("RPCS3_SONG_LAYER_JOBS", 2), 16));
+
+	if (jobs > 0 && !scan.order.empty())
 	{
-		std::vector<std::string> names;
-
-		for (auto& entry : order)
-		{
-			names.push_back(std::move(entry.second));
-		}
-
-		start_encoders(std::move(names), jobs);
+		start_encoders(std::move(scan.order), jobs);
 	}
+}
+
+int song_layer::build_all(const std::string& title_id)
+{
+	const auto start = std::chrono::steady_clock::now();
+	const auto elapsed_s = [&]() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count() / 1000.; };
+
+	const std::string log_dir = rpcs3::utils::get_cache_dir() + "songlayer/";
+	fs::create_path(log_dir);
+	fs::file progress(log_dir + "build.log", fs::rewrite);
+	std::mutex say_mutex;
+
+	// To the console that started RPCS3, if any, and to build.log (opened without a lock, so it can be read meanwhile)
+	const auto say = [&](const std::string& line)
+	{
+		std::lock_guard lock(say_mutex);
+		std::fputs((line + "\n").c_str(), stdout);
+		std::fflush(stdout);
+
+		if (progress)
+		{
+			progress.write(line + "\n");
+		}
+	};
+
+	if (std::find(supported_titles.begin(), supported_titles.end(), title_id) == supported_titles.end())
+	{
+		say(fmt::format("'%s' is not a title the song layer serves (BLUS30463 or BLES00986)", title_id));
+		return 2;
+	}
+
+	say(fmt::format("Scanning the song folder for %s", title_id));
+	pack_scan scan;
+
+	if (!prepare_pack(title_id, scan))
+	{
+		say("No pack: no song folder is set (\"Song layer folder\" in config.yml, or RPCS3_SONG_LAYER_DIR), it does not exist, or the cache could not be written (see RPCS3.log)");
+		return 1;
+	}
+
+	const usz total = scan.order.size();
+	const std::string songs_dir = scan.pack_root + "songs/";
+	u64 floor = 0;
+
+	{
+		std::lock_guard lock(s_state.mutex);
+		floor = s_state.free_floor;
+	}
+
+	const u32 threads = std::max(std::thread::hardware_concurrency(), 3u);
+	const u32 jobs = static_cast<u32>(std::clamp<u64>(env_u64("RPCS3_SONG_LAYER_JOBS", threads - 2), 1, 16));
+
+	say(fmt::format("Scanned %d song(s) from '%s' in %.1f s (%d folder(s) skipped); pack at '%s'", total, scan.source, elapsed_s(), scan.skipped, scan.pack_root));
+	say(fmt::format("Building MOGGs with %d encoder(s); stops if the cache drive gets below %d MB free", jobs, floor >> 20));
+
+	std::atomic<usz> next{0};
+	std::atomic<usz> done{0};
+	std::atomic<usz> built{0};
+	std::atomic<usz> failed{0};
+	std::atomic<bool> low_disk{false};
+	std::vector<std::thread> workers;
+
+	for (u32 i = 0; i < jobs; i++)
+	{
+		workers.emplace_back([&, i]()
+		{
+			thread_base::set_name(fmt::format("SongLayer Builder %d", i));
+
+			while (!low_disk)
+			{
+				const usz index = next++;
+
+				if (index >= total)
+				{
+					break;
+				}
+
+				if (fs::device_stat device{}; fs::statfs(songs_dir, device) && device.avail_free < floor)
+				{
+					if (!low_disk.exchange(true))
+					{
+						say(fmt::format("Stopping: %d MB free on the cache drive, under the %d MB the layer keeps free (RPCS3_SONG_LAYER_FREE_MB)", device.avail_free >> 20, floor >> 20));
+					}
+
+					break;
+				}
+
+				const std::string& name = scan.order[index];
+				std::string source_dir;
+
+				{
+					std::lock_guard lock(s_state.mutex);
+
+					if (const auto found = s_state.songs.find(name); found != s_state.songs.end())
+					{
+						source_dir = found->second.source_dir;
+					}
+				}
+
+				bool was_built = false;
+				const bool ok = !ensure_mogg(name, true, &was_built).empty();
+				built += was_built ? 1 : 0;
+				failed += ok ? 0 : 1;
+				const usz count = ++done;
+
+				say(fmt::format("[%d/%d] %s %s %s", count, total, !ok ? "FAILED" : was_built ? "built" : "ready", name, source_dir));
+			}
+		});
+	}
+
+	for (std::thread& worker : workers)
+	{
+		worker.join();
+	}
+
+	const usz left = total - done.load();
+	const std::string summary = fmt::format("Done in %.1f min: %d of %d song(s) have a MOGG (%d built by this run), %d failed, %d not reached",
+		elapsed_s() / 60, done.load() - failed.load(), total, built.load(), failed.load(), left);
+
+	say(summary);
+	song_layer_log.success("%s", summary);
+	return failed || left ? 1 : 0;
 }
 
 void song_layer::prepare(const std::string& local_path)
@@ -2389,7 +2559,7 @@ void song_layer::prepare(const std::string& local_path)
 	const s64 now = std::time(nullptr);
 	fs::utime(mogg_path, now, now);
 
-	if (built)
+	if (built && budget)
 	{
 		enforce_budget(songs_dir, budget, mogg_path);
 	}

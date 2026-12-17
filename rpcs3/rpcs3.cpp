@@ -71,6 +71,7 @@ DYNAMIC_IMPORT("ntdll.dll", NtSetTimerResolution, NTSTATUS(ULONG DesiredResoluti
 #include "Emu/System.h"
 #include "Emu/system_config.h"
 #include "Emu/system_utils.hpp"
+#include "Emu/song_layer.h"
 #include "Emu/savestate_utils.hpp"
 #include "Emu/RSX/Overlays/overlay_message.h"
 
@@ -390,6 +391,7 @@ private:
 // Arguments that force a headless application (need to be checked in create_application)
 constexpr auto arg_headless       = "headless";
 constexpr auto arg_decrypt        = "decrypt";
+constexpr auto arg_song_layer_build = "song-layer-build"; // Emu/song_layer.h: build_all
 
 // Arguments that can be used with a gui application
 constexpr auto arg_no_gui         = "no-gui";
@@ -446,7 +448,8 @@ QCoreApplication* create_application(std::span<char* const> qt_argv)
 	static char** const s_argv = const_cast<char**>(qt_argv.data());
 
 	if (find_arg(arg_headless, qt_argv) != -1 ||
-		find_arg(arg_decrypt, qt_argv) != -1)
+		find_arg(arg_decrypt, qt_argv) != -1 ||
+		find_arg(arg_song_layer_build, qt_argv) != -1)
 	{
 		return new headless_application(s_argc, s_argv);
 	}
@@ -834,6 +837,8 @@ int run_rpcs3(int argc, char** argv)
 	parser.addOption(installpkg_option);
 	const QCommandLineOption decrypt_option(arg_decrypt, "Decrypt PS3 binaries.", "path(s)", "");
 	parser.addOption(decrypt_option);
+	const QCommandLineOption song_layer_build_option(arg_song_layer_build, "Build the Rock Band 3 song layer and every song folder's MOGG ahead of time, without booting the game, then exit.", "title id", "BLUS30463");
+	parser.addOption(song_layer_build_option);
 	const QCommandLineOption user_id_option(arg_user_id, "Start RPCS3 as this user.", "user id", "");
 	parser.addOption(user_id_option);
 	const QCommandLineOption savestate_option(arg_savestate, "Path for directly loading a savestate.", "path", "");
@@ -1140,6 +1145,16 @@ int run_rpcs3(int argc, char** argv)
 
 		Emu.Quit(true);
 		return 0;
+	}
+
+	if (parser.isSet(arg_song_layer_build))
+	{
+		// No new console: one would open a window when nothing started RPCS3 from a console
+		utils::attach_console(utils::console_stream::std_out, false);
+		Emu.Init();
+		const int code = song_layer::build_all(parser.value(song_layer_build_option).toStdString());
+		Emu.Quit(true);
+		return code;
 	}
 
 	// Force install firmware or pkg first if specified through command-line

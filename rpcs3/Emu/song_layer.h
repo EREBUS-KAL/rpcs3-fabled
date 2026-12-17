@@ -18,4 +18,11 @@ namespace song_layer
 	// song-layer MOGG that has not been encoded yet (or a stem changed since), encodes it now.
 	// Cheap no-op for every other path.
 	void prepare(const std::string& local_path);
+
+	// Builds the pack and every song folder's MOGG ahead of time, without booting the game, so no
+	// song waits for an encode when it is first highlighted: the same scan as on_boot, then every
+	// MOGG that is missing or stale, RPCS3_SONG_LAYER_JOBS at a time (default: all threads but two).
+	// For `rpcs3 --song-layer-build <title id>`. Progress goes to <cache>/songlayer/build.log, which
+	// can be read while it runs. Returns the exit code: 0 when every song has a MOGG.
+	int build_all(const std::string& title_id);
 }
