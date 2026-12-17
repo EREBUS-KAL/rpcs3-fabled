@@ -11,6 +11,7 @@
 #include "Emu/System.h"
 #include "Emu/system_config.h"
 
+#include "RSXPacingProbe.h"
 #include "util/asm.hpp"
 #include "util/serialization.hpp"
 
@@ -253,8 +254,11 @@ namespace rsx
 	void display_engine::flip(const display_flip_info_t& info)
 	{
 		auto renderer = m_pump->renderer();
+		// GPU waits since the last present belong to this frame's work; those inside present_frame are present
+		const u32 gpu_wait_us = static_cast<u32>(rsx::pacing::g_gpu_wait_us.exchange(0));
 		const u64 present_start_us = get_system_time();
 		const bool presented = renderer->present_frame(info);
+		rsx::pacing::g_gpu_wait_us.store(0);
 
 		m_pump->eng_interrupt_mask.clear(rsx::display_interrupt);
 
@@ -285,7 +289,7 @@ namespace rsx
 
 		if (presented && info.emu_flip && g_cfg.video.log_frame_pacing)
 		{
-			track_frame_pacing(last_host_flip_timestamp, static_cast<u32>(last_host_flip_timestamp - present_start_us));
+			track_frame_pacing(last_host_flip_timestamp, static_cast<u32>(last_host_flip_timestamp - present_start_us), gpu_wait_us);
 		}
 
 		if (presented)
@@ -303,7 +307,7 @@ namespace rsx
 	// rpcs3-fabled: the window title shows frames per second, which hides judder inside a second.
 	// This logs the spread of present-to-present intervals instead. "Late" is relative to the median
 	// interval, so it means the same on a 48 Hz panel and a 60 Hz TV.
-	void display_engine::track_frame_pacing(u64 now_us, u32 present_us)
+	void display_engine::track_frame_pacing(u64 now_us, u32 present_us, u32 gpu_wait_us)
 	{
 		const u64 last_us = std::exchange(m_pacing_last_us, now_us);
 
@@ -318,14 +322,14 @@ namespace rsx
 
 		const u32 interval_us = static_cast<u32>(now_us - last_us);
 		m_pacing_intervals_us.push_back(interval_us);
-		m_pacing_samples.push_back({interval_us, m_pacing_limiter_us, present_us});
+		m_pacing_samples.push_back({interval_us, m_pacing_limiter_us, present_us, gpu_wait_us});
 
 		// The 5 s summary says a long frame happened, not when. Logging each one on its own line gives its
 		// time (the line's timestamp, at the frame's end), so it can be matched to what the game did then.
 		// 50 ms is three refreshes at 60 Hz: far longer than one missed refresh, and rare enough to log.
 		if (interval_us > 50'000)
 		{
-			perf_log.notice("Long frame: %.1f ms (limiter sleep %.1f, present %.1f)", interval_us / 1000., m_pacing_limiter_us / 1000., present_us / 1000.);
+			perf_log.notice("Long frame: %.1f ms (limiter sleep %.1f, present %.1f, gpu wait %.1f)", interval_us / 1000., m_pacing_limiter_us / 1000., present_us / 1000., gpu_wait_us / 1000.);
 		}
 
 		const u64 window_us = now_us - m_pacing_window_start_us;
@@ -355,36 +359,42 @@ namespace rsx
 			n, window_us / 1e6, n * 1e6 / window_us, sum / 1000. / n, median / 1000., v[std::min(n - 1, n * 99 / 100)] / 1000., v[n - 1] / 1000., late, very_late);
 
 		// Where the time went, overall and in the late frames. A late frame is put down to whichever of the
-		// three parts of its interval was largest: "present" means the host waited on the swapchain (with
-		// VSync, the display had no free image), "limiter" the frame limiter's own sleep, "work" the guest
-		// and RSX work between presents (the emulator was slow).
-		u64 limiter_sum = 0, present_sum = 0;
-		u32 present_max = 0;
-		usz late_present = 0, late_limiter = 0, late_work = 0;
+		// four parts of its interval was largest: "present" means the host waited on the swapchain (with
+		// VSync, the display had no free image), "limiter" the frame limiter's own sleep, "gpu wait" the
+		// renderer blocked on the GPU between presents, "work" the guest and RSX work (the emulator was slow).
+		u64 limiter_sum = 0, present_sum = 0, gpu_sum = 0;
+		u32 present_max = 0, gpu_max = 0;
+		usz late_present = 0, late_limiter = 0, late_gpu = 0, late_work = 0;
 
 		for (const pacing_sample& s : m_pacing_samples)
 		{
 			limiter_sum += s.limiter_us;
 			present_sum += s.present_us;
+			gpu_sum += s.gpu_wait_us;
 			present_max = std::max(present_max, s.present_us);
+			gpu_max = std::max(gpu_max, s.gpu_wait_us);
 
 			if (s.interval_us * 2 > median * 3)
 			{
-				const u32 work = s.interval_us - std::min(s.interval_us, s.limiter_us + s.present_us);
+				const u32 work = s.interval_us - std::min(s.interval_us, s.limiter_us + s.present_us + s.gpu_wait_us);
+				const u32 top = std::max({s.present_us, s.limiter_us, s.gpu_wait_us, work});
 
-				if (s.present_us >= s.limiter_us && s.present_us >= work)
+				if (top == s.present_us)
 					late_present++;
-				else if (s.limiter_us >= work)
+				else if (top == s.limiter_us)
 					late_limiter++;
+				else if (top == s.gpu_wait_us)
+					late_gpu++;
 				else
 					late_work++;
 			}
 		}
 
 		const usz ns = std::max<usz>(m_pacing_samples.size(), 1);
-		perf_log.notice("Frame time split: limiter sleep mean %.2f ms, present mean %.2f ms (max %.2f), work mean %.2f ms | late frames by largest part: present %u, limiter %u, work %u",
-			limiter_sum / 1000. / ns, present_sum / 1000. / ns, present_max / 1000., (sum - std::min(sum, limiter_sum + present_sum)) / 1000. / ns,
-			late_present, late_limiter, late_work);
+		perf_log.notice("Frame time split: limiter sleep mean %.2f ms, present mean %.2f ms (max %.2f), gpu wait mean %.2f ms (max %.2f), work mean %.2f ms | late frames by largest part: present %u, limiter %u, gpu wait %u, work %u",
+			limiter_sum / 1000. / ns, present_sum / 1000. / ns, present_max / 1000., gpu_sum / 1000. / ns, gpu_max / 1000.,
+			(sum - std::min(sum, limiter_sum + present_sum + gpu_sum)) / 1000. / ns,
+			late_present, late_limiter, late_gpu, late_work);
 
 		v.clear();
 		m_pacing_samples.clear();

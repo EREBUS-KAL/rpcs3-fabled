@@ -5,6 +5,7 @@
 #include "vkutils/sync.h"
 
 #include "Emu/IdManager.h"
+#include "Emu/RSX/Core/RSXPacingProbe.h"
 #include "Emu/RSX/RSXOffload.h"
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/system_config.h"
@@ -64,6 +65,8 @@ namespace vk
 		}
 		else
 		{
+			// On this thread a submit the driver blocks (a full queue) holds up the frame
+			rsx::pacing::gpu_wait_scope pacing_scope;
 			queue_submit_impl(submit_info);
 		}
 	}

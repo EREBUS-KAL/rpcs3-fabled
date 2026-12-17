@@ -6,6 +6,8 @@
 #include "sync.h"
 #include "shared.h"
 
+#include "Emu/RSX/Core/RSXPacingProbe.h"
+
 #include "Emu/Cell/timers.hpp"
 
 #include "util/sysinfo.hpp"
@@ -562,6 +564,7 @@ namespace vk
 
 	VkResult wait_for_fence(fence* pFence, u64 timeout)
 	{
+		rsx::pacing::gpu_wait_scope pacing_scope;
 		pFence->wait_flush();
 
 		if (timeout)

@@ -78,18 +78,20 @@ namespace rsx
 
 		// Where each frame's interval went: the frame limiter's sleep before the flip, the host present
 		// (swapchain image acquire + submit + present; with VSync on, waiting for the display to free an
-		// image), and the rest (guest and RSX work between presents)
+		// image), the renderer's GPU waits between presents (fences, blocking submits: a GPU or swapchain
+		// that holds frames back), and the rest (guest and RSX work between presents)
 		struct pacing_sample
 		{
 			u32 interval_us;
 			u32 limiter_us;
 			u32 present_us;
+			u32 gpu_wait_us;
 		};
 		std::vector<pacing_sample> m_pacing_samples;
 		u32 m_pacing_limiter_us = 0;
 
 		void handle_emu_flip(u32 buffer);
-		void track_frame_pacing(u64 now_us, u32 present_us);
+		void track_frame_pacing(u64 now_us, u32 present_us, u32 gpu_wait_us);
 
 	public:
 		void init(thread* pump, display_output* output);
