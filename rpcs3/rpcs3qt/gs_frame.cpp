@@ -755,7 +755,22 @@ void gs_frame::log_display(const char* event) const
 		return;
 	}
 
-	const auto describe = [](const QScreen* scr)
+#ifdef _WIN32
+	// Qt names a screen by its monitor's friendly name on some setups ("Beyond TV") and by its device name
+	// ("\\.\DISPLAY1") on others, and only the device name finds the adapter. The window's own monitor
+	// always gives the device name, so the display the game is on is named reliably.
+	std::wstring current_device;
+	MONITORINFOEXW monitor{};
+	monitor.cbSize = sizeof(monitor);
+
+	if (const HMONITOR hmon = MonitorFromWindow(reinterpret_cast<HWND>(winId()), MONITOR_DEFAULTTONEAREST);
+		hmon && GetMonitorInfoW(hmon, &monitor))
+	{
+		current_device = monitor.szDevice;
+	}
+#endif
+
+	const auto describe = [&](const QScreen* scr)
 	{
 		const QRect rect = scr->geometry();
 		std::string adapter;
@@ -764,7 +779,7 @@ void gs_frame::log_display(const char* event) const
 		// the HDMI port to the discrete one, and a frame shown on the other GPU's display is copied across.
 		DISPLAY_DEVICEW device{};
 		device.cb = sizeof(device);
-		const std::wstring name = scr->name().toStdWString();
+		const std::wstring name = (scr == current && !current_device.empty()) ? current_device : scr->name().toStdWString();
 
 		for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &device, 0); i++)
 		{

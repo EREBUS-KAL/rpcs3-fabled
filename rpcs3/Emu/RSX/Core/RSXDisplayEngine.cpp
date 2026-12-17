@@ -309,7 +309,16 @@ namespace rsx
 			return;
 		}
 
-		m_pacing_intervals_us.push_back(static_cast<u32>(now_us - last_us));
+		const u32 interval_us = static_cast<u32>(now_us - last_us);
+		m_pacing_intervals_us.push_back(interval_us);
+
+		// The 5 s summary says a long frame happened, not when. Logging each one on its own line gives its
+		// time (the line's timestamp, at the frame's end), so it can be matched to what the game did then.
+		// 50 ms is three refreshes at 60 Hz: far longer than one missed refresh, and rare enough to log.
+		if (interval_us > 50'000)
+		{
+			perf_log.notice("Long frame: %.1f ms", interval_us / 1000.);
+		}
 
 		const u64 window_us = now_us - m_pacing_window_start_us;
 
