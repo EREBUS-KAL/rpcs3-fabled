@@ -15,6 +15,11 @@
 #include "util/asm.hpp"
 #include "util/serialization.hpp"
 
+#ifdef _WIN32
+#include <Windows.h>
+#include <dwmapi.h>
+#endif
+
 extern atomic_t<u32> g_lv2_preempts_taken;
 
 LOG_CHANNEL(perf_log, "PERF");
@@ -305,6 +310,53 @@ namespace rsx
 		}
 	}
 
+#ifdef _WIN32
+	// rpcs3-fabled: the compositor's own clock, logged after each pacing summary. A game window that is not in
+	// exclusive fullscreen is shown by the Desktop Window Manager, which composes at its display's refresh. If a
+	// display path composes fewer frames than its nominal rate, or misses or drops them, the game's presents
+	// wait on that, and the compositor's own counters say so. Rates are per second over the time since the
+	// last line, so a load gap between pacing windows does not skew them. dwmapi is loaded at run time: no new
+	// link dependency.
+	static void log_compositor_timing()
+	{
+		using timing_fn = HRESULT(WINAPI*)(HWND, DWM_TIMING_INFO*);
+		static const timing_fn get_timing = []() -> timing_fn
+		{
+			const HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+			return dwm ? reinterpret_cast<timing_fn>(GetProcAddress(dwm, "DwmGetCompositionTimingInfo")) : nullptr;
+		}();
+
+		if (!get_timing)
+		{
+			return;
+		}
+
+		DWM_TIMING_INFO info{};
+		info.cbSize = sizeof(info);
+
+		if (FAILED(get_timing(nullptr, &info)))
+		{
+			return;
+		}
+
+		static DWM_TIMING_INFO last{};
+		LARGE_INTEGER qpf{};
+		QueryPerformanceFrequency(&qpf);
+
+		if (last.cbSize && info.qpcVBlank > last.qpcVBlank && qpf.QuadPart)
+		{
+			const double secs = static_cast<double>(info.qpcVBlank - last.qpcVBlank) / qpf.QuadPart;
+			perf_log.notice("Compositor: refresh %u/%u (period %.3f ms), compose %u/%u | per second over %.1f s: %.2f refreshes, %.2f frames composed, %.2f missed, %.2f dropped",
+				info.rateRefresh.uiNumerator, info.rateRefresh.uiDenominator, info.qpcRefreshPeriod * 1000. / qpf.QuadPart,
+				info.rateCompose.uiNumerator, info.rateCompose.uiDenominator, secs,
+				(info.cRefresh - last.cRefresh) / secs, (info.cFrame - last.cFrame) / secs,
+				(info.cFramesMissed - last.cFramesMissed) / secs, (info.cFramesDropped - last.cFramesDropped) / secs);
+		}
+
+		last = info;
+	}
+#endif
+
 	// rpcs3-fabled: the window title shows frames per second, which hides judder inside a second.
 	// This logs the spread of present-to-present intervals instead. "Late" is relative to the median
 	// interval, so it means the same on a 48 Hz panel and a 60 Hz TV.
@@ -396,6 +448,10 @@ namespace rsx
 			limiter_sum / 1000. / ns, present_sum / 1000. / ns, present_max / 1000., gpu_sum / 1000. / ns, gpu_max / 1000.,
 			(sum - std::min(sum, limiter_sum + present_sum + gpu_sum)) / 1000. / ns,
 			late_present, late_limiter, late_gpu, late_work);
+
+#ifdef _WIN32
+		log_compositor_timing();
+#endif
 
 		v.clear();
 		m_pacing_samples.clear();
