@@ -3,6 +3,7 @@
 #include "Emu/System.h"
 #include "RSXFIFO.h"
 #include "RSXThread.h"
+#include "Core/RSXPacingProbe.h"
 #include "Capture/rsx_capture.h"
 #include "Core/RSXReservationLock.hpp"
 #include "Emu/Memory/vm_reservation.h"
@@ -266,6 +267,7 @@ namespace rsx
 						const auto then = std::exchange(now, get_system_time());
 						start_time = now;
 						m_thread->performance_counters.idle_time += now - then;
+						rsx::pacing::g_guest_wait_us.fetch_add(now - then, std::memory_order_relaxed);
 					}
 					else
 					{
@@ -885,7 +887,9 @@ namespace rsx
 			}
 
 			// Update performance counters with time spent in idle mode
-			performance_counters.idle_time += (get_system_time() - performance_counters.FIFO_idle_timestamp);
+			const u64 idle_us = get_system_time() - performance_counters.FIFO_idle_timestamp;
+			performance_counters.idle_time += idle_us;
+			rsx::pacing::g_guest_wait_us.fetch_add(idle_us, std::memory_order_relaxed);
 		}
 
 		do

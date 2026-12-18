@@ -87,12 +87,14 @@ namespace rsx
 			u32 limiter_us;
 			u32 present_us;
 			u32 gpu_wait_us;
+			u32 event_wait_us; // part of "work": spinning on GPU events (readbacks)
+			u32 guest_wait_us; // part of "work": RSX FIFO empty, waiting for the game's commands
 		};
 		std::vector<pacing_sample> m_pacing_samples;
 		u32 m_pacing_limiter_us = 0;
 
 		void handle_emu_flip(u32 buffer);
-		void track_frame_pacing(u64 now_us, u32 present_us, u32 gpu_wait_us);
+		void track_frame_pacing(u64 now_us, u32 present_us, u32 gpu_wait_us, u32 event_wait_us, u32 guest_wait_us);
 
 	public:
 		void init(thread* pump, display_output* output);
