@@ -125,6 +125,10 @@ struct cfg_pad final : cfg::node
 	cfg::uint<0, 1000000> rstickdeadzone{ this, "Right Stick Deadzone", 0 };
 	cfg::uint<0, 1000000> lstick_anti_deadzone{ this, "Left Stick Anti-Deadzone", 0 };
 	cfg::uint<0, 1000000> rstick_anti_deadzone{ this, "Right Stick Anti-Deadzone", 0 };
+	// An Xbox 360 guitar's whammy rests at the far negative end of RS X; a PS3 guitar's whammy (Right Stick
+	// Right) reads only RS X+, so half the bar's travel is lost. When set, the whole RS X axis is spread over
+	// RS X+ (rest 0, full push max) and RS X- reads 0. XInput handler only.
+	cfg::_bool whammy_full_axis{ this, "Whammy Full Axis", false };
 	cfg::uint<0, 1000000> ltriggerthreshold{ this, "Left Trigger Threshold", 0 };
 	cfg::uint<0, 1000000> rtriggerthreshold{ this, "Right Trigger Threshold", 0 };
 	cfg::uint<0, 1000000> lpadsquircling{ this, "Left Pad Squircling Factor", 4000 };

@@ -209,12 +209,22 @@ std::unordered_map<u32, u16> xinput_pad_handler::get_button_values(const std::sh
 		return values;
 
 	// Try SCP first, if it fails for that pad then try normal XInput
-	if (dev->is_scp_device)
+	values = dev->is_scp_device
+		? get_button_values_scp(dev->state_scp, m_trigger_recognition_mode)
+		: get_button_values_base(dev->state_base, m_trigger_recognition_mode);
+
+	// Whammy Full Axis: map the whole RS X travel (-32768 .. 32767) onto RS X+ (0 .. 32767)
+	if (dev->config && dev->config->whammy_full_axis)
 	{
-		return get_button_values_scp(dev->state_scp, m_trigger_recognition_mode);
+		const s32 pos = values[XInputKeyCodes::RSXPos];
+		const s32 neg = values[XInputKeyCodes::RSXNeg];
+		const s32 rx = pos > 0 ? pos : (neg > 0 ? -neg - 1 : 0);
+
+		values[XInputKeyCodes::RSXPos] = static_cast<u16>(std::clamp((rx + 32768) / 2, 0, 32767));
+		values[XInputKeyCodes::RSXNeg] = 0;
 	}
 
-	return get_button_values_base(dev->state_base, m_trigger_recognition_mode);
+	return values;
 }
 
 std::unordered_map<u32, u16> xinput_pad_handler::get_button_values_base(const XINPUT_STATE& state, trigger_recognition_mode trigger_mode)
